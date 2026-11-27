@@ -1,4 +1,4 @@
-const CACHE_NAME = 'localizador-cv-shell-v3';
+const CACHE_NAME = 'localizador-cv-shell-v4';
 const APP_SHELL = [
   './',
   './index.html',

@@ -1,6 +1,6 @@
-# Localizador CV · PWA · Versión 3
+# Localizador CV · PWA · Versión 4
 
-Aplicación web progresiva orientada a Android para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
+Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
 
 ## Funciones
 
@@ -8,6 +8,8 @@ Aplicación web progresiva orientada a Android para obtener coordenadas WGS84 y 
 - Precisión GPS expresada en metros, con actualización en tiempo real.
 - Modo estricto: solo valida automáticamente la posición si Android informa una precisión de 5 metros o mejor.
 - Si la precisión supera los 5 metros, muestra una advertencia visible y el botón **Aceptar de todos modos** desde la primera lectura. La aceptación manual queda identificada como baja precisión en el resultado; también permite trabajar en interiores cuando el umbral estricto no se alcanza.
+- Consultas WFS reforzadas: la app intenta GeoJSON WFS 2.0.0 y, si el servidor responde con HTTP 400 o rechaza JSON, reintenta con GML predeterminado, prueba BBOX con y sin CRS explícito y usa compatibilidad WFS 1.1.0 cuando sea necesario. Los errores OGC del servidor se muestran con el detalle recibido.
+- En cruces donde coinciden una carretera del Catálogo y un camino, la carretera obtiene prioridad como resultado principal; el camino sigue apareciendo como información secundaria.
 - Consulta WFS de `CatalogoViarioCV.PKs` y `CatalogoViarioCV.RedCarreteras` para obtener carretera, PK y distancias a los ejes/hitos.
 - Consulta de respaldo del callejero con `Callejero.Portales` y `Callejero.Calles`.
 - Detección dinámica de la capa **Caminos**: lee `GetCapabilities` del WFS `0901_Viarias`, busca una capa cuyo nombre o título sea Caminos/Camins y consulta sus geometrías. No se presupone un nombre técnico de capa que no haya anunciado el servicio.

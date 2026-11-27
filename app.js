@@ -328,35 +328,164 @@ function formatPk(km) {
   return `PK ${wholeKm}+${String(metres).padStart(3, '0')}`;
 }
 
-async function fetchWfs(typeName, bbox, maxFeatures = CONFIG.maxFeatures) {
+function xmlLocalName(node) {
+  return String(node && (node.localName || node.nodeName) || '').split(':').pop();
+}
+
+function xmlChildren(node) {
+  return Array.from(node && node.children ? node.children : []);
+}
+
+function gmlNumberPairs(text, dimension = 2) {
+  const values = String(text || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+  const points = [];
+  for (let i = 0; i + 1 < values.length; i += dimension) points.push([values[i], values[i + 1]]);
+  return points;
+}
+
+function gmlGeometry(node) {
+  if (!node) return null;
+  const name = xmlLocalName(node);
+  const descendants = Array.from(node.getElementsByTagNameNS('*', '*'));
+  const findFirst = names => descendants.find(item => names.includes(xmlLocalName(item)));
+  const srsDimension = Number(node.getAttribute && (node.getAttribute('srsDimension') || node.getAttribute('dimension'))) || 2;
+  const posList = findFirst(['posList', 'coordinates']);
+  const positions = posList ? gmlNumberPairs(posList.textContent, srsDimension) : [];
+  if (name === 'Point') {
+    const pos = findFirst(['pos', 'coordinates']);
+    const coords = pos ? gmlNumberPairs(pos.textContent, srsDimension) : positions;
+    return coords.length ? { type: 'Point', coordinates: coords[0] } : null;
+  }
+  if (name === 'MultiPoint') {
+    const points = descendants.filter(item => xmlLocalName(item) === 'Point').map(gmlGeometry).filter(Boolean).map(item => item.coordinates);
+    return points.length ? { type: 'MultiPoint', coordinates: points } : null;
+  }
+  if (['LineString', 'Curve', 'LineStringSegment'].includes(name)) {
+    const coords = positions.length ? positions : descendants.filter(item => xmlLocalName(item) === 'pos').flatMap(item => gmlNumberPairs(item.textContent, srsDimension));
+    return coords.length >= 2 ? { type: 'LineString', coordinates: coords } : null;
+  }
+  if (['MultiLineString', 'MultiCurve'].includes(name)) {
+    const lines = descendants.filter(item => ['LineString', 'Curve', 'LineStringSegment'].includes(xmlLocalName(item)))
+      .map(gmlGeometry).filter(Boolean).map(item => item.coordinates);
+    return lines.length ? { type: 'MultiLineString', coordinates: lines } : null;
+  }
+  if (name === 'GeometryCollection') {
+    const geometries = descendants.map(item => gmlGeometry(item)).filter(Boolean);
+    return geometries.length ? { type: 'GeometryCollection', geometries } : null;
+  }
+  return null;
+}
+
+function parseGmlFeatureCollection(xmlText, typeName) {
+  const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
+  if (xml.querySelector('parsererror')) throw new Error(`El WFS devolvió XML no válido para ${typeName}.`);
+  const exception = Array.from(xml.getElementsByTagNameNS('*', '*')).find(node =>
+    ['ExceptionText', 'ServiceException'].includes(xmlLocalName(node))
+  );
+  if (exception) throw new Error(`${typeName}: ${exception.textContent.trim() || 'excepción WFS sin detalle'}`);
+  const members = [
+    ...Array.from(xml.getElementsByTagNameNS('*', 'member')),
+    ...Array.from(xml.getElementsByTagNameNS('*', 'featureMember'))
+  ];
+  // GML 3.1 services may group all returned entities in one featureMembers node.
+  const groupedMembers = Array.from(xml.getElementsByTagNameNS('*', 'featureMembers'))
+    .flatMap(group => xmlChildren(group));
+  const featureNodes = [
+    ...members.map(member => xmlChildren(member).find(node => !['boundedBy'].includes(xmlLocalName(node)))),
+    ...groupedMembers
+  ].filter(Boolean);
+  const features = [];
+  for (const featureNode of featureNodes) {
+    if (!featureNode) continue;
+    const properties = {};
+    let geometry = null;
+    for (const propertyNode of xmlChildren(featureNode)) {
+      const propertyName = xmlLocalName(propertyNode);
+      if (['boundedBy', 'location'].includes(propertyName)) continue;
+      const geometryNode = xmlChildren(propertyNode).find(child =>
+        /^(Point|MultiPoint|LineString|MultiLineString|Curve|MultiCurve|GeometryCollection)$/.test(xmlLocalName(child))
+      );
+      if (geometryNode) {
+        geometry = gmlGeometry(geometryNode);
+      } else if (xmlChildren(propertyNode).length === 0) {
+        properties[propertyName] = propertyNode.textContent.trim();
+      }
+    }
+    if (geometry) features.push({ type: 'Feature', properties, geometry });
+  }
+  if (!featureNodes.length && features.length === 0) throw new Error(`El WFS no devolvió entidades GML reconocibles para ${typeName}.`);
+  return features;
+}
+
+function wfsExceptionText(body) {
+  const source = String(body || '');
+  const match = source.match(/<(?:\w+:)?(?:ExceptionText|ServiceException)[^>]*>([\s\S]*?)<\/(?:\w+:)?(?:ExceptionText|ServiceException)>/i);
+  if (match) return match[1].replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim();
+  return source.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260);
+}
+
+async function requestWfsVariant(typeName, bbox, maxFeatures, variant) {
+  const bboxValue = variant.bboxWithoutCrs
+    ? `${bbox.minX},${bbox.minY},${bbox.maxX},${bbox.maxY}`
+    : `${bbox.minX},${bbox.minY},${bbox.maxX},${bbox.maxY},EPSG:25830`;
   const params = new URLSearchParams({
-    service: 'WFS',
-    version: '2.0.0',
-    request: 'GetFeature',
-    typeNames: typeName,
-    outputFormat: 'application/json',
-    srsName: 'EPSG:25830',
-    bbox: `${bbox.minX},${bbox.minY},${bbox.maxX},${bbox.maxY},EPSG:25830`,
-    count: String(maxFeatures)
+    service: 'WFS', version: variant.version, request: 'GetFeature',
+    // The ICV data portal documents the KVP parameter as `typename`.
+    typename: typeName,
+    bbox: bboxValue
   });
+  if (variant.includeSrsName) params.set('srsName', 'EPSG:25830');
+  if (variant.outputFormat) params.set('outputformat', variant.outputFormat);
+  if (variant.version === '2.0.0') params.set('count', String(maxFeatures));
+  else params.set('maxFeatures', String(maxFeatures));
   const url = `${CONFIG.wfsUrl}?${params.toString()}`;
   let response;
   try {
     response = await fetch(url, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
-  } catch (error) {
-    throw new Error('No se puede conectar con el servicio cartográfico del ICV. Puede ser un bloqueo CORS, una falta de conexión o una incidencia del servicio.');
+  } catch (_) {
+    throw new Error('No se puede conectar con el servicio cartográfico del ICV. Comprueba Internet; también podría existir un bloqueo CORS.');
   }
-  if (!response.ok) throw new Error(`El servicio WFS respondió con HTTP ${response.status} para ${typeName}.`);
-  const text = await response.text();
-  let data;
-  try { data = JSON.parse(text); }
-  catch (_) {
-    const exception = text.match(/<ExceptionText[^>]*>([\s\S]*?)<\/ExceptionText>/i);
-    const detail = exception ? exception[1].replace(/<[^>]+>/g, '').trim() : 'El servicio no ha devuelto GeoJSON.';
-    throw new Error(`${typeName}: ${detail}`);
+  const body = await response.text();
+  if (!response.ok) {
+    const detail = wfsExceptionText(body);
+    throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
   }
-  if (!Array.isArray(data.features)) throw new Error(`Respuesta cartográfica inesperada en ${typeName}.`);
-  return data.features;
+  const contentType = String(response.headers && response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('json') || /^[\s]*[\[{]/.test(body)) {
+    let data;
+    try { data = JSON.parse(body); }
+    catch (_) { throw new Error('El WFS indicó formato JSON, pero devolvió contenido JSON no válido.'); }
+    if (!Array.isArray(data.features)) throw new Error('La respuesta JSON del WFS no contiene una colección de entidades.');
+    return data.features;
+  }
+  return parseGmlFeatureCollection(body, typeName);
+}
+
+async function fetchWfs(typeName, bbox, maxFeatures = CONFIG.maxFeatures) {
+  // Some ICV WFS deployments reject JSON output on GetFeature (HTTP 400).
+  // Retry with the service's default GML response, then WFS 1.1.0 for legacy compatibility.
+  const variants = [
+    { version: '2.0.0', outputFormat: 'application/json' },
+    { version: '2.0.0', outputFormat: '' },
+    // Some WFS implementations reject the optional KVP srsName parameter;
+    // the layer's native CRS is still used when omitted.
+    { version: '2.0.0', outputFormat: '', bboxWithoutCrs: true },
+    { version: '2.0.0', outputFormat: '', includeSrsName: true },
+    { version: '1.1.0', outputFormat: 'application/json' },
+    { version: '1.1.0', outputFormat: '' },
+    { version: '1.1.0', outputFormat: '', bboxWithoutCrs: true }
+  ];
+  const errors = [];
+  for (const variant of variants) {
+    try {
+      return await requestWfsVariant(typeName, bbox, maxFeatures, variant);
+    } catch (error) {
+      errors.push(`${variant.version}${variant.outputFormat ? ' JSON' : ' GML'}: ${error.message}`);
+      // Do not retry an identical network/CORS failure four times.
+      if (/No se puede conectar con el servicio cartográfico/.test(error.message)) break;
+    }
+  }
+  throw new Error(`No se pudo consultar ${typeName}. ${errors.join(' | ')}`);
 }
 
 function normalizeLayerText(value) {
@@ -654,6 +783,7 @@ async function lookupLocation(position, strictAccuracy) {
       type: 'road', roadName, roadCode: roadCode && roadCode !== roadName ? roadCode : '',
       interpolated, nearestPk, roadDistance: road.projection.distance,
       accuracy, strictAccuracy, position, pathInfo,
+      roadPriority: pathInfo.status === 'found',
       sourceCounts: { pks: pkFeatures.length, roads: roadFeatures.length }
     };
   }
@@ -740,6 +870,9 @@ function displayMatch(match) {
       $('pkValue').textContent = 'No disponible';
       $('pkMethod').textContent = 'Carretera identificada sin un hito PK consultable próximo';
       $('resultNote').textContent = 'El eje de carretera coincide con tu posición, pero el servicio no ha devuelto un hito PK utilizable en el entorno consultado.';
+    }
+    if (match.roadPriority) {
+      $('resultNote').textContent += ' Prioridad aplicada: estás en una intersección o proximidad coincidente con un camino; se muestra como resultado principal la CARRETERA del Catálogo del Sistema Viario. El camino se conserva en su apartado informativo.';
     }
   } else if (match.type === 'street') {
     $('roadCodeRow').hidden = true;
