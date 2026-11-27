@@ -93,3 +93,9 @@ La documentación del ICV define geometrías viarias tridimensionales y clasific
 - El seguimiento GPS no tiene temporizador de 65 segundos ni opción `timeout` impuesta por la app. Una pérdida temporal de señal no cancela el seguimiento; la denegación del permiso sí requiere intervención del usuario.
 
 La clasificación sigue la semántica de los atributos descritos en el modelo de datos oficial del ICV. La presencia de un nombre de vía por sí sola no convierte un elemento en carretera; tampoco basta con encontrar la palabra «camino» en el texto descriptivo de una capa para clasificarla como camino.
+
+## Versión 7 · Icono actualizado
+
+Se han sustituido los iconos de la PWA (`icons/icon-192.png`, `icons/icon-512.png` e `icons/icon-maskable-512.png`) por un escudo gráfico original de navegación: fondo verde, borde dorado, carretera y marcador de ubicación. También se ha actualizado el color del navegador y la caché del service worker a V7 para facilitar que el móvil descargue los nuevos recursos.
+
+**Nota de identidad:** el icono es una ilustración original de temática vial y no reproduce el emblema oficial de la Guardia Civil ni identifica esta aplicación como un producto oficial. La Guardia Civil publica un procedimiento específico para autorizar el uso de su marca y emblemas: https://web.guardiacivil.es/es/tramites/otros/Solicitud-de-autorizacion-de-uso-marca-Guardia-Civil/
