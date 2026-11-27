@@ -21,8 +21,7 @@ body { margin: 0; min-height: 100vh; color: var(--ink); background: var(--paper)
 button { font: inherit; }
 .app-shell { width: min(100%, 560px); margin: 0 auto; padding: 0 18px calc(28px + env(safe-area-inset-bottom)); }
 .topbar { display:flex; align-items:center; gap:12px; padding: calc(16px + env(safe-area-inset-top)) 2px 18px; }
-.brand-mark { width:43px; height:43px; border-radius:14px; background:var(--ink); color:#d5f2e9; display:grid; place-items:center; position:relative; font-size:12px; letter-spacing:.08em; font-weight:800; }
-.brand-mark i { position:absolute; width:7px; height:7px; border-radius:50%; background:#40c5a5; right:7px; top:7px; box-shadow:0 0 0 3px rgba(64,197,165,.16); }
+.brand-mark { width:43px; height:43px; flex:none; display:block; object-fit:cover; border-radius:12px; box-shadow:0 2px 8px rgba(0,35,20,.16); }
 .brand-copy { flex:1; }
 .eyebrow { margin:0 0 5px; font-size:9px; line-height:1.2; letter-spacing:.16em; font-weight:800; color:var(--teal); }
 h1,h2,p { margin-top:0; }

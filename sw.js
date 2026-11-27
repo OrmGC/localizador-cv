@@ -1,13 +1,18 @@
-const CACHE_NAME = 'localizador-cv-shell-v7';
+const CACHE_NAME = 'localizador-cv-shell-v8';
 const APP_SHELL = [
   './',
   './index.html',
   './styles.css',
   './app.js',
+  './manifest.json?v=8',
   './manifest.webmanifest',
-  './icons/icon-192.png',
-  './icons/icon-512.png',
-  './icons/icon-maskable-512.png'
+  './favicon.ico?v=8',
+  './icons/icon-192.png?v=8',
+  './icons/icon-512.png?v=8',
+  './icons/icon-maskable-192.png?v=8',
+  './icons/icon-maskable-512.png?v=8',
+  './icons/favicon-48.png?v=8',
+  './icons/apple-touch-icon.png?v=8'
 ];
 
 self.addEventListener('install', event => {
@@ -27,11 +32,10 @@ self.addEventListener('fetch', event => {
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
 
-  // The static app shell works offline. Cartographic WFS data is deliberately
-  // never cached so a location lookup does not silently use stale data.
+  // App shell and icons may work offline; cartographic WFS responses are never cached.
   event.respondWith(
     caches.match(request).then(cached => cached || fetch(request).then(response => {
-      if (response.ok && (url.pathname.endsWith('.html') || url.pathname.endsWith('.css') || url.pathname.endsWith('.js') || url.pathname.endsWith('.webmanifest'))) {
+      if (response.ok && (url.pathname.endsWith('.html') || url.pathname.endsWith('.css') || url.pathname.endsWith('.js') || url.pathname.endsWith('.webmanifest') || url.pathname.endsWith('.json') || url.pathname.endsWith('.png') || url.pathname.endsWith('.ico'))) {
         const copy = response.clone();
         caches.open(CACHE_NAME).then(cache => cache.put(request, copy));
       }

@@ -1,4 +1,4 @@
-# Localizador CV · PWA · Versión 6
+# Localizador CV · PWA · Versión 8
 
 Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
 
@@ -99,3 +99,16 @@ La clasificación sigue la semántica de los atributos descritos en el modelo de
 Se han sustituido los iconos de la PWA (`icons/icon-192.png`, `icons/icon-512.png` e `icons/icon-maskable-512.png`) por un escudo gráfico original de navegación: fondo verde, borde dorado, carretera y marcador de ubicación. También se ha actualizado el color del navegador y la caché del service worker a V7 para facilitar que el móvil descargue los nuevos recursos.
 
 **Nota de identidad:** el icono es una ilustración original de temática vial y no reproduce el emblema oficial de la Guardia Civil ni identifica esta aplicación como un producto oficial. La Guardia Civil publica un procedimiento específico para autorizar el uso de su marca y emblemas: https://web.guardiacivil.es/es/tramites/otros/Solicitud-de-autorizacion-de-uso-marca-Guardia-Civil/
+
+
+## Versión 8 · Icono PWA corregido
+
+- Manifiesto PWA principal servido como `manifest.json` (JSON estándar), manteniendo también `manifest.webmanifest` como copia compatible.
+- Iconos separados para uso normal y para máscaras adaptativas de Android, con zona segura para evitar recortes.
+- Icono del navegador (`favicon.ico` y PNG de 48 px) y de iOS (`apple-touch-icon.png`).
+- El encabezado de la aplicación utiliza el mismo escudo gráfico.
+- Caché del service worker renovada a `localizador-cv-shell-v8`; se precargan los manifiestos y todos los iconos.
+
+### Si el Xiaomi sigue mostrando el icono anterior
+
+Android puede conservar en el lanzador el icono de la instalación previa. Después de publicar V8: (1) desinstala/elimina la PWA anterior de la pantalla de inicio; (2) en Chrome abre la web, pulsa el candado/ajustes del sitio y borra los datos del sitio si sigue mostrando datos antiguos; (3) vuelve a abrir la URL y selecciona **Instalar aplicación**. No basta con recargar la ventana de una PWA ya instalada para forzar al lanzador a sustituir su icono.
