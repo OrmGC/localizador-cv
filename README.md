@@ -1,4 +1,4 @@
-# Localizador CV · PWA · Versión 4
+# Localizador CV · PWA · Versión 5
 
 Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
 
@@ -70,3 +70,14 @@ Datos publicados por la Generalitat Valenciana / Institut Cartogràfic Valencià
 - Callejero Digital Normalizado: https://datos.gob.es/es/catalogo/a10002983-callejero-digital-normalizado-de-la-comunitat-valenciana
 - Modelo de datos del Catálogo del Sistema Viario: https://icvficherosweb.icv.gva.es/04/geonetwork/definicion_datos/0901_rtcv_sistemaviario_mdatos_cas.pdf
 - Modelo de datos del Callejero: https://icvficherosweb.icv.gva.es/04/geonetwork/definicion_datos/0901_rtcv_callejero_digital_mdatos.pdf
+
+
+## Corrección V5: calles urbanas y caminos
+
+- El lector GML detecta la dimensión declarada en `posList`/`pos` y conserva X/Y cuando la geometría del ICV incluye Z (3D).
+- Los tramos del Catálogo clasificados como `Urbano` o `Camino-Vial urbano` ya no se presentan como carreteras ni como caminos: se muestran como vía urbana identificada por su nombre cuando el Callejero no aporta una coincidencia.
+- Cuando el Callejero Digital Normalizado encuentra una calle o un portal, esa dirección prevalece sobre una coincidencia geométrica cercana de la capa Caminos; la tarjeta de Caminos se oculta para evitar una clasificación engañosa.
+- Se mantiene la prioridad de las carreteras del catálogo frente a caminos en intersecciones.
+- Se mejora la selección de portales cuando `dtipo_porpK` llega como código numérico, sin confundir deliberadamente un hito PK textual con un portal.
+
+La documentación del ICV define geometrías viarias tridimensionales y clasifica los tramos mediante atributos de jerarquía y clase, incluyendo `Camino-Vial urbano`, `Urbano` y `Camino`. La capa de Callejero se describe como una red urbana continua de calles, tramos y portales.

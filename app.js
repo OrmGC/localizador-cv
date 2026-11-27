@@ -348,12 +348,17 @@ function gmlGeometry(node) {
   const name = xmlLocalName(node);
   const descendants = Array.from(node.getElementsByTagNameNS('*', '*'));
   const findFirst = names => descendants.find(item => names.includes(xmlLocalName(item)));
-  const srsDimension = Number(node.getAttribute && (node.getAttribute('srsDimension') || node.getAttribute('dimension'))) || 2;
+  const nodeDimension = Number(node.getAttribute && (node.getAttribute('srsDimension') || node.getAttribute('dimension'))) || 0;
   const posList = findFirst(['posList', 'coordinates']);
-  const positions = posList ? gmlNumberPairs(posList.textContent, srsDimension) : [];
+  // ICV viaria geometries are 3D (X, Y, Z). In GML the srsDimension
+  // attribute is commonly declared on posList/pos, not on LineString.
+  // Read it from the actual coordinate element to avoid pairing Z with X.
+  const listDimension = Number(posList && (posList.getAttribute('srsDimension') || posList.getAttribute('dimension'))) || nodeDimension || 2;
+  const positions = posList ? gmlNumberPairs(posList.textContent, listDimension) : [];
   if (name === 'Point') {
     const pos = findFirst(['pos', 'coordinates']);
-    const coords = pos ? gmlNumberPairs(pos.textContent, srsDimension) : positions;
+    const pointDimension = Number(pos && (pos.getAttribute('srsDimension') || pos.getAttribute('dimension'))) || nodeDimension || 2;
+    const coords = pos ? gmlNumberPairs(pos.textContent, pointDimension) : positions;
     return coords.length ? { type: 'Point', coordinates: coords[0] } : null;
   }
   if (name === 'MultiPoint') {
@@ -602,24 +607,74 @@ function makeBBox(point, radius) {
   return { minX: point[0] - radius, minY: point[1] - radius, maxX: point[0] + radius, maxY: point[1] + radius };
 }
 
+function catalogSegmentClass(props) {
+  const hierarchy = normalizeLayerText(getProperty(props, [
+    'jerarquia_cas', 'jerarquia_val', 'jerarquia', 'jerarquía_cas', 'jerarquía_val'
+  ]) || '');
+  const physicalClass = normalizeLayerText(getProperty(props, [
+    'clase_cas', 'clase_val', 'clase', 'clase_vial'
+  ]) || '');
+  const vialType = normalizeLayerText(getProperty(props, [
+    'dtipovial', 'tipo_vial', 'tipovial', 'tipo'
+  ]) || '');
+  const combined = `${hierarchy} ${physicalClass} ${vialType}`;
+  const majorRoadHierarchy = /autopista|autovia|red basica|red local|via colectora/.test(hierarchy);
+  // Camino-Vial urbano is an explicit urban classification. A main
+  // catalog hierarchy (e.g. Red local) remains a road even when its physical
+  // section is marked Urbano as it crosses a town.
+  const explicitUrbanHierarchy = /camino-vial urbano|cami-vial urba/.test(hierarchy);
+  const urbanClass = /\burbano\b|\burba\b/.test(`${physicalClass} ${vialType}`);
+  const urban = explicitUrbanHierarchy || (urbanClass && !majorRoadHierarchy);
+  const servicePath = /camino de servicio|cami de servei|auxiliar-camino|auxiliar-cami/.test(combined);
+  const path = !urban && !majorRoadHierarchy && (/\bcamino\b|\bcami\b/.test(combined) || servicePath);
+  // The ICV model differentiates Urban, Camino and Camino-Vial urbano
+  // from the road hierarchies (Autopista, Red básica/local, Vía colectora).
+  return { urban, path, servicePath, majorRoadHierarchy, hierarchy, physicalClass, vialType };
+}
+
+function projectFeatureLines(feature, userPoint) {
+  const parts = geometryLineParts(feature.geometry);
+  if (!parts.length) return null;
+  const paths = parts.map(part => part.map(featureXY).filter(Boolean)).filter(part => part.length >= 2);
+  const projection = nearestPath(userPoint, paths);
+  return projection ? { paths, projection } : null;
+}
+
 function roadCandidates(features, userPoint) {
   const groups = new Map();
+  let nearestUrban = null;
+  let nearestPathCandidate = null;
   for (const feature of features) {
     const props = feature.properties || {};
     const id = normId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
-    const parts = geometryLineParts(feature.geometry);
-    if (!parts.length) continue;
-    const key = id || `feature-${groups.size}`;
-    if (!groups.has(key)) groups.set(key, { id, props, parts: [] });
-    groups.get(key).parts.push(...parts);
+    const classification = catalogSegmentClass(props);
+    const projected = projectFeatureLines(feature, userPoint);
+    if (!projected) continue;
+
+    const candidate = { id, props, paths: projected.paths, projection: projected.projection, classification };
+    if (classification.urban) {
+      if (!nearestUrban || candidate.projection.distance < nearestUrban.projection.distance) nearestUrban = candidate;
+      continue;
+    }
+    if (classification.path) {
+      if (!nearestPathCandidate || candidate.projection.distance < nearestPathCandidate.projection.distance) nearestPathCandidate = candidate;
+      continue;
+    }
+
+    const categoryKey = `${classification.hierarchy}|${classification.physicalClass}|${classification.vialType}`;
+    const key = `${id || `feature-${groups.size}`}|${categoryKey}`;
+    if (!groups.has(key)) groups.set(key, { id, props, parts: [], classification });
+    groups.get(key).parts.push(...geometryLineParts(feature.geometry));
   }
-  let best = null;
+  let bestRoad = null;
   for (const group of groups.values()) {
     const paths = mergeConnectedLines(group.parts);
     const projection = nearestPath(userPoint, paths);
-    if (projection && (!best || projection.distance < best.projection.distance)) best = { ...group, paths, projection };
+    if (projection && (!bestRoad || projection.distance < bestRoad.projection.distance)) {
+      bestRoad = { ...group, paths, projection };
+    }
   }
-  return best;
+  return { road: bestRoad, urban: nearestUrban, path: nearestPathCandidate };
 }
 
 function findNearestPk(features, idVial, userPoint) {
@@ -694,14 +749,22 @@ function nearestPortal(features, street, userPoint) {
     const props = feature.properties || {};
     const xy = pointFromFeature(feature);
     if (!xy) continue;
-    const type = String(getProperty(props, ['dtipo_porpk', 'tipo', 'tipo_elemento']) || '').toLowerCase();
-    if (type && !type.includes('portal')) continue;
+    const rawType = getProperty(props, ['dtipo_porpK', 'dtipo_porpk', 'tipo', 'tipo_elemento']);
+    const type = normalizeLayerText(rawType || '');
+    const num = getProperty(props, ['Portal_label', 'portal_label', 'numero_portal', 'numero', 'num_portal', 'portal']);
+    const extension = getProperty(props, ['extension', 'ext']);
+    // The ICV model defines dtipo_porpK as an integer coded domain (Portal/Pk).
+    // Text labels can be filtered directly. Numeric codes are not guessed here:
+    // retain only records carrying a portal label/extension, or no type at all.
+    const explicitPk = /(^|\b)(pk|punto kilometrico)(\b|$)/.test(type);
+    const numericCode = /^\d+$/.test(type);
+    const hasPortalFields = Boolean(getProperty(props, ['Portal_label', 'portal_label']) || extension);
+    if (explicitPk || (type && !numericCode && !/portal/.test(type))) continue;
+    if (numericCode && !hasPortalFields) continue;
     const id = normId(getProperty(props, ['id_vial', 'idvial']));
     const name = getProperty(props, ['nombre', 'name', 'nom_via', 'nom_calle']);
     const sameStreet = street && street.id && id && id === street.id;
     const sameName = street && street.name && name && String(name).toLocaleLowerCase() === String(street.name).toLocaleLowerCase();
-    const num = getProperty(props, ['Portal_label', 'portal_label', 'numero_portal', 'numero', 'num_portal', 'portal']);
-    const extension = getProperty(props, ['extension', 'ext']);
     const number = num ? `${num}${extension && !String(num).includes(String(extension)) ? ` ${extension}` : ''}`.trim() : null;
     portals.push({ feature, props, xy, id, name, number, distance: distance(userPoint, xy), sameStreet: Boolean(sameStreet || sameName) });
   }
@@ -767,14 +830,19 @@ async function lookupLocation(position, strictAccuracy) {
   const roadFeatures = roadResult.features || [];
   const portalFeatures = portalResult.features || [];
   const streetFeatures = streetResult.features || [];
-  const road = roadCandidates(roadFeatures, userPoint);
+  const catalogCandidates = roadCandidates(roadFeatures, userPoint);
+  const road = catalogCandidates.road;
+  const catalogUrban = catalogCandidates.urban;
   const matchedPkList = findNearestPk(pkFeatures, road ? road.id : '', userPoint);
   const nearestPk = matchedPkList[0] || null;
 
+  // Only road hierarchies from the ICV catalog (highway/basic/local/collector)
+  // can win as a road result. Urban and Camino segments are routed to the
+  // Callejero/path logic below instead of being mislabeled as a road.
   if (road && road.projection.distance <= CONFIG.roadSnapLimitMeters) {
     const interpolated = interpolatePk(pkFeatures, road, userPoint);
     const roadCode = fieldName([{ properties: road.props }], [
-      'designacion', 'designació', 'codigo', 'codi', 'cod_carretera', 'carretera', 'id_vial'
+      'designacion', 'designació', 'codigo', 'codi', 'cod_carretera', 'carretera', 'clau', 'id_vial'
     ]);
     const roadName = fieldName([{ properties: road.props }], [
       'nom_actual_catvias', 'nombre', 'name', 'denominacion', 'denominació', 'Carretera'
@@ -783,7 +851,7 @@ async function lookupLocation(position, strictAccuracy) {
       type: 'road', roadName, roadCode: roadCode && roadCode !== roadName ? roadCode : '',
       interpolated, nearestPk, roadDistance: road.projection.distance,
       accuracy, strictAccuracy, position, pathInfo,
-      roadPriority: pathInfo.status === 'found',
+      roadPriority: pathInfo.status === 'found' || Boolean(catalogCandidates.path && catalogCandidates.path.projection.distance <= CONFIG.pathSnapLimitMeters),
       sourceCounts: { pks: pkFeatures.length, roads: roadFeatures.length }
     };
   }
@@ -799,7 +867,27 @@ async function lookupLocation(position, strictAccuracy) {
       type: 'street', streetName: streetName || 'Callejero Digital Normalizado',
       number: portalUsable ? portal.number : null,
       portalDistance: portalUsable ? portal.distance : null,
-      streetDistance, accuracy, strictAccuracy, position, pathInfo,
+      streetDistance, accuracy, strictAccuracy, position,
+      // A street/portal match is an urban address. Do not expose a nearby
+      // Caminos feature as though it were the current street.
+      pathInfo: { ...pathInfo, status: 'suppressed-by-street' },
+      streetSource: 'Callejero Digital Normalizado',
+      sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length }
+    };
+  }
+
+  // Fallback for an urban segment present in RedCarreteras when the matching
+  // street/portal feature was not returned by the Callejero request.
+  if (catalogUrban && catalogUrban.projection.distance <= CONFIG.streetSnapLimitMeters) {
+    const urbanName = getProperty(catalogUrban.props, [
+      'nombre', 'name', 'nom_via', 'nom_calle', 'denominacion', 'denominació'
+    ]);
+    return {
+      type: 'street', streetName: urbanName ? String(urbanName) : 'Vía urbana sin nombre publicado', number: null,
+      portalDistance: null, streetDistance: catalogUrban.projection.distance,
+      accuracy, strictAccuracy, position,
+      pathInfo: { ...pathInfo, status: 'suppressed-by-street' },
+      streetSource: 'Catálogo del Sistema Viario · tramo clasificado como urbano',
       sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length }
     };
   }
@@ -813,7 +901,9 @@ async function lookupLocation(position, strictAccuracy) {
 
 function metres(value) { return Number.isFinite(value) ? `${value.toFixed(1)} m` : 'No disponible'; }
 
-function displayPathInfo(pathInfo, position) {
+function displayPathInfo(pathInfo, position, matchType) {
+  $('pathResult').hidden = matchType === 'street';
+  if (matchType === 'street') return;
   const info = pathInfo || { status: 'unavailable', layerTitle: 'Caminos', error: 'Sin datos de consulta.' };
   $('pathLayerName').textContent = info.layerTitle || info.layerName || 'Caminos';
   $('pathCoordinates').textContent = `${position.coords.latitude.toFixed(7)}, ${position.coords.longitude.toFixed(7)}`;
@@ -823,6 +913,10 @@ function displayPathInfo(pathInfo, position) {
     $('pathName').textContent = info.name || 'Camino del catálogo';
     $('pathDistance').textContent = metres(info.distance);
     $('pathStatus').textContent = `Coincidencia localizada (≤ ${CONFIG.pathSnapLimitMeters} m)`;
+  } else if (info.status === 'suppressed-by-street') {
+    $('pathName').textContent = 'No se clasifica como camino: se ha identificado una calle urbana';
+    $('pathDistance').textContent = 'No aplicable';
+    $('pathStatus').textContent = 'Prioridad del Callejero Digital Normalizado';
   } else if (info.status === 'not-found') {
     $('pathName').textContent = info.nearestName
       ? `No estás sobre el camino «${info.nearestName}»`
@@ -850,7 +944,7 @@ function displayMatch(match) {
   badge.textContent = match.strictAccuracy ? 'GPS ≤ 5 m' : 'GPS > 5 m';
   badge.classList.toggle('warning', !match.strictAccuracy);
   $('resultNote').className = 'result-note';
-  displayPathInfo(match.pathInfo, match.position);
+  displayPathInfo(match.pathInfo, match.position, match.type);
   if (match.type === 'road') {
     $('roadName').textContent = match.roadName;
     $('roadCodeRow').hidden = !match.roadCode;
@@ -878,17 +972,21 @@ function displayMatch(match) {
     $('roadCodeRow').hidden = true;
     $('streetName').textContent = match.streetName;
     $('streetNumber').textContent = match.number || 'No identificado';
-    $('streetMethod').textContent = match.number ? 'Portal más próximo del Callejero Digital Normalizado' : 'Se ha localizado la calle, pero no un número de portal fiable';
+    $('streetMethod').textContent = match.streetSource && match.streetSource.startsWith('Catálogo')
+      ? match.streetSource
+      : match.number ? 'Portal más próximo del Callejero Digital Normalizado' : 'Se ha localizado la calle, pero no un número de portal fiable';
     $('portalDistance').textContent = match.portalDistance === null ? 'No disponible' : metres(match.portalDistance);
     $('streetDistance').textContent = match.streetDistance === null ? 'No disponible' : metres(match.streetDistance);
-    $('resultNote').textContent = match.number
-      ? 'La dirección se ha asociado al portal más próximo del callejero oficial. La distancia indica la separación entre la posición GPS y el punto cartográfico del portal.'
-      : 'Se ha identificado el eje de calle, pero no existe un portal suficientemente próximo para asignar un número sin riesgo de error.';
+    $('resultNote').textContent = match.streetSource && match.streetSource.startsWith('Catálogo')
+      ? 'La posición coincide con un tramo que el Catálogo del Sistema Viario clasifica como vía urbana. No se asigna número de portal porque no se ha podido confirmar uno en el Callejero.'
+      : match.number
+        ? 'La dirección se ha asociado al portal más próximo del callejero oficial. La distancia indica la separación entre la posición GPS y el punto cartográfico del portal.'
+        : 'Se ha identificado el eje de calle, pero no existe un portal suficientemente próximo para asignar un número sin riesgo de error.';
   } else {
     $('roadCodeRow').hidden = true;
     $('resultNote').textContent = match.note;
   }
-  if (match.pathInfo && match.pathInfo.status === 'unavailable') {
+  if (match.type !== 'street' && match.pathInfo && match.pathInfo.status === 'unavailable') {
     $('resultNote').textContent += ` La capa Caminos no ha podido verificarse: ${match.pathInfo.error}`;
   }
   if (!match.strictAccuracy) {
@@ -910,12 +1008,14 @@ function resultAsText() {
     const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (interpolado)` : match.nearestPk ? `PK ${match.nearestPk.numberRaw} (hito más próximo)` : 'No disponible';
     details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nDistancia al eje viario: ${metres(match.roadDistance)}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}\nDistancia al hito PK: ${match.nearestPk ? metres(match.nearestPk.distance) : 'No disponible'}`;
   } else if (match.type === 'street') {
-    details = `\nCalle: ${match.streetName}\nNúmero: ${match.number || 'No identificado'}\nDistancia al portal: ${match.portalDistance === null ? 'No disponible' : metres(match.portalDistance)}\nDistancia al eje de calle: ${match.streetDistance === null ? 'No disponible' : metres(match.streetDistance)}`;
+    details = `\nCalle: ${match.streetName}\nFuente: ${match.streetSource || 'Callejero Digital Normalizado'}\nNúmero: ${match.number || 'No identificado'}\nDistancia al portal: ${match.portalDistance === null ? 'No disponible' : metres(match.portalDistance)}\nDistancia al eje de calle: ${match.streetDistance === null ? 'No disponible' : metres(match.streetDistance)}`;
   } else {
     details = `\nResultado viario: ${match.note || 'Sin coincidencia próxima'}`;
   }
   const pathInfo = match.pathInfo || {};
-  const pathText = pathInfo.status === 'found'
+  const pathText = match.type === 'street'
+    ? '\nCapa Caminos: no utilizada; la posición se ha identificado como vía urbana mediante el callejero.'
+    : pathInfo.status === 'found'
     ? `\nCamino del catálogo: ${pathInfo.name}\nCapa: ${pathInfo.layerTitle || pathInfo.layerName}\nDistancia al eje del camino: ${metres(pathInfo.distance)}`
     : pathInfo.status === 'not-found'
       ? `\nCaminos: no se detecta coincidencia sobre la capa (${pathInfo.layerTitle || pathInfo.layerName}).${pathInfo.nearestName ? ` Camino más próximo: ${pathInfo.nearestName} a ${metres(pathInfo.nearestDistance)}.` : ''}`
@@ -951,6 +1051,7 @@ function reportSections() {
     sections.push(
       { type: 'heading', text: 'CALLEJERO DIGITAL NORMALIZADO' },
       { type: 'row', text: `Calle: ${match.streetName}` },
+      { type: 'row', text: `Fuente: ${match.streetSource || 'Callejero Digital Normalizado'}` },
       { type: 'row', text: `Número de portal: ${match.number || 'No identificado'}` },
       { type: 'row', text: `Distancia al portal: ${match.portalDistance === null ? 'No disponible' : metres(match.portalDistance)}` },
       { type: 'row', text: `Distancia al eje de calle: ${match.streetDistance === null ? 'No disponible' : metres(match.streetDistance)}` }
@@ -959,8 +1060,10 @@ function reportSections() {
     sections.push({ type: 'heading', text: 'RESULTADO CARTOGRÁFICO' }, { type: 'row', text: match.note || 'Sin coincidencia próxima.' });
   }
   const pathInfo = match.pathInfo || {};
-  sections.push({ type: 'heading', text: 'CAMINOS · CARTOGRAFÍA ICV' });
-  if (pathInfo.status === 'found') {
+  if (match.type !== 'street') sections.push({ type: 'heading', text: 'CAMINOS · CARTOGRAFÍA ICV' });
+  if (match.type === 'street') {
+    // The official Callejero match suppresses nearby Caminos features in an urban street context.
+  } else if (pathInfo.status === 'found') {
     sections.push(
       { type: 'row', text: `Nombre del camino: ${pathInfo.name}` },
       { type: 'row', text: `Capa: ${pathInfo.layerTitle || pathInfo.layerName}` },
