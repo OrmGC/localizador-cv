@@ -1,6 +1,6 @@
 # Localizador CV · PWA · Versión 3
 
-Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
+Aplicación web progresiva orientada a Android para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
 
 ## Funciones
 
