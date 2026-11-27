@@ -112,3 +112,13 @@ Se han sustituido los iconos de la PWA (`icons/icon-192.png`, `icons/icon-512.pn
 ### Si el Xiaomi sigue mostrando el icono anterior
 
 Android puede conservar en el lanzador el icono de la instalación previa. Después de publicar V8: (1) desinstala/elimina la PWA anterior de la pantalla de inicio; (2) en Chrome abre la web, pulsa el candado/ajustes del sitio y borra los datos del sitio si sigue mostrando datos antiguos; (3) vuelve a abrir la URL y selecciona **Instalar aplicación**. No basta con recargar la ventana de una PWA ya instalada para forzar al lanzador a sustituir su icono.
+
+
+## Versión 9 · Solución reforzada de iconos
+
+- El icono visible de la cabecera y el escudo decorativo del panel principal se incrustan directamente en `index.html` como PNG, de modo que siguen apareciendo aunque el navegador resuelva mal una ruta de carpeta.
+- Se utiliza `manifest.webmanifest` (enlace de tipo PWA) y nombres de archivo nuevos y únicos `escudo-localizador-cv-*-v9.png`, evitando reutilizar iconos antiguos de caché.
+- Se actualiza el manifiesto con iconos `any` y `maskable`, favicon y Apple touch icon.
+- Service worker V9 precarga todos los nuevos recursos, elimina las cachés antiguas propias y solicita actualización sin reutilizar la caché HTTP.
+
+Para publicar: subir todo el contenido de esta carpeta a la raíz del repositorio GitHub Pages, sustituyendo los ficheros existentes y conservando la carpeta `icons`. Después, quitar la PWA antigua del lanzador e instalarla de nuevo desde Chrome.
