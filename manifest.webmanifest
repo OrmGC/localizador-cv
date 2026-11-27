@@ -1,0 +1,19 @@
+{
+  "id": "./",
+  "name": "Localizador CV · Carreteras, caminos, PK y callejero",
+  "short_name": "Localizador CV",
+  "description": "Consulta tu posición, carreteras, caminos, PK y dirección con cartografía oficial valenciana.",
+  "lang": "es-ES",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f3f6f5",
+  "theme_color": "#102b36",
+  "categories": ["navigation", "utilities", "travel"],
+  "icons": [
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#102b36">
+  <meta name="description" content="Localizador de coordenadas, puntos kilométricos y direcciones usando la cartografía oficial de la Comunitat Valenciana.">
+  <title>Localizador CV</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-mark" aria-hidden="true"><span>CV</span><i></i></div>
+      <div class="brand-copy">
+        <p class="eyebrow">CARTOGRAFÍA OFICIAL · GVA</p>
+        <h1>Localizador <span>CV</span></h1>
+      </div>
+      <div class="online-indicator" id="networkStatus"><span class="status-dot"></span><span id="networkText">En línea</span></div>
+    </header>
+
+    <main>
+      <section class="intro-card">
+        <div class="intro-copy">
+          <p class="eyebrow">POSICIÓN SOBRE EL TERRITORIO</p>
+          <h2>¿Dónde estoy<br><em>exactamente?</em></h2>
+          <p class="intro-text">Obtén tus coordenadas, identifica la carretera o camino y consulta el PK oficial o la dirección postal más próxima.</p>
+        </div>
+        <div class="target-art" aria-hidden="true"><div class="target-ring ring-a"></div><div class="target-ring ring-b"></div><div class="target-center"></div><span class="target-cross">+</span></div>
+      </section>
+
+      <section class="locate-panel" aria-labelledby="locateTitle">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">GEOPOSICIONAMIENTO</p>
+            <h2 id="locateTitle">Tu ubicación actual</h2>
+          </div>
+          <span class="precision-pill" id="precisionPill">Objetivo ≤ 5 metros</span>
+        </div>
+        <button class="locate-button" id="locateButton" type="button">
+          <span class="button-icon" aria-hidden="true">◎</span>
+          <span id="locateButtonText">Localizar mi posición</span>
+          <span class="button-arrow" aria-hidden="true">→</span>
+        </button>
+        <div class="gps-status" id="gpsStatus" role="status" aria-live="polite">
+          <span class="status-dot muted"></span>
+          <span id="gpsStatusText">Pulsa para activar el GPS de alta precisión.</span>
+        </div>
+        <div class="accuracy-row" id="accuracyRow" hidden>
+          <div><span class="muted-label">Precisión comunicada por el dispositivo</span><strong id="accuracyValue">—</strong></div>
+          <div class="accuracy-track"><span id="accuracyBar"></span></div>
+        </div>
+        <div class="accuracy-warning" id="accuracyWarning" role="alert" aria-live="assertive" hidden>
+          <strong>Precisión baja: más de 5 metros</strong>
+          <span id="accuracyWarningText">La posición todavía no cumple el umbral estricto. Puedes esperar a que mejore o aceptar la lectura actual. En interiores, el umbral estricto puede bloquear la localización; para un uso práctico, puedes aceptar esta lectura sabiendo que será menos precisa.</span>
+        </div>
+        <button class="accept-approx-button" id="approxButton" type="button" hidden>Aceptar de todos modos</button>
+        <p class="fine-print">La posición solo se valida automáticamente cuando Android comunica una precisión de 5 metros o mejor. El botón de aceptación permite continuar bajo tu responsabilidad cuando la precisión sea peor; puede ser útil en interiores.</p>
+      </section>
+
+      <section class="coordinates-card" id="coordinatesCard" hidden>
+        <div class="section-heading">
+          <div><p class="eyebrow">COORDENADAS GEOGRÁFICAS</p><h2>WGS84</h2></div>
+          <span class="live-tag"><span></span> POSICIÓN CAPTURADA</span>
+        </div>
+        <div class="coordinate-grid">
+          <div class="coordinate-cell"><span>LATITUD</span><strong id="latitudeValue">—</strong><button type="button" class="copy-small" data-copy="latitudeValue" aria-label="Copiar latitud">Copiar</button></div>
+          <div class="coordinate-cell"><span>LONGITUD</span><strong id="longitudeValue">—</strong><button type="button" class="copy-small" data-copy="longitudeValue" aria-label="Copiar longitud">Copiar</button></div>
+        </div>
+        <div class="coordinate-footer"><span id="coordinateAccuracy">Precisión GPS: —</span><button type="button" id="copyCoordinates">Copiar coordenadas</button></div>
+        <div class="acquired-row"><span>Fecha y hora de adquisición</span><strong id="acquisitionTime">—</strong></div>
+      </section>
+
+      <section class="result-card" id="resultCard" hidden>
+        <div class="section-heading result-heading">
+          <div><p class="eyebrow">RESULTADO CARTOGRÁFICO</p><h2 id="resultTitle">Localización encontrada</h2></div>
+          <span class="result-badge" id="resultBadge">—</span>
+        </div>
+        <div id="roadResult" hidden>
+          <div class="primary-result"><span class="result-icon">↗</span><div><span class="result-kicker">CARRETERA</span><strong id="roadName">—</strong></div></div>
+          <div class="pk-display"><span>PUNTO KILOMÉTRICO</span><strong id="pkValue">—</strong><small id="pkMethod">—</small></div>
+          <div class="detail-list">
+            <div id="roadCodeRow" hidden><span>Código / designación</span><strong id="roadCode">—</strong></div>
+            <div><span>PK oficial de referencia</span><strong id="pkReference">—</strong></div>
+            <div><span>Distancia al hito de referencia</span><strong id="pkDistance">—</strong></div>
+            <div id="roadMatchRow"><span>Distancia al eje de carretera</span><strong id="roadDistance">—</strong></div>
+          </div>
+        </div>
+        <div id="streetResult" hidden>
+          <div class="primary-result"><span class="result-icon">⌖</span><div><span class="result-kicker">DIRECCIÓN MÁS PRÓXIMA</span><strong id="streetName">—</strong></div></div>
+          <div class="address-display"><span>NÚMERO DE PORTAL</span><strong id="streetNumber">—</strong><small id="streetMethod">—</small></div>
+          <div class="detail-list">
+            <div><span>Distancia al portal</span><strong id="portalDistance">—</strong></div>
+            <div><span>Distancia al eje de calle</span><strong id="streetDistance">—</strong></div>
+          </div>
+        </div>
+        <div class="path-result" id="pathResult">
+          <div class="primary-result"><span class="result-icon">⌁</span><div><span class="result-kicker">CAMINOS · CARTOGRAFÍA ICV</span><strong id="pathName">Consultando capa Caminos…</strong></div></div>
+          <div class="detail-list">
+            <div><span>Capa / servicio</span><strong id="pathLayerName">—</strong></div>
+            <div><span>Coordenadas de la posición</span><strong id="pathCoordinates">—</strong></div>
+            <div><span>Distancia al eje del camino</span><strong id="pathDistance">—</strong></div>
+            <div><span>Estado de la consulta</span><strong id="pathStatus">—</strong></div>
+          </div>
+        </div>
+        <div class="result-note" id="resultNote"></div>
+        <div class="result-actions">
+          <button type="button" class="secondary-button" id="copyResult">Copiar resultado</button>
+          <button type="button" class="secondary-button" id="openMaps">Abrir mapa</button>
+          <button type="button" class="secondary-button capture-button" id="captureScreenshot">▣ Guardar captura PNG</button>
+        </div>
+      </section>
+
+      <section class="source-card">
+        <div class="source-icon" aria-hidden="true">⌁</div>
+        <div class="source-copy">
+          <strong>Fuentes cartográficas oficiales</strong>
+          <span>Institut Cartogràfic Valencià · WFS 0901_Viarias</span>
+          <a href="https://visor.gva.es/visor/?capasids=0901_Viarias;CatalogoViarioCV.RedCarreteras,0901_Viarias;CatalogoViarioCV.PKs,0901_Viarias;Callejero.Portales,0901_Viarias;Callejero.Calles" target="_blank" rel="noopener noreferrer">Abrir capas en el visor de la GVA ↗</a>
+        </div>
+      </section>
+
+      <section class="notice-card">
+        <strong>Sobre la precisión del PK</strong>
+        <p>La capa oficial contiene hitos kilométricos puntuales. Cuando la posición cae entre dos hitos de la misma carretera, la app puede calcular una interpolación sobre el eje viario disponible; se identifica como estimación y no como un PK certificado por la Generalitat.</p>
+      </section>
+    </main>
+
+    <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="./app.js" defer></script>
+</body>
+</html>
