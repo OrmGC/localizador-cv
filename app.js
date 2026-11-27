@@ -3,25 +3,30 @@
 const CONFIG = {
   wfsUrl: 'https://terramapas.icv.gva.es/0901_Viarias',
   strictAccuracyMeters: 5,
-  gpsTimeoutMs: 65000,
   searchRadiusMeters: 2200,
   roadSnapLimitMeters: 55,
   streetSnapLimitMeters: 125,
   portalSnapLimitMeters: 85,
   pkMarkerSnapLimitMeters: 35,
   pathSnapLimitMeters: 35,
+  // After manual acceptance, repeat the cartographic query only when the
+  // best GPS reading materially improves. The GPS watch itself has no limit.
+  gpsRefreshAccuracyDeltaMeters: 1.5,
+  gpsRefreshMovementMeters: 12,
   maxFeatures: 1500
 };
 
 const $ = id => document.getElementById(id);
 const state = {
   watchId: null,
-  timerId: null,
   bestPosition: null,
   currentPosition: null,
   match: null,
   acceptedLowAccuracy: false,
   busy: false,
+  lookupRequestId: 0,
+  lastLookupPosition: null,
+  lastLookupAccuracy: Infinity,
   toastTimer: null,
   pathsLayerDiscovery: null
 };
@@ -58,8 +63,8 @@ function updateAccuracy(position) {
   $('accuracyWarning').hidden = accurate;
   if (!accurate) {
     $('accuracyWarningText').textContent = state.acceptedLowAccuracy
-      ? `Has aceptado continuar con una precisión comunicada de ± ${accuracy.toFixed(1)} metros. El resultado queda marcado como de baja precisión.`
-      : `Android comunica ± ${accuracy.toFixed(1)} metros. La app no validará automáticamente esta posición: espera a mejorar o acepta expresamente continuar. En interiores, el umbral estricto puede bloquear la localización; aceptar esta lectura puede ser más práctico, aunque será menos precisa.`;
+      ? `Has aceptado continuar con una precisión comunicada de ± ${accuracy.toFixed(1)} metros. La app mantiene la búsqueda GPS activa indefinidamente y actualizará el resultado cuando consiga una lectura mejor.`
+      : `Android comunica ± ${accuracy.toFixed(1)} metros. La app seguirá buscando sin límite de tiempo. No validará automáticamente esta lectura; puedes esperar a que mejore o aceptar expresamente continuar. En interiores, el umbral estricto puede bloquear la localización.`;
     $('approxButton').hidden = state.acceptedLowAccuracy || !state.bestPosition;
   } else {
     $('approxButton').hidden = true;
@@ -68,9 +73,7 @@ function updateAccuracy(position) {
 
 function stopWatching() {
   if (state.watchId !== null) navigator.geolocation.clearWatch(state.watchId);
-  if (state.timerId !== null) clearTimeout(state.timerId);
   state.watchId = null;
-  state.timerId = null;
 }
 
 function startLocation() {
@@ -84,65 +87,109 @@ function startLocation() {
     return;
   }
   stopWatching();
+  state.lookupRequestId += 1; // invalidate any older WFS request still in flight
   state.bestPosition = null;
   state.currentPosition = null;
   state.match = null;
   state.acceptedLowAccuracy = false;
+  state.lastLookupPosition = null;
+  state.lastLookupAccuracy = Infinity;
   $('approxButton').hidden = true;
   $('accuracyWarning').hidden = true;
   $('coordinatesCard').hidden = true;
   $('resultCard').hidden = true;
   $('accuracyRow').hidden = true;
   setBusy(true, 'Buscando señal GPS…');
-  setGpsStatus('Solicitando permiso y buscando una lectura de 5 m o mejor. Mantén el móvil con el cielo despejado.', 'waiting');
+  setGpsStatus('Buscando ubicación con máxima precisión. La búsqueda no tiene límite de tiempo; puedes aceptar una lectura superior a 5 m y la app seguirá buscando.', 'waiting');
 
+  // Deliberately omit the `timeout` option: its default is Infinity. A GPS
+  // timeout must not cancel the continuous watch, especially indoors.
   state.watchId = navigator.geolocation.watchPosition(onPosition, onLocationError, {
     enableHighAccuracy: true,
-    maximumAge: 0,
-    timeout: 30000
+    maximumAge: 0
   });
-  state.timerId = setTimeout(() => {
-    stopWatching();
-    setBusy(false);
-    if (state.bestPosition) {
-      const accuracy = state.bestPosition.coords.accuracy;
-      setGpsStatus(`No se ha alcanzado el umbral de 5 metros. La mejor lectura es ± ${accuracy.toFixed(1)} metros.`, 'error');
-      $('accuracyWarning').hidden = false;
-      $('approxButton').hidden = false;
-      $('locateButtonText').textContent = 'Volver a intentar';
-    } else {
-      setGpsStatus('No se ha recibido una posición. Comprueba los permisos y vuelve a intentarlo.', 'error');
-      $('locateButtonText').textContent = 'Reintentar localización';
-    }
-  }, CONFIG.gpsTimeoutMs);
+}
+
+function shouldRefreshAcceptedLookup(position) {
+  if (!state.lastLookupPosition) return true;
+  const accuracyGain = state.lastLookupAccuracy - Number(position.coords.accuracy);
+  const last = state.lastLookupPosition.coords;
+  const nowPoint = lonLatToUtm30(position.coords.longitude, position.coords.latitude);
+  const lastPoint = lonLatToUtm30(last.longitude, last.latitude);
+  const moved = distance(nowPoint, lastPoint);
+  return accuracyGain >= CONFIG.gpsRefreshAccuracyDeltaMeters || moved >= CONFIG.gpsRefreshMovementMeters;
 }
 
 function onPosition(position) {
   const accuracy = Number(position.coords.accuracy);
-  if (!state.bestPosition || accuracy < state.bestPosition.coords.accuracy) state.bestPosition = position;
-  updateAccuracy(state.bestPosition);
-  const currentAccuracy = state.bestPosition.coords.accuracy;
-  setGpsStatus(`Señal recibida. Precisión comunicada: ± ${currentAccuracy.toFixed(1)} metros. ${currentAccuracy <= CONFIG.strictAccuracyMeters ? 'Umbral cumplido.' : 'Esperando una lectura de 5 metros o mejor…'}`, currentAccuracy <= CONFIG.strictAccuracyMeters ? 'good' : 'waiting');
+  if (!Number.isFinite(accuracy)) return;
 
-  if (currentAccuracy <= CONFIG.strictAccuracyMeters && !state.match) {
+  const previousBest = state.bestPosition;
+  const isBetter = !previousBest || accuracy < Number(previousBest.coords.accuracy);
+  if (isBetter) state.bestPosition = position;
+
+  // Once the user accepts a low-precision fix, use each new GPS reading
+  // (not only the historic best-accuracy reading) so movement is reflected.
+  if (state.acceptedLowAccuracy) {
+    updateAccuracy(position);
+    if (accuracy <= CONFIG.strictAccuracyMeters) {
+      state.acceptedLowAccuracy = false;
+      state.bestPosition = position;
+      state.currentPosition = position;
+      showCoordinates(position);
+      stopWatching();
+      setGpsStatus(`Precisión de ± ${accuracy.toFixed(1)} metros: umbral de 5 m cumplido. Consultando cartografía…`, 'good');
+      $('approxButton').hidden = true;
+      setBusy(true, 'Consultando cartografía…');
+      runLookup(position, true);
+      return;
+    }
+
+    setGpsStatus(`Aceptación manual activa. Última lectura ± ${accuracy.toFixed(1)} m; la búsqueda GPS continúa sin límite de tiempo y actualizará el resultado al mejorar la precisión o cambiar la posición.`, 'waiting');
+    if (!state.busy && shouldRefreshAcceptedLookup(position)) runLookup(position, false);
+    return;
+  }
+
+  // Before manual acceptance, keep the most accurate reading while waiting
+  // indefinitely for the strict 5 m threshold.
+  const best = state.bestPosition;
+  const bestAccuracy = Number(best.coords.accuracy);
+  updateAccuracy(best);
+
+  if (bestAccuracy <= CONFIG.strictAccuracyMeters) {
+    state.acceptedLowAccuracy = false;
+    state.currentPosition = best;
+    showCoordinates(best);
     stopWatching();
-    state.currentPosition = state.bestPosition;
+    setGpsStatus(`Precisión de ± ${bestAccuracy.toFixed(1)} metros: umbral de 5 m cumplido. Consultando cartografía…`, 'good');
     $('approxButton').hidden = true;
     setBusy(true, 'Consultando cartografía…');
-    showCoordinates(state.currentPosition);
-    runLookup(state.currentPosition, true);
+    runLookup(best, true);
+    return;
   }
+
+  if (isBetter) {
+    setGpsStatus(`Señal recibida: ± ${bestAccuracy.toFixed(1)} metros. Continúo buscando una precisión de 5 m o mejor, sin límite de tiempo.`, 'waiting');
+  }
+  $('approxButton').hidden = false;
+  setBusy(false);
 }
 
 function onLocationError(error) {
-  stopWatching();
-  setBusy(false);
-  let message = 'No se ha podido obtener la ubicación.';
-  if (error.code === 1) message = 'Permiso de ubicación denegado. Actívalo para este sitio en los ajustes de Chrome.';
-  else if (error.code === 2) message = 'No hay una señal de ubicación disponible. Comprueba que el GPS esté activado.';
-  else if (error.code === 3) message = 'El GPS ha tardado demasiado. Inténtalo en una zona abierta.';
-  setGpsStatus(message, 'error');
-  $('locateButtonText').textContent = 'Reintentar localización';
+  let message = 'No se ha podido obtener una lectura de ubicación. La búsqueda seguirá activa.';
+  if (error.code === 1) {
+    message = 'Permiso de ubicación denegado. Actívalo para este sitio en los ajustes de Chrome.';
+    stopWatching();
+    setBusy(false);
+    $('locateButtonText').textContent = 'Reintentar localización';
+  } else if (error.code === 2) {
+    message = 'La ubicación no está disponible en este momento. La app seguirá intentándolo; comprueba que los servicios de ubicación estén activados.';
+    setBusy(false);
+  } else if (error.code === 3) {
+    message = 'Una lectura ha tardado demasiado. La búsqueda continua permanece activa y seguirá esperando nuevas lecturas.';
+    setBusy(false);
+  }
+  setGpsStatus(message, error.code === 1 ? 'error' : 'waiting');
 }
 
 function useApproximatePosition() {
@@ -151,13 +198,13 @@ function useApproximatePosition() {
   if (!Number.isFinite(accuracy) || accuracy <= CONFIG.strictAccuracyMeters) return;
   state.acceptedLowAccuracy = true;
   state.currentPosition = state.bestPosition;
-  stopWatching();
-  $('approxButton').hidden = true;
+  // IMPORTANT: do not stop watchPosition here. It remains active indefinitely
+  // and a later fix <= 5 m automatically replaces the manually accepted fix.
   updateAccuracy(state.currentPosition);
   $('accuracyWarning').hidden = false;
   showCoordinates(state.currentPosition);
   setBusy(true, 'Consultando cartografía…');
-  setGpsStatus(`Has aceptado continuar con una precisión de ± ${accuracy.toFixed(1)} metros, superior a 5 metros.`, 'error');
+  setGpsStatus(`Has aceptado ± ${accuracy.toFixed(1)} metros. Resultado provisional; la búsqueda GPS sigue activa hasta conseguir una lectura mejor.`, 'waiting');
   runLookup(state.currentPosition, false);
 }
 
@@ -350,14 +397,15 @@ function gmlGeometry(node) {
   const findFirst = names => descendants.find(item => names.includes(xmlLocalName(item)));
   const nodeDimension = Number(node.getAttribute && (node.getAttribute('srsDimension') || node.getAttribute('dimension'))) || 0;
   const posList = findFirst(['posList', 'coordinates']);
-  // ICV viaria geometries are 3D (X, Y, Z). In GML the srsDimension
-  // attribute is commonly declared on posList/pos, not on LineString.
-  // Read it from the actual coordinate element to avoid pairing Z with X.
-  const listDimension = Number(posList && (posList.getAttribute('srsDimension') || posList.getAttribute('dimension'))) || nodeDimension || 2;
+  // The ICV model specifies all geometry coordinates in X/Y/Z (3D),
+  // even when a GML response omits srsDimension on posList/LineString.
+  // Default to 3 for this service, otherwise every third ordinate (Z)
+  // can be misread as the next vertex's X coordinate and displace streets.
+  const listDimension = Number(posList && (posList.getAttribute('srsDimension') || posList.getAttribute('dimension'))) || nodeDimension || 3;
   const positions = posList ? gmlNumberPairs(posList.textContent, listDimension) : [];
   if (name === 'Point') {
     const pos = findFirst(['pos', 'coordinates']);
-    const pointDimension = Number(pos && (pos.getAttribute('srsDimension') || pos.getAttribute('dimension'))) || nodeDimension || 2;
+    const pointDimension = Number(pos && (pos.getAttribute('srsDimension') || pos.getAttribute('dimension'))) || nodeDimension || 3;
     const coords = pos ? gmlNumberPairs(pos.textContent, pointDimension) : positions;
     return coords.length ? { type: 'Point', coordinates: coords[0] } : null;
   }
@@ -366,7 +414,10 @@ function gmlGeometry(node) {
     return points.length ? { type: 'MultiPoint', coordinates: points } : null;
   }
   if (['LineString', 'Curve', 'LineStringSegment'].includes(name)) {
-    const coords = positions.length ? positions : descendants.filter(item => xmlLocalName(item) === 'pos').flatMap(item => gmlNumberPairs(item.textContent, srsDimension));
+    const coords = positions.length ? positions : descendants.filter(item => xmlLocalName(item) === 'pos').flatMap(item => {
+      const posDimension = Number(item.getAttribute && (item.getAttribute('srsDimension') || item.getAttribute('dimension'))) || nodeDimension || 3;
+      return gmlNumberPairs(item.textContent, posDimension);
+    });
     return coords.length >= 2 ? { type: 'LineString', coordinates: coords } : null;
   }
   if (['MultiLineString', 'MultiCurve'].includes(name)) {
@@ -520,26 +571,26 @@ async function discoverPathsLayer() {
     if (xml.querySelector('parsererror')) throw new Error('El servicio WFS no ha devuelto un documento GetCapabilities válido.');
     const featureTypes = Array.from(xml.getElementsByTagNameNS('*', 'FeatureType')).map(node => ({
       name: getXmlChildText(node, 'Name'),
-      title: getXmlChildText(node, 'Title'),
-      abstract: getXmlChildText(node, 'Abstract')
+      title: getXmlChildText(node, 'Title')
     })).filter(item => item.name);
-    const matches = featureTypes.map(item => {
-      const nameText = normalizeLayerText(item.name);
-      const titleText = normalizeLayerText(item.title);
-      const combined = `${nameText} ${titleText} ${normalizeLayerText(item.abstract)}`;
-      const isCaminos = /\bcaminos?\b/.test(combined) || /\bcamins?\b/.test(combined);
-      if (!isCaminos) return null;
-      let score = 1;
-      if (titleText === 'caminos' || titleText === 'camins') score += 100;
-      if (/\.(caminos?|camins?)$/.test(nameText)) score += 80;
-      if (/\bcaminos?\b/.test(titleText) || /\bcamins?\b/.test(titleText)) score += 30;
-      if (/naturales|senderos|rutas|itinerarios/.test(combined)) score -= 20;
-      return { ...item, score };
-    }).filter(Boolean).sort((a, b) => b.score - a.score);
-    if (!matches.length) {
-      throw new Error('El WFS 0901_Viarias no anuncia ninguna capa con nombre o título «Caminos». No se ha asignado un camino por aproximación de otra capa.');
+
+    // Never inspect the Abstract/description here. The RedCarreteras layer's
+    // metadata mentions “Camino-Vial urbano” and “Camino de servicio”; matching
+    // that free text caused an entire street/road layer to be mistaken for
+    // the separate Caminos dataset.
+    const isDedicatedPathLayer = item => {
+      const layerParts = normalizeLayerText(item.name).split(/[._:/\-]+/).filter(Boolean);
+      const title = normalizeLayerText(item.title);
+      const nameIsPathsLayer = ['caminos', 'camins'].includes(layerParts[layerParts.length - 1]);
+      const titleIsPathsLayer = title === 'caminos' || title === 'camins'
+        || /(?:^|\s)(?:caminos|camins)$/.test(title);
+      return nameIsPathsLayer || titleIsPathsLayer;
+    };
+    const match = featureTypes.find(isDedicatedPathLayer);
+    if (!match) {
+      throw new Error('El servicio WFS 0901_Viarias no publica una capa independiente cuyo nombre o título sea «Caminos». No se utilizará RedCarreteras como sustituto.');
     }
-    return matches[0];
+    return match;
   })();
   try {
     return await state.pathsLayerDiscovery;
@@ -617,19 +668,36 @@ function catalogSegmentClass(props) {
   const vialType = normalizeLayerText(getProperty(props, [
     'dtipovial', 'tipo_vial', 'tipovial', 'tipo'
   ]) || '');
-  const combined = `${hierarchy} ${physicalClass} ${vialType}`;
-  const majorRoadHierarchy = /autopista|autovia|red basica|red local|via colectora/.test(hierarchy);
-  // Camino-Vial urbano is an explicit urban classification. A main
-  // catalog hierarchy (e.g. Red local) remains a road even when its physical
-  // section is marked Urbano as it crosses a town.
-  const explicitUrbanHierarchy = /camino-vial urbano|cami-vial urba/.test(hierarchy);
-  const urbanClass = /\burbano\b|\burba\b/.test(`${physicalClass} ${vialType}`);
-  const urban = explicitUrbanHierarchy || (urbanClass && !majorRoadHierarchy);
-  const servicePath = /camino de servicio|cami de servei|auxiliar-camino|auxiliar-cami/.test(combined);
-  const path = !urban && !majorRoadHierarchy && (/\bcamino\b|\bcami\b/.test(combined) || servicePath);
-  // The ICV model differentiates Urban, Camino and Camino-Vial urbano
-  // from the road hierarchies (Autopista, Red básica/local, Vía colectora).
-  return { urban, path, servicePath, majorRoadHierarchy, hierarchy, physicalClass, vialType };
+  const roadCode = normalizeLayerText(getProperty(props, ['clau', 'codigo_carretera', 'codi_carretera']) || '');
+
+  // These are the ICV model's actual discriminators: jerarquia, clase and
+  // dtipovial. Use the road/street type as well as the physical class; relying
+  // on the word "Camino" alone was causing urban street features to leak into
+  // the path category.
+  const mainRoadHierarchy = /autopista|autovia|red basica|red local|via colectora/.test(hierarchy);
+  const hierarchyStreet = /camino-vial urbano|cami-vial urba/.test(hierarchy);
+  const physicalUrban = /\burbano\b|\burba\b/.test(physicalClass);
+  const streetType = /^(calle|carrer|avenida|avinguda|plaza|placa|paseo|passeig|travesia|travessia|ronda|glorieta|rambla|callejon|carrero|bulevar|boulevard|gran via)(?:\b|$)/.test(vialType);
+  const explicitStreet = hierarchyStreet || physicalUrban || streetType;
+
+  const servicePath = /auxiliar-camino de servicio|auxiliar-cami de servei|camino de servicio|cami de servei/.test(hierarchy);
+  const physicalPath = /^(camino|cami)(?:\s*\/\s*(camino|cami))?$/.test(physicalClass);
+  const hierarchyPath = /^(camino|cami)$/.test(hierarchy);
+  const vialTypePath = /^(camino|cami|pista|sendero|via pecuaria|via de servicio)(?:\b|$)/.test(vialType);
+  const path = !explicitStreet && !mainRoadHierarchy && (servicePath || physicalPath || hierarchyPath || vialTypePath);
+  const physicalRoad = /^(autopista|autovia|carretera convencional)(?:\s*\/.*)?$/.test(physicalClass)
+    || /^(autopista|autovia|carretera)(?:\b|$)/.test(vialType);
+
+  // clau is the CEGESEM road code. The physical class "Carretera
+  // convencional" is also an explicit road designation; a generic name alone
+  // must never turn a street into a carretera. Urban/path classes take priority.
+  const road = !explicitStreet && !path && (mainRoadHierarchy || physicalRoad || Boolean(roadCode));
+  const urban = explicitStreet;
+  return {
+    kind: road ? 'road' : urban ? 'street' : path ? 'path' : 'other',
+    urban, path, road, servicePath, mainRoadHierarchy,
+    hierarchy, physicalClass, vialType, roadCode
+  };
 }
 
 function projectFeatureLines(feature, userPoint) {
@@ -652,14 +720,15 @@ function roadCandidates(features, userPoint) {
     if (!projected) continue;
 
     const candidate = { id, props, paths: projected.paths, projection: projected.projection, classification };
-    if (classification.urban) {
+    if (classification.kind === 'street') {
       if (!nearestUrban || candidate.projection.distance < nearestUrban.projection.distance) nearestUrban = candidate;
       continue;
     }
-    if (classification.path) {
+    if (classification.kind === 'path') {
       if (!nearestPathCandidate || candidate.projection.distance < nearestPathCandidate.projection.distance) nearestPathCandidate = candidate;
       continue;
     }
+    if (classification.kind !== 'road') continue;
 
     const categoryKey = `${classification.hierarchy}|${classification.physicalClass}|${classification.vialType}`;
     const key = `${id || `feature-${groups.size}`}|${categoryKey}`;
@@ -731,16 +800,28 @@ function interpolatePk(pkFeatures, road, userPoint) {
 }
 
 function nearestStreet(features, userPoint) {
-  let best = null;
+  let bestNamed = null;
+  let bestAny = null;
   for (const feature of features) {
     const props = feature.properties || {};
     const parts = geometryLineParts(feature.geometry);
     if (!parts.length) continue;
     const paths = parts.map(part => part.map(featureXY).filter(Boolean)).filter(part => part.length >= 2);
     const projection = nearestPath(userPoint, paths);
-    if (projection && (!best || projection.distance < best.projection.distance)) best = { feature, props, projection, id: normId(getProperty(props, ['id_vial', 'id_tramo', 'id'])), name: getProperty(props, ['nombre', 'name', 'nom_via', 'nom_calle', 'via']) };
+    if (!projection) continue;
+    const candidate = {
+      feature, props, projection,
+      id: normId(getProperty(props, ['id_vial', 'id_tramo', 'id'])),
+      name: getProperty(props, ['nombre', 'name', 'nom_via', 'nom_calle', 'via', 'nombre_via', 'nom'])
+    };
+    if (!bestAny || projection.distance < bestAny.projection.distance) bestAny = candidate;
+    if (candidate.name && (!bestNamed || projection.distance < bestNamed.projection.distance)) bestNamed = candidate;
   }
-  return best;
+  // The ICV Callejero is the authoritative urban-address network. Prefer a
+  // named street edge within the wider urban search window over an unnamed
+  // nearby edge; never infer a "Camino" from the absence of one nearest edge.
+  if (bestNamed && bestNamed.projection.distance <= CONFIG.streetSnapLimitMeters) return bestNamed;
+  return bestAny;
 }
 
 function nearestPortal(features, street, userPoint) {
@@ -781,18 +862,32 @@ function fieldName(features, propsAliases) {
 }
 
 async function runLookup(position, strictAccuracy) {
+  const requestId = ++state.lookupRequestId;
+  state.lastLookupPosition = position;
+  state.lastLookupAccuracy = Number(position.coords.accuracy);
   try {
     const match = await lookupLocation(position, strictAccuracy);
+    if (requestId !== state.lookupRequestId) return;
+    state.currentPosition = position;
+    showCoordinates(position);
     displayMatch(match);
     setBusy(false);
     $('locateButtonText').textContent = 'Actualizar mi posición';
-    if (match.type === 'not-found') setGpsStatus('Coordenadas capturadas; no se ha localizado una vía o portal cercano en las capas consultadas.', 'error');
-    else setGpsStatus('Consulta cartográfica completada.', strictAccuracy ? 'good' : 'error');
+    if (match.type === 'not-found') {
+      setGpsStatus(state.watchId !== null
+        ? 'Coordenadas capturadas; sigo buscando una lectura mejor. No se ha identificado una vía cercana en las capas consultadas.'
+        : 'Coordenadas capturadas; no se ha localizado una vía cercana en las capas consultadas.', 'error');
+    } else {
+      setGpsStatus(state.watchId !== null
+        ? 'Consulta cartográfica completada. La búsqueda GPS continúa activa.'
+        : 'Consulta cartográfica completada.', strictAccuracy ? 'good' : 'waiting');
+    }
   } catch (error) {
+    if (requestId !== state.lookupRequestId) return;
     setBusy(false);
     $('locateButtonText').textContent = 'Reintentar consulta';
     setGpsStatus(`No se ha podido completar la consulta cartográfica: ${error.message}`, 'error');
-    $('resultCard').hidden = true;
+    if (!state.match) $('resultCard').hidden = true;
   }
 }
 
@@ -802,8 +897,8 @@ async function lookupLocation(position, strictAccuracy) {
   const userPoint = lonLatToUtm30(lon, lat);
   const accuracy = position.coords.accuracy;
   const roadBBox = makeBBox(userPoint, CONFIG.searchRadiusMeters);
-  const urbanBBox = makeBBox(userPoint, 450);
-  setGpsStatus('Consultando PKs, carreteras, caminos y callejero del ICV…', 'waiting');
+  const urbanBBox = makeBBox(userPoint, Math.max(450, Math.min(850, accuracy * 3)));
+  setGpsStatus('Consultando cartografía del ICV: carreteras, callejero y, si existe como capa independiente, Caminos…', 'waiting');
 
   const requests = await Promise.all([
     fetchWfs('CatalogoViarioCV.PKs', roadBBox).then(features => ({ features })).catch(error => ({ error })),
@@ -824,7 +919,7 @@ async function lookupLocation(position, strictAccuracy) {
     status: 'unavailable',
     layerName: 'Capa Caminos',
     layerTitle: 'Caminos',
-    error: pathsResult.pathError ? pathsResult.pathError.message : 'La consulta de Caminos no ha devuelto datos.'
+    error: pathsResult.pathError ? pathsResult.pathError.message : 'La capa Caminos no ha devuelto datos.'
   };
   const pkFeatures = pkResult.features || [];
   const roadFeatures = roadResult.features || [];
@@ -833,13 +928,41 @@ async function lookupLocation(position, strictAccuracy) {
   const catalogCandidates = roadCandidates(roadFeatures, userPoint);
   const road = catalogCandidates.road;
   const catalogUrban = catalogCandidates.urban;
+  const catalogPath = catalogCandidates.path;
   const matchedPkList = findNearestPk(pkFeatures, road ? road.id : '', userPoint);
   const nearestPk = matchedPkList[0] || null;
 
-  // Only road hierarchies from the ICV catalog (highway/basic/local/collector)
-  // can win as a road result. Urban and Camino segments are routed to the
-  // Callejero/path logic below instead of being mislabeled as a road.
-  if (road && road.projection.distance <= CONFIG.roadSnapLimitMeters) {
+  const street = nearestStreet(streetFeatures, userPoint);
+  const portal = nearestPortal(portalFeatures, street, userPoint);
+  const streetLineName = street && street.name ? String(street.name).trim() : '';
+  const streetDistance = street ? street.projection.distance : null;
+  // If no named Callejero axis was returned, a nearby official portal can
+  // identify the street. Prefer a portal if it is closer than a mismatched edge.
+  const portalIsCloserThanStreetAxis = Boolean(portal && streetDistance !== null && portal.distance < streetDistance);
+  const portalUsable = Boolean(portal && portal.distance <= CONFIG.portalSnapLimitMeters
+    && (portal.sameStreet || !streetLineName || portal.distance <= 18 || portalIsCloserThanStreetAxis));
+  const streetUsable = Boolean(street && streetDistance <= CONFIG.streetSnapLimitMeters);
+  const preferPortalName = Boolean(portalUsable && portal && portal.name
+    && (!streetLineName || (!portal.sameStreet && portalIsCloserThanStreetAxis)));
+  const streetName = preferPortalName ? portal.name
+    : streetLineName || (portalUsable && portal && portal.name) || (portal && portal.name) || '';
+  const catalogUrbanDistance = catalogUrban ? catalogUrban.projection.distance : null;
+  const catalogUrbanUsable = Boolean(catalogUrban && catalogUrbanDistance <= CONFIG.streetSnapLimitMeters);
+  const streetEvidenceDistances = [
+    streetUsable ? streetDistance : null,
+    portalUsable ? portal.distance : null,
+    catalogUrbanUsable ? catalogUrbanDistance : null
+  ].filter(Number.isFinite);
+  const nearestStreetEvidence = streetEvidenceDistances.length ? Math.min(...streetEvidenceDistances) : null;
+  const streetMatchAvailable = streetUsable || portalUsable || catalogUrbanUsable;
+
+  // A road wins over a Camino at an intersection. If a Callejero edge or
+  // portal is materially closer than the road axis, however, report the street;
+  // within a 5 m tie the road keeps priority to avoid unstable flip-flopping.
+  const roadWithinSnap = Boolean(road && road.projection.distance <= CONFIG.roadSnapLimitMeters);
+  const roadWins = roadWithinSnap && (!streetMatchAvailable
+    || road.projection.distance <= nearestStreetEvidence + 5);
+  if (roadWins) {
     const interpolated = interpolatePk(pkFeatures, road, userPoint);
     const roadCode = fieldName([{ properties: road.props }], [
       'designacion', 'designació', 'codigo', 'codi', 'cod_carretera', 'carretera', 'clau', 'id_vial'
@@ -850,60 +973,83 @@ async function lookupLocation(position, strictAccuracy) {
     return {
       type: 'road', roadName, roadCode: roadCode && roadCode !== roadName ? roadCode : '',
       interpolated, nearestPk, roadDistance: road.projection.distance,
-      accuracy, strictAccuracy, position, pathInfo,
-      roadPriority: pathInfo.status === 'found' || Boolean(catalogCandidates.path && catalogCandidates.path.projection.distance <= CONFIG.pathSnapLimitMeters),
+      accuracy, strictAccuracy, position,
+      source: 'Catálogo del Sistema Viario',
+      roadPriority: Boolean(catalogPath && catalogPath.projection.distance <= CONFIG.pathSnapLimitMeters)
+        || pathInfo.status === 'found',
       sourceCounts: { pks: pkFeatures.length, roads: roadFeatures.length }
     };
   }
 
-  const street = nearestStreet(streetFeatures, userPoint);
-  const portal = nearestPortal(portalFeatures, street, userPoint);
-  const streetName = (street && street.name) || (portal && portal.name) || '';
-  const streetDistance = street ? street.projection.distance : null;
-  const portalUsable = portal && portal.distance <= CONFIG.portalSnapLimitMeters && (portal.sameStreet || !streetName || portal.distance <= 18);
-  const streetUsable = street && streetDistance <= CONFIG.streetSnapLimitMeters;
   if (streetUsable || portalUsable) {
     return {
       type: 'street', streetName: streetName || 'Callejero Digital Normalizado',
       number: portalUsable ? portal.number : null,
       portalDistance: portalUsable ? portal.distance : null,
       streetDistance, accuracy, strictAccuracy, position,
-      // A street/portal match is an urban address. Do not expose a nearby
-      // Caminos feature as though it were the current street.
-      pathInfo: { ...pathInfo, status: 'suppressed-by-street' },
       streetSource: 'Callejero Digital Normalizado',
       sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length }
     };
   }
 
-  // Fallback for an urban segment present in RedCarreteras when the matching
-  // street/portal feature was not returned by the Callejero request.
-  if (catalogUrban && catalogUrban.projection.distance <= CONFIG.streetSnapLimitMeters) {
+  // The Catalog's explicit Camino-Vial urbano / Urbano classes are addresses,
+  // not caminos. Keep that category as street even if a portal was not returned.
+  if (catalogUrbanUsable) {
     const urbanName = getProperty(catalogUrban.props, [
       'nombre', 'name', 'nom_via', 'nom_calle', 'denominacion', 'denominació'
     ]);
     return {
       type: 'street', streetName: urbanName ? String(urbanName) : 'Vía urbana sin nombre publicado', number: null,
-      portalDistance: null, streetDistance: catalogUrban.projection.distance,
+      portalDistance: null, streetDistance: catalogUrbanDistance,
       accuracy, strictAccuracy, position,
-      pathInfo: { ...pathInfo, status: 'suppressed-by-street' },
       streetSource: 'Catálogo del Sistema Viario · tramo clasificado como urbano',
       sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length }
     };
   }
 
+  // Only a dedicated feature type discovered by exact layer name/title can be
+  // presented as the Caminos layer. An explicit service-road type from the
+  // viario catalogue is a separate, clearly identified fallback.
+  if (pathInfo.status === 'found') {
+    return {
+      type: 'path', pathInfo, pathName: pathInfo.name,
+      pathDistance: pathInfo.distance,
+      accuracy, strictAccuracy, position,
+      pathSource: pathInfo.layerTitle || pathInfo.layerName
+    };
+  }
+  if (catalogPath && catalogPath.projection.distance <= CONFIG.pathSnapLimitMeters) {
+    const props = catalogPath.props || {};
+    const pathName = getProperty(props, [
+      'nombre', 'name', 'nom_actual_catvias', 'nom_cami', 'nombre_camino', 'denominacion', 'denominació'
+    ]);
+    return {
+      type: 'path',
+      pathInfo: {
+        status: 'found',
+        layerName: 'CatalogoViarioCV.RedCarreteras',
+        layerTitle: 'Catálogo del Sistema Viario · tramo auxiliar/camino de servicio',
+        name: pathName ? String(pathName) : 'Camino de servicio sin nombre publicado',
+        distance: catalogPath.projection.distance
+      },
+      pathName: pathName ? String(pathName) : 'Camino de servicio sin nombre publicado',
+      pathDistance: catalogPath.projection.distance,
+      accuracy, strictAccuracy, position,
+      pathSource: 'Catálogo del Sistema Viario · clasificación explícita de camino de servicio'
+    };
+  }
+
   return {
-    type: 'not-found', accuracy, strictAccuracy, position, pathInfo,
-    nearestRoadDistance: road ? road.projection.distance : null,
-    note: 'No se ha encontrado un eje del catálogo viario ni una dirección del callejero dentro del radio de búsqueda.'
+    type: 'not-found', accuracy, strictAccuracy, position,
+    note: 'No se ha podido confirmar una carretera, una calle o un camino dentro de los umbrales de proximidad establecidos.'
   };
 }
 
 function metres(value) { return Number.isFinite(value) ? `${value.toFixed(1)} m` : 'No disponible'; }
 
 function displayPathInfo(pathInfo, position, matchType) {
-  $('pathResult').hidden = matchType === 'street';
-  if (matchType === 'street') return;
+  $('pathResult').hidden = matchType !== 'path';
+  if (matchType !== 'path') return;
   const info = pathInfo || { status: 'unavailable', layerTitle: 'Caminos', error: 'Sin datos de consulta.' };
   $('pathLayerName').textContent = info.layerTitle || info.layerName || 'Caminos';
   $('pathCoordinates').textContent = `${position.coords.latitude.toFixed(7)}, ${position.coords.longitude.toFixed(7)}`;
@@ -913,22 +1059,10 @@ function displayPathInfo(pathInfo, position, matchType) {
     $('pathName').textContent = info.name || 'Camino del catálogo';
     $('pathDistance').textContent = metres(info.distance);
     $('pathStatus').textContent = `Coincidencia localizada (≤ ${CONFIG.pathSnapLimitMeters} m)`;
-  } else if (info.status === 'suppressed-by-street') {
-    $('pathName').textContent = 'No se clasifica como camino: se ha identificado una calle urbana';
-    $('pathDistance').textContent = 'No aplicable';
-    $('pathStatus').textContent = 'Prioridad del Callejero Digital Normalizado';
-  } else if (info.status === 'not-found') {
-    $('pathName').textContent = info.nearestName
-      ? `No estás sobre el camino «${info.nearestName}»`
-      : 'No se ha detectado un camino próximo';
-    $('pathDistance').textContent = info.nearestDistance === null || info.nearestDistance === undefined
-      ? 'No disponible' : `${metres(info.nearestDistance)} (el más próximo)`;
-    $('pathStatus').textContent = `Sin coincidencia dentro de ${CONFIG.pathSnapLimitMeters} m`;
   } else {
-    $('pathName').textContent = 'No se ha podido consultar la capa Caminos';
+    $('pathName').textContent = 'No se ha podido identificar el camino';
     $('pathDistance').textContent = 'No disponible';
-    $('pathStatus').textContent = 'Consulta no disponible';
-    $('pathLayerName').textContent = 'Capa no localizada en WFS';
+    $('pathStatus').textContent = info.error || 'Consulta no disponible';
   }
 }
 
@@ -937,14 +1071,16 @@ function displayMatch(match) {
   $('resultCard').hidden = false;
   $('roadResult').hidden = match.type !== 'road';
   $('streetResult').hidden = match.type !== 'street';
-  $('resultTitle').textContent = match.type === 'road' ? 'Punto kilométrico localizado'
-    : match.type === 'street' ? 'Dirección localizada'
-      : match.pathInfo && match.pathInfo.status === 'found' ? 'Camino localizado' : 'Sin coincidencia próxima';
+  $('pathResult').hidden = match.type !== 'path';
+  $('resultTitle').textContent = match.type === 'road' ? 'Carretera localizada'
+    : match.type === 'street' ? 'Calle localizada'
+      : match.type === 'path' ? 'Camino localizado' : 'Sin coincidencia próxima';
   const badge = $('resultBadge');
   badge.textContent = match.strictAccuracy ? 'GPS ≤ 5 m' : 'GPS > 5 m';
   badge.classList.toggle('warning', !match.strictAccuracy);
   $('resultNote').className = 'result-note';
   displayPathInfo(match.pathInfo, match.position, match.type);
+
   if (match.type === 'road') {
     $('roadName').textContent = match.roadName;
     $('roadCodeRow').hidden = !match.roadCode;
@@ -965,9 +1101,6 @@ function displayMatch(match) {
       $('pkMethod').textContent = 'Carretera identificada sin un hito PK consultable próximo';
       $('resultNote').textContent = 'El eje de carretera coincide con tu posición, pero el servicio no ha devuelto un hito PK utilizable en el entorno consultado.';
     }
-    if (match.roadPriority) {
-      $('resultNote').textContent += ' Prioridad aplicada: estás en una intersección o proximidad coincidente con un camino; se muestra como resultado principal la CARRETERA del Catálogo del Sistema Viario. El camino se conserva en su apartado informativo.';
-    }
   } else if (match.type === 'street') {
     $('roadCodeRow').hidden = true;
     $('streetName').textContent = match.streetName;
@@ -978,19 +1111,20 @@ function displayMatch(match) {
     $('portalDistance').textContent = match.portalDistance === null ? 'No disponible' : metres(match.portalDistance);
     $('streetDistance').textContent = match.streetDistance === null ? 'No disponible' : metres(match.streetDistance);
     $('resultNote').textContent = match.streetSource && match.streetSource.startsWith('Catálogo')
-      ? 'La posición coincide con un tramo que el Catálogo del Sistema Viario clasifica como vía urbana. No se asigna número de portal porque no se ha podido confirmar uno en el Callejero.'
+      ? 'El Catálogo del Sistema Viario clasifica este tramo como vía urbana.'
       : match.number
-        ? 'La dirección se ha asociado al portal más próximo del callejero oficial. La distancia indica la separación entre la posición GPS y el punto cartográfico del portal.'
+        ? 'La calle y el número se han asociado al portal más próximo del callejero oficial.'
         : 'Se ha identificado el eje de calle, pero no existe un portal suficientemente próximo para asignar un número sin riesgo de error.';
+  } else if (match.type === 'path') {
+    $('roadCodeRow').hidden = true;
+    $('resultNote').textContent = `Camino identificado en ${match.pathSource || 'la cartografía oficial'}.`;
   } else {
     $('roadCodeRow').hidden = true;
     $('resultNote').textContent = match.note;
   }
-  if (match.type !== 'street' && match.pathInfo && match.pathInfo.status === 'unavailable') {
-    $('resultNote').textContent += ` La capa Caminos no ha podido verificarse: ${match.pathInfo.error}`;
-  }
+
   if (!match.strictAccuracy) {
-    $('resultNote').textContent = `BAJA PRECISIÓN ACEPTADA: Android comunicó ± ${match.accuracy.toFixed(1)} metros, por encima del umbral estricto de 5 metros. La ubicación se ha consultado porque has pulsado «Aceptar de todos modos». ${$('resultNote').textContent}`;
+    $('resultNote').textContent = `BAJA PRECISIÓN ACEPTADA: Android comunicó ± ${match.accuracy.toFixed(1)} metros, por encima del umbral estricto de 5 metros. La posición se ha utilizado porque has pulsado «Aceptar de todos modos». La búsqueda GPS continúa activa hasta conseguir una lectura mejor. ${$('resultNote').textContent}`;
     $('resultNote').classList.remove('good');
   } else {
     $('resultNote').classList.add('good');
@@ -1009,18 +1143,12 @@ function resultAsText() {
     details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nDistancia al eje viario: ${metres(match.roadDistance)}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}\nDistancia al hito PK: ${match.nearestPk ? metres(match.nearestPk.distance) : 'No disponible'}`;
   } else if (match.type === 'street') {
     details = `\nCalle: ${match.streetName}\nFuente: ${match.streetSource || 'Callejero Digital Normalizado'}\nNúmero: ${match.number || 'No identificado'}\nDistancia al portal: ${match.portalDistance === null ? 'No disponible' : metres(match.portalDistance)}\nDistancia al eje de calle: ${match.streetDistance === null ? 'No disponible' : metres(match.streetDistance)}`;
+  } else if (match.type === 'path') {
+    details = `\nCamino: ${match.pathName || (match.pathInfo && match.pathInfo.name) || 'Sin nombre publicado'}\nCapa: ${(match.pathInfo && (match.pathInfo.layerTitle || match.pathInfo.layerName)) || match.pathSource || 'Caminos'}\nDistancia al eje del camino: ${metres(match.pathDistance)}`;
   } else {
-    details = `\nResultado viario: ${match.note || 'Sin coincidencia próxima'}`;
+    details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
-  const pathInfo = match.pathInfo || {};
-  const pathText = match.type === 'street'
-    ? '\nCapa Caminos: no utilizada; la posición se ha identificado como vía urbana mediante el callejero.'
-    : pathInfo.status === 'found'
-    ? `\nCamino del catálogo: ${pathInfo.name}\nCapa: ${pathInfo.layerTitle || pathInfo.layerName}\nDistancia al eje del camino: ${metres(pathInfo.distance)}`
-    : pathInfo.status === 'not-found'
-      ? `\nCaminos: no se detecta coincidencia sobre la capa (${pathInfo.layerTitle || pathInfo.layerName}).${pathInfo.nearestName ? ` Camino más próximo: ${pathInfo.nearestName} a ${metres(pathInfo.nearestDistance)}.` : ''}`
-      : `\nCaminos: consulta no disponible (${pathInfo.error || 'sin detalles'}).`;
-  return `${coords}${details}${pathText}\n\nFuente: Institut Cartogràfic Valencià · Servicio WFS 0901_Viarias.`;
+  return `${coords}${details}\n\nFuente: Institut Cartogràfic Valencià · Servicio WFS 0901_Viarias.`;
 }
 
 function reportSections() {
@@ -1031,7 +1159,7 @@ function reportSections() {
     { type: 'heading', text: 'ADQUISICIÓN DE LA POSICIÓN' },
     { type: 'row', text: `Fecha y hora: ${formatAcquisitionTime(p)}` },
     { type: 'row', text: `Precisión GPS: ± ${accuracy.toFixed(1)} metros` },
-    { type: 'row', text: `Validación: ${accuracy <= CONFIG.strictAccuracyMeters ? 'umbral estricto de 5 m cumplido' : 'baja precisión aceptada manualmente'}` },
+    { type: 'row', text: `Validación: ${accuracy <= CONFIG.strictAccuracyMeters ? 'umbral estricto de 5 m cumplido' : 'baja precisión aceptada manualmente; GPS sigue buscando una lectura mejor'}` },
     { type: 'heading', text: 'COORDENADAS GEOGRÁFICAS · WGS84' },
     { type: 'row', text: `Latitud: ${p.coords.latitude.toFixed(7)}` },
     { type: 'row', text: `Longitud: ${p.coords.longitude.toFixed(7)}` }
@@ -1056,25 +1184,16 @@ function reportSections() {
       { type: 'row', text: `Distancia al portal: ${match.portalDistance === null ? 'No disponible' : metres(match.portalDistance)}` },
       { type: 'row', text: `Distancia al eje de calle: ${match.streetDistance === null ? 'No disponible' : metres(match.streetDistance)}` }
     );
+  } else if (match.type === 'path') {
+    const pathInfo = match.pathInfo || {};
+    sections.push(
+      { type: 'heading', text: 'CAMINO · CARTOGRAFÍA ICV' },
+      { type: 'row', text: `Nombre del camino: ${match.pathName || pathInfo.name || 'Sin nombre publicado'}` },
+      { type: 'row', text: `Capa: ${pathInfo.layerTitle || pathInfo.layerName || match.pathSource || 'Caminos'}` },
+      { type: 'row', text: `Distancia al eje del camino: ${metres(match.pathDistance)}` }
+    );
   } else {
     sections.push({ type: 'heading', text: 'RESULTADO CARTOGRÁFICO' }, { type: 'row', text: match.note || 'Sin coincidencia próxima.' });
-  }
-  const pathInfo = match.pathInfo || {};
-  if (match.type !== 'street') sections.push({ type: 'heading', text: 'CAMINOS · CARTOGRAFÍA ICV' });
-  if (match.type === 'street') {
-    // The official Callejero match suppresses nearby Caminos features in an urban street context.
-  } else if (pathInfo.status === 'found') {
-    sections.push(
-      { type: 'row', text: `Nombre del camino: ${pathInfo.name}` },
-      { type: 'row', text: `Capa: ${pathInfo.layerTitle || pathInfo.layerName}` },
-      { type: 'row', text: `Distancia al eje del camino: ${metres(pathInfo.distance)}` }
-    );
-  } else if (pathInfo.status === 'not-found') {
-    sections.push({ type: 'row', text: `No se detectó coincidencia dentro de ${CONFIG.pathSnapLimitMeters} m.` });
-    if (pathInfo.nearestName) sections.push({ type: 'row', text: `Camino más próximo: ${pathInfo.nearestName} · ${metres(pathInfo.nearestDistance)}` });
-    sections.push({ type: 'row', text: `Capa consultada: ${pathInfo.layerTitle || pathInfo.layerName}` });
-  } else {
-    sections.push({ type: 'row', text: `No disponible: ${pathInfo.error || 'No se ha podido consultar la capa Caminos.'}` });
   }
   if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a 5 m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
   if (match.type === 'road' && match.interpolated) sections.push({ type: 'note', text: 'El PK interpolado es una estimación geométrica y no un dato certificado emitido directamente por el ICV.' });

@@ -1,4 +1,4 @@
-# Localizador CV · PWA · Versión 5
+# Localizador CV · PWA · Versión 6
 
 Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
 
@@ -7,16 +7,16 @@ Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtene
 - Geolocalización del navegador con `enableHighAccuracy: true`.
 - Precisión GPS expresada en metros, con actualización en tiempo real.
 - Modo estricto: solo valida automáticamente la posición si Android informa una precisión de 5 metros o mejor.
-- Si la precisión supera los 5 metros, muestra una advertencia visible y el botón **Aceptar de todos modos** desde la primera lectura. La aceptación manual queda identificada como baja precisión en el resultado; también permite trabajar en interiores cuando el umbral estricto no se alcanza.
+- Si la precisión supera los 5 metros, muestra una advertencia visible y el botón **Aceptar de todos modos** desde la primera lectura. Después de aceptar, el GPS sigue observando sin límite de tiempo y utiliza también nuevas posiciones cuando el usuario se desplaza; vuelve automáticamente al modo estricto si recibe una lectura de 5 metros o mejor.
 - Consultas WFS reforzadas: la app intenta GeoJSON WFS 2.0.0 y, si el servidor responde con HTTP 400 o rechaza JSON, reintenta con GML predeterminado, prueba BBOX con y sin CRS explícito y usa compatibilidad WFS 1.1.0 cuando sea necesario. Los errores OGC del servidor se muestran con el detalle recibido.
-- En cruces donde coinciden una carretera del Catálogo y un camino, la carretera obtiene prioridad como resultado principal; el camino sigue apareciendo como información secundaria.
+- La ficha cartográfica muestra una sola categoría: carretera, calle o camino. Solo aparecen los campos propios de la categoría seleccionada; las coordenadas, precisión y fecha/hora se mantienen como datos comunes de la posición.
 - Consulta WFS de `CatalogoViarioCV.PKs` y `CatalogoViarioCV.RedCarreteras` para obtener carretera, PK y distancias a los ejes/hitos.
 - Consulta de respaldo del callejero con `Callejero.Portales` y `Callejero.Calles`.
 - Detección dinámica de la capa **Caminos**: lee `GetCapabilities` del WFS `0901_Viarias`, busca una capa cuyo nombre o título sea Caminos/Camins y consulta sus geometrías. No se presupone un nombre técnico de capa que no haya anunciado el servicio.
 - Cuando encuentra una geometría de Caminos a 35 m o menos, muestra el nombre del camino, la capa, la distancia al eje y las coordenadas de la posición. Si la capa no está publicada en ese WFS o la consulta falla, lo indica expresamente en lugar de afirmar que no hay caminos.
 - Coordenadas geográficas WGS84, fecha y hora de adquisición que entrega la API de geolocalización del navegador, precisión GPS, nombre/designación de carretera, hito PK de referencia y, si hay dos hitos adecuados en el mismo eje, cálculo interpolado claramente etiquetado como estimación.
 - Si no detecta un eje del Catálogo del Sistema Viario cerca de la posición, busca el portal y la calle más próximos.
-- Botón **Guardar captura PNG**: genera una imagen tipo ficha con fecha/hora, coordenadas, precisión, carretera/PK, calle/portal, camino encontrado y advertencias aplicables. La imagen se descarga en el dispositivo.
+- Botón **Guardar captura PNG**: genera una imagen tipo ficha con fecha/hora, coordenadas, precisión y únicamente los datos de la categoría cartográfica seleccionada (carretera/PK, calle/portal o camino), además de las advertencias aplicables. La imagen se descarga en el dispositivo.
 - Copia de coordenadas y resultados; acceso a Google Maps y al visor oficial.
 - Caché del armazón de la app para que abra sin conexión. Las consultas cartográficas necesitan Internet y nunca se guardan en caché.
 
@@ -81,3 +81,15 @@ Datos publicados por la Generalitat Valenciana / Institut Cartogràfic Valencià
 - Se mejora la selección de portales cuando `dtipo_porpK` llega como código numérico, sin confundir deliberadamente un hito PK textual con un portal.
 
 La documentación del ICV define geometrías viarias tridimensionales y clasifica los tramos mediante atributos de jerarquía y clase, incluyendo `Camino-Vial urbano`, `Urbano` y `Camino`. La capa de Callejero se describe como una red urbana continua de calles, tramos y portales.
+
+
+## Correcciones V6: clasificación exclusiva y seguimiento GPS continuo
+
+- La pantalla, el texto copiado y la captura PNG muestran una sola categoría por resultado: carretera, calle o camino. No se muestran campos de otra categoría como información secundaria. La carretera conserva prioridad frente al camino; entre carretera y calle se compara la distancia a los ejes/portales, manteniendo prioridad de carretera solo cuando las distancias son prácticamente iguales (margen de 5 m).
+- La identificación del Catálogo usa los atributos oficiales `jerarquia_cas/jerarquia_val`, `clase_cas/clase_val`, `dtipovial` y `clau`. Los tipos de vía urbana (por ejemplo, calle, carrer, avenida, plaça o paseo), la jerarquía `Camino-Vial urbano` y la clase física `Urbano` se clasifican como calle; `Camino/Camí` y `Auxiliar-Camino de servicio` se clasifican como camino solo cuando no hay una clasificación urbana explícita; `Carretera convencional`, jerarquías de carretera y códigos CEGESEM se clasifican como carretera.
+- El Callejero Digital Normalizado (ejes `Callejero.Calles` y portales `Callejero.Portales`) prevalece sobre coincidencias de caminos. Una calle oficial cercana evita que una geometría de camino paralela o cruzada se presente como resultado principal.
+- La lectura GML asume coordenadas 3D (X/Y/Z) cuando el servicio no indica la dimensión en el propio elemento, de acuerdo con el modelo del ICV. Así se evita que la altura Z se convierta por error en la coordenada X del siguiente vértice.
+- Tras pulsar **Aceptar de todos modos**, el GPS sigue activo indefinidamente. Cada lectura nueva actualiza la precisión; si cambia la ubicación o mejora la precisión, se repite la consulta cartográfica sin abrir varias consultas simultáneas. Si llega una lectura de 5 m o mejor, se pasa automáticamente a validación estricta.
+- El seguimiento GPS no tiene temporizador de 65 segundos ni opción `timeout` impuesta por la app. Una pérdida temporal de señal no cancela el seguimiento; la denegación del permiso sí requiere intervención del usuario.
+
+La clasificación sigue la semántica de los atributos descritos en el modelo de datos oficial del ICV. La presencia de un nombre de vía por sí sola no convierte un elemento en carretera; tampoco basta con encontrar la palabra «camino» en el texto descriptivo de una capa para clasificarla como camino.
