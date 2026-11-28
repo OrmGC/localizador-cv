@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, PK, parcelas, direcciones y construcciones catastrales oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=18">
+  <link rel="manifest" href="./manifest.json?v=19">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=18">
+  <link rel="stylesheet" href="./styles.css?v=19">
 </head>
 <body>
   <div class="app-shell">
@@ -35,7 +35,7 @@
         <div class="intro-copy">
           <p class="eyebrow">POSICIÓN SOBRE EL TERRITORIO</p>
           <h2>¿Dónde estoy<br><em>exactamente?</em></h2>
-          <p class="intro-text">Obtén tus coordenadas y clasifica la posición como carretera, camino o calle, mostrando únicamente los datos de la categoría identificada.</p>
+          <p class="intro-text"><span class="intro-text-desktop">Obtén tus coordenadas y clasifica la posición como carretera, camino o calle, mostrando únicamente los datos de la categoría identificada.</span><span class="intro-text-mobile">GPS y cartografía oficial para localizar carreteras, caminos y calles.</span></p>
         </div>
         <div class="target-art" aria-hidden="true"><img class="hero-emblem" src="./localizador-cv-icon-512-v10.png" alt="Escudo de Localizador CV" width="512" height="512"></div>
       </section>
@@ -57,13 +57,13 @@
           <span class="status-dot muted"></span>
           <span id="gpsStatusText">Pulsa para activar el GPS de alta precisión.</span>
         </div>
-        <div class="cadastre-access-panel" id="cadastreAccessPanel" aria-label="Acceso al Catastro">
+        <div class="cadastre-access-panel" id="cadastreAccessPanel" aria-label="Acceso al Catastro" hidden>
           <div class="cadastre-access-copy">
             <span class="eyebrow">CARTOGRAFÍA CATASTRAL OFICIAL</span>
             <strong>Consulta la parcela donde se encuentra tu posición</strong>
-            <small id="cadastreMapStatus" aria-live="polite">Botón disponible siempre. Captura una posición GPS; se abrirá la parcela identificada por Catastro.</small>
+            <small id="cadastreMapStatus" aria-live="polite">El acceso al Catastro aparecerá cuando la posición se valide o aceptes una lectura de baja precisión.</small>
           </div>
-          <button type="button" class="cadastre-map-button" id="openCadastreMap" aria-describedby="cadastreMapStatus">
+          <button type="button" class="cadastre-map-button" id="openCadastreMap" aria-describedby="cadastreMapStatus" disabled>
             <span aria-hidden="true">▧</span> Abrir parcela en el visor del Catastro <span aria-hidden="true">↗</span>
           </button>
         </div>
@@ -191,6 +191,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=18" defer></script>
+  <script src="./app.js?v=19" defer></script>
 </body>
 </html>

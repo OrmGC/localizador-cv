@@ -94,8 +94,10 @@ function startLocation() {
   state.lookupRequestId += 1; // invalidate any older WFS request still in flight
   state.bestPosition = null;
   state.currentPosition = null;
+  $('cadastreAccessPanel').hidden = true;
+  $('openCadastreMap').disabled = true;
   const cadastreStatus = $('cadastreMapStatus');
-  if (cadastreStatus) cadastreStatus.textContent = 'El botón está disponible. Captura una posición y espera a que Catastro resuelva la parcela para abrirla directamente.';
+  if (cadastreStatus) cadastreStatus.textContent = 'El acceso aparecerá cuando la posición se valide o aceptes una lectura de baja precisión.';
   state.match = null;
   state.cadastre = null;
   if (state.elevationController) state.elevationController.abort();
@@ -144,6 +146,8 @@ function onPosition(position) {
   // (not only the historic best-accuracy reading) so movement is reflected.
   if (state.acceptedLowAccuracy) {
     updateAccuracy(position);
+    state.currentPosition = position;
+    showCoordinates(position);
     if (accuracy <= CONFIG.strictAccuracyMeters) {
       state.acceptedLowAccuracy = false;
       state.bestPosition = position;
@@ -339,17 +343,21 @@ function altitudeText() {
 
 function updateCadastreMapStatus(cadastre) {
   const node = $('cadastreMapStatus');
-  if (!node) return;
-  if (cadastre && cadastre.parcelReference) {
-    node.textContent = `Parcela catastral ${cadastre.parcelReference} localizada. El visor se abrirá directamente sobre esa parcela.`;
+  const button = $('openCadastreMap');
+  if (!node || !button) return;
+  const hasPosition = Boolean(state.currentPosition);
+  const hasParcel = Boolean(cadastre && cadastre.parcelReference);
+  button.disabled = !(hasPosition && hasParcel);
+  if (!hasPosition) {
+    node.textContent = 'El acceso aparecerá cuando la posición se valide o aceptes una lectura de baja precisión.';
+  } else if (hasParcel) {
+    node.textContent = `Parcela catastral ${cadastre.parcelReference} localizada. Pulsa para abrir el visor sobre esta parcela.`;
   } else if (cadastre && cadastre.status === 'error') {
-    node.textContent = 'Catastro no ha respondido. No se puede centrar el visor en una parcela exacta todavía.';
+    node.textContent = 'Catastro no ha respondido. El botón permanecerá desactivado hasta identificar la parcela exacta.';
   } else if (cadastre && cadastre.status === 'not-found') {
-    node.textContent = 'Catastro no ha identificado una parcela para estas coordenadas.';
-  } else if (cadastre && cadastre.status === 'loading') {
-    node.textContent = 'Catastro está identificando la parcela correspondiente a las coordenadas GPS…';
+    node.textContent = 'Catastro no ha identificado una parcela para estas coordenadas; no se abrirá una ubicación aproximada.';
   } else {
-    node.textContent = 'Captura una posición GPS; cuando Catastro identifique la parcela, el visor se abrirá directamente sobre ella.';
+    node.textContent = 'Posición aceptada. Catastro está identificando la parcela; el botón se activará al terminar.';
   }
 }
 
@@ -362,8 +370,8 @@ function showCoordinates(position) {
   $('acquisitionTime').textContent = formatAcquisitionTime(position);
   displayElevation(state.altitude, position);
   $('coordinatesCard').hidden = false;
-  const cadastreStatus = $('cadastreMapStatus');
-  if (cadastreStatus) cadastreStatus.textContent = 'Posición capturada. Esperando a que Catastro identifique la parcela para abrirla directamente en el visor.';
+  $('cadastreAccessPanel').hidden = false;
+  updateCadastreMapStatus(state.cadastre);
 }
 
 // The official datasets are stored in ETRS89 / UTM zone 30 (EPSG:25830).
@@ -2216,6 +2224,7 @@ async function runLookup(position, strictAccuracy) {
   state.lastLookupPosition = position;
   state.lastLookupAccuracy = Number(position.coords.accuracy);
   state.cadastre = null;
+  updateCadastreMapStatus({ status: 'loading' });
   displayCadastral({ status: 'loading' });
   const cadastralPromise = queryCadastralParcel(position).catch(error => ({
     status: 'error', message: error.message || 'No se ha podido consultar el Catastro.', source: 'Dirección General del Catastro'
@@ -2759,8 +2768,8 @@ function buildCatastroMapUrl(cadastre) {
 
 $('openCadastreMap').addEventListener('click', () => {
   if (!state.currentPosition) {
-    toast('Primero captura y valida una posición GPS.');
-    $('cadastreMapStatus').textContent = 'Captura una posición GPS para poder localizar la parcela.';
+    toast('Primero espera a que la posición se valide o pulsa «Aceptar de todos modos».');
+    $('cadastreMapStatus').textContent = 'El acceso aparecerá cuando la posición se valide o aceptes una lectura de baja precisión.';
     return;
   }
   if (!state.cadastre || !state.cadastre.parcelReference) {

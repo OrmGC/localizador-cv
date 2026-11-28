@@ -214,7 +214,7 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 .cadastre-map-button:active { background:#dff0e9; transform:scale(.99); }
 
 
-/* V18 · acceso catastral permanente y visible desde el primer acceso */
+/* V19 · acceso catastral condicionado a una posición aceptada */
 .cadastre-access-panel {
   display:grid;
   grid-template-columns:1fr;
@@ -238,3 +238,46 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 }
 .cadastre-map-button:disabled { opacity:.64; cursor:not-allowed; background:#edf1ef; border-color:#dbe4e0; color:#6d7f78; }
 .cadastre-map-button:active:not(:disabled) { background:#d5eadf; transform:scale(.99); }
+
+
+/* V19 · cabecera compacta en móviles, manteniendo la composición amplia en tablet y PC */
+.intro-text-mobile { display:none; }
+@media (max-width:600px) {
+  .intro-card {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) 64px;
+    align-items:center;
+    gap:8px;
+    min-height:0;
+    padding:15px 16px;
+    border-radius:19px;
+  }
+  .intro-card .intro-copy {
+    grid-column:1;
+    max-width:100%;
+    min-width:0;
+  }
+  .intro-card .eyebrow { font-size:8px; margin-bottom:5px; }
+  .intro-card h2 { font-size:23px; line-height:1.02; margin-bottom:6px; letter-spacing:-.05em; }
+  .intro-text { max-width:none; font-size:10px; line-height:1.35; }
+  .intro-text-desktop { display:none; }
+  .intro-text-mobile { display:inline; }
+  .intro-card .target-art {
+    position:relative;
+    grid-column:2;
+    grid-row:1;
+    top:auto;
+    right:auto;
+    bottom:auto;
+    width:64px;
+    height:64px;
+    transform:none;
+    align-self:center;
+  }
+}
+@media (max-width:380px) {
+  .intro-card { grid-template-columns:minmax(0,1fr) 56px; gap:6px; padding:13px 14px; }
+  .intro-card h2 { font-size:21px; }
+  .intro-card .target-art { width:56px; height:56px; }
+  .intro-text { font-size:9.5px; }
+}
