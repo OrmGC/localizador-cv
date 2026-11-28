@@ -1,8 +1,8 @@
 {
   "id": "./",
-  "name": "Localizador CV · Carreteras, caminos, PK y callejero",
+  "name": "Localizador CV · Carreteras, caminos, calles y Catastro",
   "short_name": "Localizador CV",
-  "description": "Consulta tu posición, carreteras, calles, caminos, PK y direcciones con cartografía oficial valenciana.",
+  "description": "Localización GPS con carreteras, caminos, calles, PK, parcelas, direcciones y edificios catastrales.",
   "lang": "es-ES",
   "start_url": "./",
   "scope": "./",

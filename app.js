@@ -28,7 +28,8 @@ const state = {
   lastLookupPosition: null,
   lastLookupAccuracy: Infinity,
   toastTimer: null,
-  pathsLayerDiscovery: null
+  pathsLayerDiscovery: null,
+  cadastre: null
 };
 
 function setGpsStatus(message, tone = 'muted') {
@@ -91,6 +92,7 @@ function startLocation() {
   state.bestPosition = null;
   state.currentPosition = null;
   state.match = null;
+  state.cadastre = null;
   state.acceptedLowAccuracy = false;
   state.lastLookupPosition = null;
   state.lastLookupAccuracy = Infinity;
@@ -98,6 +100,7 @@ function startLocation() {
   $('accuracyWarning').hidden = true;
   $('coordinatesCard').hidden = true;
   $('resultCard').hidden = true;
+  $('cadastralCard').hidden = true;
   $('accuracyRow').hidden = true;
   setBusy(true, 'Buscando señal GPS…');
   setGpsStatus('Buscando ubicación con máxima precisión. La búsqueda no tiene límite de tiempo; puedes aceptar una lectura superior a 5 m y la app seguirá buscando.', 'waiting');
@@ -861,15 +864,1066 @@ function fieldName(features, propsAliases) {
   return '';
 }
 
+
+const CATASTRO = {
+  coordinates: 'https://ovc.catastro.meh.es/OVCServWeb/OVCWcfCallejero/COVCCoordenadas.svc/json/Consulta_RCCOOR',
+  coordinatesByParcel: 'https://ovc.catastro.meh.es/OVCServWeb/OVCWcfCallejero/COVCCoordenadas.svc/json/Consulta_CPMRC',
+  propertyByReference: 'https://ovc.catastro.meh.es/OVCServWeb/OVCWcfCallejero/COVCCallejero.svc/json/Consulta_DNPRC',
+  parcelWfs: 'https://ovc.catastro.meh.es/INSPIRE/wfsCP.aspx',
+  addressWfs: 'https://ovc.catastro.meh.es/INSPIRE/wfsAD.aspx',
+  buildingWfs: 'https://ovc.catastro.meh.es/INSPIRE/wfsBU.aspx',
+  timeoutMs: 12000,
+  wfsTimeoutMs: 16000,
+  maxPropertyRecords: 8,
+  maxDisplayedBuildings: 10
+};
+
+function normalizedKey(value) {
+  return String(value || '').toLocaleLowerCase('es').replace(/[^a-z0-9]/g, '');
+}
+
+function childNode(node, names) {
+  if (!node || typeof node !== 'object') return null;
+  const wanted = new Set((Array.isArray(names) ? names : [names]).map(normalizedKey));
+  for (const [key, value] of Object.entries(node)) {
+    if (wanted.has(normalizedKey(key))) return value;
+  }
+  return null;
+}
+
+function deepNode(node, names, maxDepth = 18) {
+  const wanted = new Set((Array.isArray(names) ? names : [names]).map(normalizedKey));
+  const queue = [{ value: node, depth: 0 }];
+  const seen = new Set();
+  while (queue.length) {
+    const item = queue.shift();
+    const value = item.value;
+    if (!value || typeof value !== 'object' || seen.has(value) || item.depth > maxDepth) continue;
+    seen.add(value);
+    for (const [key, child] of Object.entries(value)) {
+      if (wanted.has(normalizedKey(key))) return child;
+      if (child && typeof child === 'object') queue.push({ value: child, depth: item.depth + 1 });
+    }
+  }
+  return null;
+}
+
+function scalarValue(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value).trim();
+  if (Array.isArray(value)) return value.map(scalarValue).filter(Boolean).join(', ');
+  if (typeof value === 'object') {
+    for (const key of ['#text', '_text', 'text', 'value', 'Value', '$']) {
+      const candidate = childNode(value, [key]);
+      if (candidate !== null && candidate !== value) {
+        const result = scalarValue(candidate);
+        if (result) return result;
+      }
+    }
+  }
+  return '';
+}
+
+function deepText(node, names) {
+  return scalarValue(deepNode(node, names));
+}
+
+function pathNode(node, path) {
+  let current = node;
+  for (const key of path) {
+    current = childNode(current, key);
+    if (current === null || current === undefined) return null;
+  }
+  return current;
+}
+
+function pathText(node, path) {
+  return scalarValue(pathNode(node, path));
+}
+
+function asArray(value) {
+  if (value === null || value === undefined || value === '') return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function xmlElementToObject(element) {
+  const children = Array.from(element.children || []);
+  if (!children.length) return (element.textContent || '').trim();
+  const result = {};
+  for (const child of children) {
+    const key = child.localName || child.nodeName.split(':').pop();
+    const value = xmlElementToObject(child);
+    if (Object.prototype.hasOwnProperty.call(result, key)) {
+      if (!Array.isArray(result[key])) result[key] = [result[key]];
+      result[key].push(value);
+    } else result[key] = value;
+  }
+  return result;
+}
+
+async function fetchCatastroJson(baseUrl, params, label) {
+  const url = new URL(baseUrl);
+  Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, String(value)));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CATASTRO.timeoutMs);
+  try {
+    let response;
+    try {
+      response = await fetch(url.toString(), {
+        method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store',
+        headers: { Accept: 'application/json, application/xml, text/xml;q=0.9' },
+        signal: controller.signal
+      });
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw new Error(`${label}: el Catastro ha superado el tiempo máximo de respuesta.`);
+      throw new Error(`${label}: el navegador no ha podido leer el servicio oficial del Catastro. Puede ser un bloqueo CORS del servidor o un problema de conexión.`);
+    }
+    if (!response.ok) throw new Error(`${label}: Catastro respondió HTTP ${response.status}.`);
+    const raw = await response.text();
+    if (!raw.trim()) throw new Error(`${label}: el Catastro devolvió una respuesta vacía.`);
+    try {
+      let json = JSON.parse(raw);
+      if (typeof json === 'string') {
+        try { json = JSON.parse(json); } catch (_) { /* keep wrapped string for XML fallback */ }
+      }
+      if (json && typeof json === 'object') return json;
+    } catch (_) { /* try XML below */ }
+    if (typeof DOMParser !== 'undefined') {
+      const xml = new DOMParser().parseFromString(raw, 'application/xml');
+      if (!xml.querySelector('parsererror')) return xmlElementToObject(xml.documentElement);
+    }
+    throw new Error(`${label}: el formato devuelto por Catastro no se reconoce.`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchCatastroXml(baseUrl, params, label) {
+  const url = new URL(baseUrl);
+  Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, String(value)));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CATASTRO.wfsTimeoutMs);
+  try {
+    let response;
+    try {
+      response = await fetch(url.toString(), {
+        method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store',
+        headers: { Accept: 'application/gml+xml, application/xml, text/xml;q=0.9' },
+        signal: controller.signal
+      });
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw new Error(`${label}: el WFS del Catastro ha superado el tiempo máximo de respuesta.`);
+      throw new Error(`${label}: el navegador no ha podido leer el WFS oficial del Catastro. Puede ser un bloqueo CORS o un problema de conexión.`);
+    }
+    if (!response.ok) throw new Error(`${label}: Catastro respondió HTTP ${response.status}.`);
+    const raw = await response.text();
+    if (!raw.trim()) throw new Error(`${label}: el WFS devolvió una respuesta vacía.`);
+    const doc = new DOMParser().parseFromString(raw, 'application/xml');
+    if (doc.querySelector('parsererror')) throw new Error(`${label}: el GML/XML devuelto por el WFS no es válido.`);
+    const exception = xmlFirst(doc, 'ExceptionText') || xmlFirst(doc, 'ServiceException');
+    if (exception && exception.textContent.trim()) throw new Error(`${label}: WFS_EXCEPTION: ${exception.textContent.trim()}`);
+    return doc;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function xmlNodes(node, localName) {
+  if (!node) return [];
+  if (node.getElementsByTagNameNS) return Array.from(node.getElementsByTagNameNS('*', localName));
+  if (node.getElementsByTagName) return Array.from(node.getElementsByTagName(localName));
+  return [];
+}
+
+function xmlFirst(node, localName) {
+  return xmlNodes(node, localName)[0] || null;
+}
+
+function xmlText(node, localName) {
+  const element = xmlFirst(node, localName);
+  return element ? String(element.textContent || '').trim() : '';
+}
+
+function xmlAttribute(node, localName) {
+  if (!node || !node.attributes) return '';
+  for (const attr of Array.from(node.attributes)) {
+    if (attr.localName === localName || attr.name === localName) return attr.value;
+  }
+  return '';
+}
+
+function xmlNodeId(node) {
+  return xmlAttribute(node, 'id');
+}
+
+function parseGmlPos(text) {
+  const values = String(text || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+  return values.length >= 2 ? { x: values[0], y: values[1] } : null;
+}
+
+function gmlGeometrySummary(root) {
+  const lists = xmlNodes(root, 'posList');
+  const rings = [];
+  const allPoints = [];
+  for (const list of lists) {
+    const values = String(list.textContent || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+    const dim = Math.max(2, Number(xmlAttribute(list, 'srsDimension')) || 2);
+    const points = [];
+    for (let i = 0; i + 1 < values.length; i += dim) {
+      const point = { x: values[i], y: values[i + 1] };
+      if (Number.isFinite(point.x) && Number.isFinite(point.y)) {
+        points.push(point);
+        allPoints.push(point);
+      }
+    }
+    if (points.length) {
+      let parent = list.parentElement;
+      let interior = false;
+      let exterior = false;
+      while (parent && parent !== root) {
+        const name = parent.localName || parent.nodeName.split(':').pop();
+        if (name === 'interior') interior = true;
+        if (name === 'exterior') exterior = true;
+        parent = parent.parentElement;
+      }
+      rings.push({ points, interior, exterior });
+    }
+  }
+  if (!allPoints.length) return { vertices: 0, rings: 0, surfaces: 0, bbox: null, calculatedArea: null, srs: '' };
+  const xs = allPoints.map(p => p.x), ys = allPoints.map(p => p.y);
+  let area = 0, hasExterior = false;
+  const ringArea = points => {
+    let sum = 0;
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i], b = points[(i + 1) % points.length];
+      sum += a.x * b.y - b.x * a.y;
+    }
+    return Math.abs(sum / 2);
+  };
+  for (const ring of rings) {
+    const value = ringArea(ring.points);
+    if (ring.interior) area -= value;
+    else if (ring.exterior) { area += value; hasExterior = true; }
+    else area += value;
+  }
+  const srs = xmlAttribute(root, 'srsName') || xmlAttribute(xmlFirst(root, 'MultiSurface') || xmlFirst(root, 'Surface') || {}, 'srsName');
+  return {
+    vertices: allPoints.length,
+    rings: rings.length,
+    surfaces: xmlNodes(root, 'Surface').length || xmlNodes(root, 'Polygon').length,
+    bbox: { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) },
+    calculatedArea: hasExterior && area > 0 ? Math.round(area * 100) / 100 : null,
+    srs
+  };
+}
+
+function parseCadastralParcelWfs(doc) {
+  const feature = xmlFirst(doc, 'CadastralParcel');
+  if (!feature) throw new Error('El WFS no devolvió el objeto CP:CadastralParcel esperado.');
+  const geometryNode = xmlFirst(feature, 'geometry') || feature;
+  const geometry = gmlGeometrySummary(geometryNode);
+  const refNode = xmlFirst(feature, 'nationalCadastralReference');
+  const localId = xmlText(feature, 'localId');
+  const refPointNode = xmlFirst(feature, 'referencePoint');
+  const refPoint = refPointNode ? parseGmlPos(xmlText(refPointNode, 'pos')) : null;
+  const bounded = xmlFirst(feature, 'boundedBy');
+  const lower = bounded ? parseGmlPos(xmlText(bounded, 'lowerCorner')) : null;
+  const upper = bounded ? parseGmlPos(xmlText(bounded, 'upperCorner')) : null;
+  const zoning = xmlFirst(feature, 'zoning');
+  return {
+    reference: (refNode && refNode.textContent.trim()) || localId || '',
+    label: xmlText(feature, 'label'),
+    areaValue: xmlText(feature, 'areaValue'),
+    areaUnit: xmlAttribute(xmlFirst(feature, 'areaValue'), 'uom') || 'm2',
+    beginLifespanVersion: xmlText(feature, 'beginLifespanVersion'),
+    endLifespanVersion: xmlText(feature, 'endLifespanVersion'),
+    validFrom: xmlText(feature, 'validFrom'),
+    validTo: xmlText(feature, 'validTo'),
+    estimatedAccuracy: xmlText(feature, 'estimatedAccuracy'),
+    level: xmlAttribute(xmlFirst(feature, 'level'), 'code') || xmlText(feature, 'level'),
+    levelName: xmlText(feature, 'levelName'),
+    localId,
+    namespace: xmlText(feature, 'namespace'),
+    referencePoint: refPoint,
+    bbox: lower && upper ? { minX: lower.x, minY: lower.y, maxX: upper.x, maxY: upper.y } : geometry.bbox,
+    geometry,
+    zoningUrl: zoning ? xmlAttribute(zoning, 'href') : ''
+  };
+}
+
+function parseCadastralZoningWfs(doc) {
+  const feature = xmlFirst(doc, 'CadastralZoning');
+  if (!feature) throw new Error('El WFS no devolvió el objeto CP:CadastralZoning esperado.');
+  const geometry = gmlGeometrySummary(xmlFirst(feature, 'geometry') || feature);
+  const referencePointNode = xmlFirst(feature, 'referencePoint');
+  const bounded = xmlFirst(feature, 'boundedBy');
+  const lower = bounded ? parseGmlPos(xmlText(bounded, 'lowerCorner')) : null;
+  const upper = bounded ? parseGmlPos(xmlText(bounded, 'upperCorner')) : null;
+  return {
+    id: xmlNodeId(feature),
+    localId: xmlText(feature, 'localId'),
+    namespace: xmlText(feature, 'namespace'),
+    reference: xmlText(feature, 'nationalCadastralZoningReference'),
+    label: xmlText(feature, 'label'),
+    level: xmlAttribute(xmlFirst(feature, 'level'), 'code') || xmlText(feature, 'level'),
+    levelName: xmlText(feature, 'levelName'),
+    originalMapScaleDenominator: xmlText(feature, 'originalMapScaleDenominator'),
+    beginLifespanVersion: xmlText(feature, 'beginLifespanVersion'),
+    estimatedAccuracy: xmlText(feature, 'estimatedAccuracy'),
+    referencePoint: referencePointNode ? parseGmlPos(xmlText(referencePointNode, 'pos')) : null,
+    bbox: lower && upper ? { minX: lower.x, minY: lower.y, maxX: upper.x, maxY: upper.y } : geometry.bbox,
+    geometry
+  };
+}
+
+function cadastralZoningCode(parcel) {
+  const href = parcel && parcel.zoningUrl;
+  if (!href) return '';
+  try {
+    const url = new URL(href.replace(/&amp;/g, '&'), 'https://ovc.catastro.meh.es');
+    return url.searchParams.get('cod_zona') || url.searchParams.get('COD_ZONA') || '';
+  } catch (_) {
+    const match = String(href).match(/[?&]cod_zona=([^&]+)/i);
+    return match ? decodeURIComponent(match[1]) : '';
+  }
+}
+
+function parseInspireAddressWfs(doc, userPoint) {
+  const allFeatures = Array.from(doc.getElementsByTagNameNS('*', '*'));
+  const byId = new Map();
+  for (const node of allFeatures) {
+    const id = xmlNodeId(node);
+    if (id) byId.set(id, node);
+  }
+  const addresses = xmlNodes(doc, 'Address');
+  const entries = addresses.map(node => {
+    const pos = parseGmlPos(xmlText(xmlFirst(node, 'position') || node, 'pos'));
+    const locator = xmlFirst(node, 'locator');
+    const number = locator ? xmlText(locator, 'designator') : '';
+    const specification = xmlText(node, 'specification');
+    const method = xmlText(node, 'method');
+    const components = xmlNodes(node, 'component').map(component => xmlAttribute(component, 'href').replace(/^#/, '')).filter(Boolean);
+    let streetName = '', postalCode = '', municipality = '', streetCode = '';
+    for (const id of components) {
+      const component = byId.get(id);
+      if (!component) continue;
+      const name = component.localName || component.nodeName.split(':').pop();
+      if (name === 'ThoroughfareName') {
+        streetName = xmlText(component, 'text') || streetName;
+        streetCode = xmlText(component, 'alternativeIdentifier') || streetCode;
+      }
+      if (name === 'PostalDescriptor') postalCode = xmlText(component, 'postCode') || postalCode;
+      if (name === 'AdminUnitName') municipality = xmlText(component, 'text') || municipality;
+    }
+    const distance = pos && userPoint ? Math.hypot(pos.x - userPoint[0], pos.y - userPoint[1]) : Infinity;
+    return {
+      streetName, number, postalCode, municipality, streetCode, specification, method,
+      dateAdded: xmlText(node, 'beginLifespanVersion'),
+      validFrom: xmlText(node, 'validFrom'),
+      position: pos,
+      positionSrs: xmlAttribute(xmlFirst(node, 'position'), 'srsName') || xmlAttribute(xmlFirst(node, 'Point'), 'srsName'),
+      distance: Number.isFinite(distance) ? distance : null,
+      id: xmlNodeId(node)
+    };
+  }).filter(item => item.streetName || item.number || item.position);
+  entries.sort((a, b) => {
+    const da = a.distance == null ? Infinity : a.distance;
+    const db = b.distance == null ? Infinity : b.distance;
+    const entranceBias = (a.specification === 'Entrance' ? -0.5 : 0) - (b.specification === 'Entrance' ? -0.5 : 0);
+    return da - db + entranceBias;
+  });
+  return entries;
+}
+
+function parseBuildingFeature(node, kind) {
+  const dateNode = xmlFirst(node, 'dateOfConstruction');
+  const geometry = gmlGeometrySummary(xmlFirst(node, 'geometry') || node);
+  const referenceNode = xmlFirst(node, 'reference');
+  const externalReferenceNode = xmlFirst(node, 'externalReference');
+  const officialArea = xmlFirst(node, 'officialArea');
+  const officialAreaValue = officialArea ? xmlFirst(officialArea, 'value') : null;
+  const documentNode = xmlFirst(node, 'document');
+  return {
+    kind,
+    id: xmlNodeId(node),
+    localId: xmlText(node, 'localId'),
+    namespace: xmlText(node, 'namespace'),
+    reference: referenceNode ? referenceNode.textContent.trim() : xmlText(node, 'localId'),
+    informationSystem: externalReferenceNode ? xmlText(externalReferenceNode, 'informationSystem') : '',
+    beginLifespanVersion: xmlText(node, 'beginLifespanVersion'),
+    endLifespanVersion: xmlText(node, 'endLifespanVersion'),
+    validFrom: xmlText(node, 'validFrom'),
+    condition: xmlText(node, 'conditionOfConstruction'),
+    constructionStart: dateNode ? xmlText(dateNode, 'beginning') : '',
+    constructionEnd: dateNode ? xmlText(dateNode, 'end') : '',
+    currentUse: xmlText(node, 'currentUse'),
+    units: xmlText(node, 'numberOfBuildingUnits'),
+    dwellings: xmlText(node, 'numberOfDwellings'),
+    floorsAbove: xmlText(node, 'numberOfFloorsAboveGround'),
+    floorsBelow: xmlText(node, 'numberOfFloorsBelowGround'),
+    heightBelow: xmlText(node, 'heightBelowGround'),
+    horizontalAccuracy: xmlText(node, 'horizontalGeometryEstimatedAccuracy'),
+    geometryReference: xmlText(node, 'horizontalGeometryReference'),
+    officialArea: officialArea ? xmlText(officialArea, 'value') : '',
+    officialAreaUnit: officialAreaValue ? xmlAttribute(officialAreaValue, 'uom') : '',
+    officialAreaType: officialArea ? xmlText(officialArea, 'officialAreaReference') : '',
+    photoUrl: documentNode ? xmlText(documentNode, 'documentLink') : '',
+    photoFormat: documentNode ? xmlText(documentNode, 'format') : '',
+    photoStatus: documentNode ? xmlText(documentNode, 'sourceStatus') : '',
+    constructionNature: xmlText(node, 'constructionNature'),
+    geometry
+  };
+}
+
+function parseBuildingWfs(doc, localNames, kind) {
+  const features = localNames.flatMap(name => xmlNodes(doc, name));
+  return features.map(node => parseBuildingFeature(node, kind));
+}
+
+async function optionalWfsQuery(baseUrl, params, label, parser, fallbackParams = []) {
+  const attempts = [params, ...(Array.isArray(fallbackParams) ? fallbackParams : [])];
+  let lastError = null;
+  for (let index = 0; index < attempts.length; index++) {
+    let doc;
+    try {
+      doc = await fetchCatastroXml(baseUrl, attempts[index], label);
+    } catch (error) {
+      lastError = error;
+      const message = String(error && error.message || error);
+      // Retry only server-side request/parameter errors. A CORS failure or timeout
+      // will not improve by sending the same query with a different spelling.
+      const retryable = /HTTP (400|404|405|422|500|501|502|503|504)|WFS_EXCEPTION:/i.test(message);
+      if (!retryable || index === attempts.length - 1) break;
+      continue;
+    }
+    try {
+      return { status: 'ok', items: parser(doc), error: '', attempts: index + 1 };
+    } catch (error) {
+      lastError = error;
+      const message = String(error && error.message || error);
+      const emptyExpectedFeature = /no devolvió el objeto .* esperado/i.test(message);
+      if (emptyExpectedFeature && index < attempts.length - 1) continue;
+      break;
+    }
+  }
+  return { status: 'error', items: [], error: lastError && lastError.message ? lastError.message : `${label}: consulta no disponible.` };
+}
+
+function cadastralReferenceFromNode(node) {
+  if (!node) return '';
+  const pcNode = childNode(node, 'pc') || node;
+  const pc1 = pathText(pcNode, ['pc1']) || deepText(pcNode, ['pc1']);
+  const pc2 = pathText(pcNode, ['pc2']) || deepText(pcNode, ['pc2']);
+  const cargo = pathText(pcNode, ['car']) || deepText(pcNode, ['car']);
+  const cc1 = pathText(pcNode, ['cc1']) || deepText(pcNode, ['cc1']);
+  const cc2 = pathText(pcNode, ['cc2']) || deepText(pcNode, ['cc2']);
+  const direct = scalarValue(pcNode);
+  let ref = `${pc1}${pc2}${cargo}${cc1}${cc2}`.replace(/\s+/g, '').toUpperCase();
+  if (ref.length < 14 && direct) ref = direct.replace(/\s+/g, '').toUpperCase();
+  return /^[A-Z0-9]{14,20}$/.test(ref) ? ref : '';
+}
+
+function parseCadastralCoordinate(payload) {
+  const coord = deepNode(payload, ['coord']) || payload;
+  const pcNode = childNode(coord, 'pc') || deepNode(payload, ['pc']);
+  const ref = cadastralReferenceFromNode(pcNode || coord);
+  const address = pathText(coord, ['ldt']) || deepText(payload, ['ldt']);
+  const errorText = deepText(payload, ['des', 'error', 'err', 'mensaje']);
+  const errorCount = Number(deepText(payload, ['cuerr']) || 0);
+  return {
+    reference: ref,
+    parcelReference: ref ? ref.slice(0, 14) : '',
+    address,
+    errorText,
+    hasServiceErrors: Number.isFinite(errorCount) && errorCount > 0
+  };
+}
+
+function parseStructuredCadastralAddress(record) {
+  const dt = childNode(record, 'dt') || deepNode(record, ['dt']);
+  const locs = childNode(dt, 'locs') || deepNode(dt, ['locs']);
+  const urban = childNode(locs, 'lous') || deepNode(locs, ['lous']);
+  const urbanAddress = childNode(urban, 'lourb') || deepNode(urban, ['lourb']);
+  const dir = childNode(urbanAddress, 'dir') || deepNode(urbanAddress, ['dir']);
+  if (!dir) return null;
+  const type = pathText(dir, ['tv']);
+  const street = pathText(dir, ['nv']);
+  const firstNo = `${pathText(dir, ['pnp'])}${pathText(dir, ['plp'])}`;
+  const secondNo = `${pathText(dir, ['snp'])}${pathText(dir, ['slp'])}`;
+  const postal = pathText(urbanAddress, ['dp']) || pathText(urban, ['dp']);
+  const municipality = pathText(dt, ['nm']) || deepText(dt, ['nm']);
+  const province = pathText(dt, ['np']) || deepText(dt, ['np']);
+  const streetName = [type, street].filter(Boolean).join(' ').trim();
+  const number = firstNo || secondNo;
+  return {
+    streetType: type, streetName: street, number,
+    address: [streetName, number, postal, municipality, province].filter(Boolean).join(', '),
+    municipality, province, postalCode: postal,
+    isUrban: Boolean(street || firstNo || secondNo)
+  };
+}
+
+function parseDnpRecord(record, payload) {
+  const idbi = childNode(record, 'idbi') || deepNode(record, ['idbi']);
+  const refNode = childNode(idbi, 'rc') || deepNode(idbi, ['rc']);
+  const ref = cadastralReferenceFromNode(refNode) || cadastralReferenceFromNode(record);
+  const dt = childNode(record, 'dt') || deepNode(record, ['dt']);
+  const debi = childNode(record, 'debi') || deepNode(record, ['debi']);
+  const address = parseStructuredCadastralAddress(record);
+  const root = payload || record;
+  const finca = childNode(root, 'finca') || deepNode(root, ['finca']);
+  const dff = childNode(finca, 'dff') || deepNode(finca, ['dff']);
+  const ssfNode = childNode(dff, 'ssf') || deepNode(dff, ['ssf']);
+  const solarNode = childNode(ssfNode, 'ss') || childNode(dff, 'ss');
+  const lcons = childNode(root, 'lcons') || deepNode(root, ['lcons']);
+  const consNode = childNode(lcons, 'cons') || deepNode(lcons, ['cons']);
+  const units = asArray(consNode).map(item => ({
+    use: pathText(item, ['lcd']) || deepText(item, ['lcd']),
+    surface: pathText(item, ['dfcons', 'stl']) || deepText(item, ['stl']),
+    typology: pathText(item, ['dvcons', 'dtip']) || deepText(item, ['dtip'])
+  })).filter(item => item.use || item.surface || item.typology);
+  const lspr = childNode(root, 'lspr') || deepNode(root, ['lspr']);
+  const sprNode = childNode(lspr, 'spr') || deepNode(lspr, ['spr']);
+  const subparcels = asArray(sprNode).map(item => ({
+    code: pathText(item, ['cspr']) || deepText(item, ['cspr']),
+    qualification: pathText(item, ['dspr', 'ccc']) || deepText(item, ['ccc']),
+    crop: pathText(item, ['dspr', 'dcc']) || deepText(item, ['dcc']),
+    intensity: pathText(item, ['dspr', 'ip']) || deepText(item, ['ip']),
+    surface: pathText(item, ['dspr', 'ssp']) || deepText(item, ['ssp'])
+  })).filter(item => Object.values(item).some(Boolean));
+  const localUrban = pathNode(dt, ['locs', 'lous', 'lourb']);
+  const localRural = pathNode(dt, ['locs', 'lors', 'lorus']) || pathNode(dt, ['locs', 'lous', 'lorus']);
+  const locationRoot = localUrban || localRural || dt;
+  const builtUse = pathText(debi, ['luso']) || deepText(debi, ['luso']);
+  const builtSurface = pathText(debi, ['sfc']) || deepText(debi, ['sfc']);
+  const participation = pathText(debi, ['cpt']) || deepText(debi, ['cpt']);
+  const age = pathText(debi, ['ant']) || deepText(debi, ['ant']);
+  const plotSurface = scalarValue(ssfNode);
+  const solarSurface = scalarValue(solarNode);
+  return {
+    reference: ref,
+    type: pathText(idbi, ['cn']) || deepText(record, ['cn']),
+    address: address,
+    rawAddress: pathText(dt, ['ldt']) || deepText(dt, ['ldt']) || pathText(finca, ['ldt']),
+    municipality: pathText(dt, ['nm']) || deepText(dt, ['nm']),
+    province: pathText(dt, ['np']) || deepText(dt, ['np']),
+    builtUse, builtSurface, participation, age,
+    estateType: pathText(finca, ['ltp']) || deepText(finca, ['ltp']),
+    plotSurface, solarSurface,
+    postalCode: address ? address.postalCode : pathText(localUrban, ['dp']),
+    ruralPolygon: pathText(localRural, ['cpp', 'cpo']),
+    ruralParcel: pathText(localRural, ['cpp', 'cpa']),
+    placeName: pathText(localRural, ['npa']),
+    units, subparcels
+  };
+}
+
+function extractCandidateReferences(payload) {
+  const list = deepNode(payload, ['lrcdnp']);
+  const records = asArray(childNode(list, 'rcdnp') || deepNode(payload, ['rcdnp']));
+  return records.map(item => cadastralReferenceFromNode(item)).filter(ref => ref.length >= 18);
+}
+
+function parseDnpPayload(payload, baseReference) {
+  const bico = deepNode(payload, ['bico']);
+  const biNode = childNode(bico, 'bi') || deepNode(payload, ['bi']);
+  const records = asArray(biNode).filter(item => item && typeof item === 'object');
+  const parsed = records.map(record => parseDnpRecord(record, payload));
+  const candidates = extractCandidateReferences(payload);
+  return { records: parsed.filter(item => item.reference || item.builtUse || item.builtSurface || item.units.length || item.subparcels.length), candidates, baseReference };
+}
+
+function parseCadastralCentroid(payload) {
+  const coord = deepNode(payload, ['coord']) || payload;
+  const x = deepText(coord, ['xcen']);
+  const y = deepText(coord, ['ycen']);
+  const srs = deepText(coord, ['srs']);
+  return x && y ? { x, y, srs: srs || 'Sistema de referencia indicado por Catastro' } : null;
+}
+
+async function queryCadastralParcel(position) {
+  const userPoint = lonLatToUtm30(position.coords.longitude, position.coords.latitude);
+  const [x, y] = userPoint;
+  const coordinatesPayload = await fetchCatastroJson(CATASTRO.coordinates, {
+    CoorX: x.toFixed(3), CoorY: y.toFixed(3), SRS: 'EPSG:25830'
+  }, 'Localización por coordenadas');
+  const coordinateResult = parseCadastralCoordinate(coordinatesPayload);
+  if (!coordinateResult.parcelReference) {
+    const detail = coordinateResult.errorText || (coordinateResult.hasServiceErrors ? 'El Catastro ha devuelto errores en la consulta.' : 'El Catastro no ha identificado una parcela que contenga estas coordenadas.');
+    return { status: 'not-found', message: detail, source: 'Dirección General del Catastro' };
+  }
+
+  const ref14 = coordinateResult.parcelReference;
+  const detailRequest = fetchCatastroJson(CATASTRO.propertyByReference, { RefCat: ref14 }, 'Datos de la parcela');
+  const centroidRequest = fetchCatastroJson(CATASTRO.coordinatesByParcel, { RefCat: ref14, SRS: 'EPSG:25830' }, 'Centroide catastral').catch(() => null);
+  const cpBase = { service: 'wfs', version: '2', request: 'getfeature', refcat: ref14, srsname: 'EPSG::25830' };
+  const adBase = { service: 'wfs', version: '2', request: 'getfeature', REFCAT: ref14 };
+  const buBase = { service: 'wfs', version: '2', request: 'getfeature', REFCAT: ref14, SRSNAME: 'EPSG::25830' };
+  // STOREDQUERY_ID is the OGC WFS 2.0 parameter and appears in Catastro's
+  // own INSPIRE GML links. Retry spelling aliases present in service PDFs only
+  // when the official service rejects the primary request.
+  const parcelWfsRequest = optionalWfsQuery(CATASTRO.parcelWfs,
+    { ...cpBase, STOREDQUERY_ID: 'GetParcel' }, 'Geometría de parcela INSPIRE', parseCadastralParcelWfs,
+    [{ ...cpBase, STOREDQUERIE_ID: 'GetParcel' }]);
+  const addressWfsRequest = optionalWfsQuery(CATASTRO.addressWfs,
+    { ...adBase, STOREDQUERY_ID: 'GetADByRefCat' }, 'Direcciones INSPIRE', doc => parseInspireAddressWfs(doc, userPoint),
+    [{ ...adBase, StoredQuerie_id: 'GetADByRefCat' }]);
+  const buildingWfsRequest = optionalWfsQuery(CATASTRO.buildingWfs,
+    { ...buBase, STOREDQUERY_ID: 'GetBuildingByParcel' }, 'Edificios INSPIRE', doc => parseBuildingWfs(doc, ['Building'], 'Edificio'),
+    [{ ...buBase, StoredQuerie_id: 'GetBuildingByParcel' }]);
+  const buildingPartWfsRequest = optionalWfsQuery(CATASTRO.buildingWfs,
+    { ...buBase, STOREDQUERY_ID: 'GetBuildingPartByParcel' }, 'Partes de edificio INSPIRE', doc => parseBuildingWfs(doc, ['BuildingPart'], 'Parte de edificio'),
+    [{ ...buBase, StoredQuerie_id: 'GetBuildingPartByParcel' }]);
+  const otherConstructionWfsRequest = optionalWfsQuery(CATASTRO.buildingWfs,
+    { ...buBase, STOREDQUERY_ID: 'GetOtherBuildingByParcel' }, 'Otras construcciones INSPIRE', doc => parseBuildingWfs(doc, ['OtherConstruction', 'OtherConstructions'], 'Otra construcción'),
+    [{ ...buBase, StoredQuerie_id: 'GetOtherBuildingByParcel' }]);
+  // The parcel feature links to its urban block or rural polygon (CadastralZoning).
+  // Resolve that link through the official CP WFS when a zoning code is supplied.
+  const parcelSeed = await parcelWfsRequest;
+  const zoningCode = parcelSeed.status === 'ok' ? cadastralZoningCode(parcelSeed.items) : '';
+  const zoningBase = { service: 'wfs', version: '2', request: 'getfeature', cod_zona: zoningCode, srsname: 'EPSG::25830' };
+  const zoningWfsRequest = zoningCode
+    ? optionalWfsQuery(CATASTRO.parcelWfs,
+        { ...zoningBase, STOREDQUERY_ID: 'GetZoning' }, 'Manzana o polígono catastral INSPIRE', parseCadastralZoningWfs,
+        [{ ...zoningBase, STOREDQUERIE_ID: 'GetZoning' }])
+    : Promise.resolve({ status: 'not-requested', items: null, error: '' });
+
+  const [dnpResult, centroidPayload, parcelWfs, addressWfs, buildingWfs, buildingPartWfs, otherConstructionWfs, zoningWfs] = await Promise.all([
+    detailRequest.catch(error => ({ __error: error.message })),
+    centroidRequest,
+    parcelWfsRequest,
+    addressWfsRequest,
+    buildingWfsRequest,
+    buildingPartWfsRequest,
+    otherConstructionWfsRequest,
+    zoningWfsRequest
+  ]);
+  const centroid = centroidPayload ? parseCadastralCentroid(centroidPayload) : null;
+
+  let parsed = dnpResult && dnpResult.__error
+    ? { records: [], candidates: [] }
+    : parseDnpPayload(dnpResult, ref14);
+  // When the 14-character parcel reference returns a list of individual
+  // property candidates, request details for a bounded set if the base response
+  // did not contain usable non-protected property information.
+  const hasDetailedRecords = parsed.records.some(record => record.builtUse || record.builtSurface || record.plotSurface || record.solarSurface || record.age || record.units.length || record.subparcels.length);
+  if (!hasDetailedRecords && parsed.candidates.length) {
+    const refs = parsed.candidates.slice(0, CATASTRO.maxPropertyRecords);
+    const fullRecords = await Promise.all(refs.map(ref =>
+      fetchCatastroJson(CATASTRO.propertyByReference, { RefCat: ref }, 'Detalle de inmueble')
+        .then(payload => parseDnpPayload(payload, ref).records)
+        .catch(() => [])
+    ));
+    const resolved = fullRecords.flat();
+    if (resolved.length) parsed.records = resolved;
+  }
+  const details = parsed.records || [];
+  const structuredAddress = details.map(record => record.address).find(item => item && item.isUrban) || null;
+  const addresses = addressWfs.items || [];
+  const nearestAddress = addresses.find(item => item.streetName) || null;
+  const parcelGeometry = parcelWfs.status === 'ok' ? parcelWfs.items : null;
+  const buildings = buildingWfs.items || [];
+  const buildingParts = buildingPartWfs.items || [];
+  const otherConstructions = otherConstructionWfs.items || [];
+  const zoning = zoningWfs.status === 'ok' ? zoningWfs.items : null;
+  const wfsErrors = [parcelWfs, addressWfs, buildingWfs, buildingPartWfs, otherConstructionWfs, zoningWfs]
+    .filter(result => result.status === 'error').map(result => result.error);
+  const firstRecord = details[0] || null;
+  const anyPublicDetails = details.length || parcelGeometry || addresses.length || buildings.length || buildingParts.length || otherConstructions.length;
+  return {
+    status: anyPublicDetails ? 'found' : 'partial',
+    reference: coordinateResult.reference,
+    parcelReference: ref14,
+    address: (nearestAddress && [nearestAddress.streetName, nearestAddress.number, nearestAddress.postalCode, nearestAddress.municipality].filter(Boolean).join(', '))
+      || coordinateResult.address || (firstRecord && firstRecord.rawAddress) || '',
+    structuredAddress,
+    nearestAddress,
+    addresses,
+    municipality: (nearestAddress && nearestAddress.municipality) || (firstRecord && firstRecord.municipality) || (structuredAddress && structuredAddress.municipality) || '',
+    province: (firstRecord && firstRecord.province) || (structuredAddress && structuredAddress.province) || '',
+    centroid,
+    parcelGeometry,
+    zoning,
+    buildings,
+    buildingParts,
+    otherConstructions,
+    details,
+    candidateCount: parsed.candidates.length,
+    wfsErrors,
+    error: dnpResult && dnpResult.__error ? dnpResult.__error : '',
+    source: 'Dirección General del Catastro · REST y WFS INSPIRE CP, AD y BU',
+    note: 'Datos catastrales públicos no protegidos. La titularidad y el valor catastral protegido no se consultan.'
+  };
+}
+
+function normalizeStreetForCompare(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/\b(calle|carrer|avenida|avinguda|paseo|passeig|plaza|placa|ronda|travesia|travessia)\b/g, '')
+    .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+}
+
+function enrichStreetFromCadastre(match, cadastre) {
+  if (!cadastre) return match;
+  const inspireAddress = cadastre.nearestAddress && cadastre.nearestAddress.streetName ? cadastre.nearestAddress : null;
+  const structured = cadastre.structuredAddress && cadastre.structuredAddress.isUrban ? cadastre.structuredAddress : null;
+  const address = inspireAddress && (inspireAddress.distance == null || inspireAddress.distance <= 100)
+    ? {
+        streetName: inspireAddress.streetName,
+        number: inspireAddress.number,
+        address: [inspireAddress.streetName, inspireAddress.number, inspireAddress.postalCode, inspireAddress.municipality].filter(Boolean).join(', '),
+        isUrban: true,
+        specification: inspireAddress.specification,
+        distance: inspireAddress.distance,
+        source: 'Catastro INSPIRE · direcciones georreferenciadas'
+      }
+    : structured;
+  if (!address || !address.isUrban) return match;
+  if (match.type === 'road') return match; // never override a road already identified as such.
+  const addressDistance = Number.isFinite(address.distance) ? address.distance : null;
+  if (match.type === 'not-found' || match.type === 'path') {
+    const isCloseEntrance = address.specification === 'Entrance' && addressDistance !== null && addressDistance <= 35;
+    const canUseDnpParcelAddress = Boolean(structured && structured.isUrban);
+    if (!isCloseEntrance && !canUseDnpParcelAddress) return match;
+    return {
+      ...match,
+      type: 'street', streetName: address.streetName || 'Vía urbana identificada por Catastro',
+      number: address.number || null, portalDistance: addressDistance, streetDistance: null,
+      streetSource: address.source || 'Catastro · dirección de parcela urbana',
+      cadastralStreetAddress: address.address
+    };
+  }
+  if (match.type === 'street') {
+    const current = normalizeStreetForCompare(match.streetName);
+    const cadastreStreet = normalizeStreetForCompare(address.streetName);
+    const sameName = !current || !cadastreStreet || current === cadastreStreet
+      || current.includes(cadastreStreet) || cadastreStreet.includes(current);
+    const enriched = { ...match, cadastralStreetAddress: address.address };
+    if (sameName && address.streetName) enriched.streetName = address.streetName;
+    if (!enriched.number && address.number && (addressDistance === null || addressDistance <= 100)) enriched.number = address.number;
+    if (sameName) {
+      enriched.streetSource = `${match.streetSource || 'Callejero Digital Normalizado'} + contraste Catastro INSPIRE`;
+      if (addressDistance !== null) enriched.portalDistance = addressDistance;
+    }
+    return enriched;
+  }
+  return match;
+}
+
+function createDetailRow(label, value) {
+  if (value === null || value === undefined || String(value).trim() === '') return null;
+  const row = document.createElement('div');
+  const key = document.createElement('span');
+  const val = document.createElement('strong');
+  key.textContent = label;
+  val.textContent = String(value);
+  row.append(key, val);
+  return row;
+}
+
+function displayCadastral(info) {
+  const card = $('cadastralCard');
+  const facts = $('cadastralFacts');
+  const units = $('cadastralUnits');
+  const subparcels = $('cadastralSubparcels');
+  const geometryList = $('cadastralGeometry');
+  const addressesList = $('cadastralAddresses');
+  const buildingsList = $('cadastralBuildings');
+  const partsList = $('cadastralBuildingParts');
+  const otherList = $('cadastralOtherConstructions');
+  [facts, units, subparcels, geometryList, addressesList, buildingsList, partsList, otherList].forEach(node => node && node.replaceChildren());
+  ['cadastralUnitsWrap','cadastralSubparcelsWrap','cadastralGeometryWrap','cadastralAddressesWrap','cadastralBuildingsWrap','cadastralBuildingPartsWrap','cadastralOtherConstructionsWrap'].forEach(id => { if ($(id)) $(id).hidden = true; });
+  $('cadastralWfsNotes').hidden = true;
+  $('cadastralWfsNotes').textContent = '';
+  card.hidden = false;
+  $('cadastralReference').textContent = info && info.reference ? info.reference : '—';
+  const reference = info && (info.parcelReference || info.reference);
+  $('cadastralOpen').href = reference
+    ? `https://www.sedecatastro.gob.es/CYCBienInmueble/OVCListaBienes.aspx?refcat=${encodeURIComponent(reference)}`
+    : 'https://www.sedecatastro.gob.es/';
+  if (!info || info.status === 'loading') {
+    $('cadastralStatus').textContent = 'Consultando la parcela por coordenadas y recuperando cartografía INSPIRE del Catastro…';
+    $('cadastralStatus').className = 'cadastral-status loading';
+    $('cadastralReference').textContent = 'Buscando referencia catastral…';
+    return;
+  }
+  if (info.status === 'not-found') {
+    $('cadastralStatus').textContent = info.message || 'El Catastro no ha identificado una parcela que contenga el punto.';
+    $('cadastralStatus').className = 'cadastral-status';
+    $('cadastralReference').textContent = 'No localizada';
+    return;
+  }
+  if (info.status === 'error') {
+    $('cadastralStatus').textContent = info.message || 'No se ha podido consultar el servicio catastral.';
+    $('cadastralStatus').className = 'cadastral-status error';
+    $('cadastralReference').textContent = 'Consulta no disponible';
+    return;
+  }
+  $('cadastralStatus').textContent = info.status === 'found'
+    ? 'Parcela localizada por coordenadas. Se muestran los datos alfanuméricos y geométricos que los servicios públicos del Catastro han devuelto.'
+    : 'Referencia catastral localizada; algunos servicios complementarios no han devuelto datos.';
+  $('cadastralStatus').className = `cadastral-status ${info.status === 'found' ? 'good' : 'partial'}`;
+  $('cadastralReference').textContent = info.parcelReference || info.reference || '—';
+  const records = info.details || [];
+  const first = records[0] || {};
+  const parcel = info.parcelGeometry || null;
+  const addRows = [
+    ['Dirección catastral', info.address || first.rawAddress],
+    ['Municipio', info.municipality || first.municipality],
+    ['Provincia', info.province || first.province],
+    ['Naturaleza del inmueble', first.type === 'UR' ? 'Urbana' : first.type === 'RU' ? 'Rústica' : first.type],
+    ['Número / etiqueta de parcela', parcel && parcel.label],
+    ['Superficie oficial de parcela', parcel && parcel.areaValue ? `${parcel.areaValue} ${parcel.areaUnit || 'm²'}` : ''],
+    ['Alta de parcela en Catastro', parcel && parcel.beginLifespanVersion],
+    ['Fin de vigencia de parcela', parcel && parcel.endLifespanVersion],
+    ['Precisión geométrica declarada de parcela', parcel && parcel.estimatedAccuracy ? `${parcel.estimatedAccuracy} m` : ''],
+    ['Nivel catastral', parcel && (parcel.levelName || parcel.level)],
+    ['Identificador INSPIRE de parcela', parcel && [parcel.namespace, parcel.localId].filter(Boolean).join(' · ')],
+    ['Vértices de la geometría parcelaria', parcel && parcel.geometry ? parcel.geometry.vertices : ''],
+    ['Anillos / superficies GML', parcel && parcel.geometry ? `${parcel.geometry.rings} anillos / ${parcel.geometry.surfaces} superficies` : ''],
+    ['Sistema de referencia geométrico', parcel && parcel.geometry ? parcel.geometry.srs : ''],
+    ['Punto de referencia interior ETRS89 / UTM 30N', parcel && parcel.referencePoint ? `${parcel.referencePoint.x.toFixed(3)}, ${parcel.referencePoint.y.toFixed(3)}` : ''],
+    ['Centroide / punto de referencia catastral', info.centroid ? `${info.centroid.x}, ${info.centroid.y} (${info.centroid.srs})` : ''],
+    ['Manzana / polígono catastral', info.zoning && (info.zoning.levelName || info.zoning.reference || info.zoning.label)],
+    ['Identificador INSPIRE de manzana / polígono', info.zoning && [info.zoning.namespace, info.zoning.localId].filter(Boolean).join(' · ')],
+    ['Escala original de cartografía', info.zoning && info.zoning.originalMapScaleDenominator ? `1:${info.zoning.originalMapScaleDenominator}` : ''],
+    ['Antigüedad de zona catastral', info.zoning && info.zoning.beginLifespanVersion],
+    ['Precisión geométrica declarada de zona', info.zoning && info.zoning.estimatedAccuracy ? `${info.zoning.estimatedAccuracy} m` : ''],
+    ['Punto de referencia de manzana / polígono UTM', info.zoning && info.zoning.referencePoint ? `${info.zoning.referencePoint.x.toFixed(3)}, ${info.zoning.referencePoint.y.toFixed(3)}` : ''],
+    ['Uso principal', first.builtUse],
+    ['Superficie construida', first.builtSurface ? `${first.builtSurface} m²` : ''],
+    ['Superficie de finca', first.plotSurface ? `${first.plotSurface} m²` : ''],
+    ['Superficie de solar', first.solarSurface ? `${first.solarSurface} m²` : ''],
+    ['Antigüedad', first.age],
+    ['Coeficiente de participación', first.participation],
+    ['Tipo de finca', first.estateType],
+    ['Código postal', (info.nearestAddress && info.nearestAddress.postalCode) || first.postalCode || (first.address && first.address.postalCode)],
+    ['Polígono', first.ruralPolygon],
+    ['Parcela rústica', first.ruralParcel],
+    ['Paraje', first.placeName]
+  ];
+  addRows.forEach(([label, value]) => {
+    const row = createDetailRow(label, value);
+    if (row) facts.appendChild(row);
+  });
+  if (records.length) {
+    $('cadastralUnitsWrap').hidden = !records.some(item => item.units && item.units.length);
+    $('cadastralSubparcelsWrap').hidden = !records.some(item => item.subparcels && item.subparcels.length);
+    records.forEach(record => {
+      (record.units || []).forEach(unit => {
+        const item = document.createElement('li');
+        item.textContent = [unit.use, unit.surface ? `${unit.surface} m²` : '', unit.typology].filter(Boolean).join(' · ');
+        units.appendChild(item);
+      });
+      (record.subparcels || []).forEach(parcelItem => {
+        const item = document.createElement('li');
+        item.textContent = [parcelItem.code ? `Subparcela ${parcelItem.code}` : '', parcelItem.crop, parcelItem.qualification, parcelItem.intensity ? `Intensidad ${parcelItem.intensity}` : '', parcelItem.surface ? `${parcelItem.surface} m²` : ''].filter(Boolean).join(' · ');
+        subparcels.appendChild(item);
+      });
+    });
+  }
+
+  if (parcel && parcel.geometry) {
+    $('cadastralGeometryWrap').hidden = false;
+    const geometryFacts = [
+      `Geometría INSPIRE: ${parcel.geometry.vertices} vértices en ${parcel.geometry.rings} anillos y ${parcel.geometry.surfaces} superficies.`,
+      parcel.geometry.bbox ? `Envolvente UTM: ${parcel.geometry.bbox.minX.toFixed(2)}, ${parcel.geometry.bbox.minY.toFixed(2)} – ${parcel.geometry.bbox.maxX.toFixed(2)}, ${parcel.geometry.bbox.maxY.toFixed(2)}.` : '',
+      parcel.geometry.calculatedArea ? `Superficie geométrica calculada (aproximada): ${parcel.geometry.calculatedArea.toFixed(2)} m².` : '',
+      parcel.estimatedAccuracy ? `Precisión geométrica declarada: ${parcel.estimatedAccuracy} m.` : '',
+      info.zoning ? `Zona catastral: ${[info.zoning.levelName, info.zoning.reference, info.zoning.label].filter(Boolean).join(' · ')}.` : '',
+      info.zoning && info.zoning.geometry ? `Geometría de zona: ${info.zoning.geometry.vertices} vértices, ${info.zoning.geometry.rings} anillos.` : '',
+      info.zoning && info.zoning.bbox ? `Envolvente UTM de zona: ${info.zoning.bbox.minX.toFixed(2)}, ${info.zoning.bbox.minY.toFixed(2)} – ${info.zoning.bbox.maxX.toFixed(2)}, ${info.zoning.bbox.maxY.toFixed(2)}.` : '',
+      parcel.zoningUrl ? 'La parcela está vinculada a una manzana urbana o polígono rústico (zoning INSPIRE).' : ''
+    ].filter(Boolean);
+    geometryFacts.forEach(text => { const li = document.createElement('li'); li.textContent = text; geometryList.appendChild(li); });
+  }
+
+  const addresses = info.addresses || [];
+  if (addresses.length) {
+    $('cadastralAddressesWrap').hidden = false;
+    addresses.slice(0, 8).forEach((address, index) => {
+      const li = document.createElement('li');
+      li.textContent = `${index === 0 ? 'Dirección más próxima: ' : ''}${[address.streetName, address.number, address.postalCode, address.municipality].filter(Boolean).join(', ')} · ${address.specification || 'posición catastral'}${address.streetCode ? ` · código de vía ${address.streetCode}` : ''}${address.method ? ` · método ${address.method}` : ''}${address.position ? ` · UTM ${address.position.x.toFixed(2)}, ${address.position.y.toFixed(2)}` : ''}${address.positionSrs ? ` · ${address.positionSrs}` : ''}${address.distance != null ? ` · ${address.distance.toFixed(1)} m` : ''}${address.dateAdded ? ` · alta ${address.dateAdded.slice(0,10)}` : ''}`;
+      addressesList.appendChild(li);
+    });
+  }
+
+  const buildingItems = info.buildings || [];
+  if (buildingItems.length) {
+    $('cadastralBuildingsWrap').hidden = false;
+    buildingItems.slice(0, CATASTRO.maxDisplayedBuildings).forEach((building, index) => {
+      const li = document.createElement('li');
+      const facts = [
+        building.currentUse ? `uso ${building.currentUse}` : '',
+        building.condition ? `estado ${building.condition}` : '',
+        building.constructionStart || building.constructionEnd ? `construcción ${building.constructionStart || '?'}–${building.constructionEnd || '?'}` : '',
+        building.beginLifespanVersion ? `alta catastral ${building.beginLifespanVersion.slice(0,10)}` : '',
+        building.officialArea ? `${building.officialArea} ${building.officialAreaUnit || 'm²'} ${building.officialAreaType || ''}` : '',
+        building.photoUrl ? `foto de fachada disponible (${building.photoFormat || 'imagen'})` : '',
+        building.geometryReference ? `geometría ${building.geometryReference}` : '',
+        building.units ? `${building.units} unidades` : '',
+        building.dwellings ? `${building.dwellings} viviendas` : '',
+        building.geometry && building.geometry.vertices ? `${building.geometry.vertices} vértices de huella` : '',
+        building.horizontalAccuracy ? `precisión geométrica ${building.horizontalAccuracy} m` : ''
+      ].filter(Boolean);
+      li.textContent = `Edificio ${index + 1}${building.reference ? ` · ${building.reference}` : ''}: ${facts.join(' · ') || 'Geometría de edificio disponible'}`;
+      if (building.informationSystem && /^https:\/\//i.test(building.informationSystem)) {
+        try {
+          const infoUrl = new URL(building.informationSystem);
+          if (['www.sedecatastro.gob.es', 'sedecatastro.gob.es'].includes(infoUrl.hostname)) {
+            const referenceLink = document.createElement('a');
+            referenceLink.href = infoUrl.toString();
+            referenceLink.target = '_blank';
+            referenceLink.rel = 'noopener noreferrer';
+            referenceLink.textContent = 'Abrir ficha catastral del edificio';
+            li.append(document.createElement('br'), referenceLink);
+          }
+        } catch (_) { /* Ignore malformed external references. */ }
+      }
+      if (building.photoUrl) {
+        try {
+          const photo = new URL(building.photoUrl);
+          if (['ovc.catastro.meh.es', 'www.catastro.hacienda.gob.es'].includes(photo.hostname)) {
+            photo.protocol = 'https:';
+            const link = document.createElement('a');
+            link.href = photo.toString();
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = 'Abrir fotografía de fachada (Catastro)';
+            li.append(document.createElement('br'), link);
+          }
+        } catch (_) { /* Ignore malformed external document links. */ }
+      }
+      buildingsList.appendChild(li);
+    });
+  }
+  const partItems = info.buildingParts || [];
+  if (partItems.length) {
+    $('cadastralBuildingPartsWrap').hidden = false;
+    partItems.slice(0, CATASTRO.maxDisplayedBuildings).forEach((part, index) => {
+      const li = document.createElement('li');
+      li.textContent = `Parte ${index + 1}${part.id ? ` · ${part.id.split('.').pop()}` : ''}: ${[
+        part.floorsAbove ? `${part.floorsAbove} plantas sobre rasante` : '',
+        part.floorsBelow ? `${part.floorsBelow} plantas bajo rasante` : '',
+        part.heightBelow ? `${part.heightBelow} m bajo rasante` : '',
+        part.geometry && part.geometry.vertices ? `${part.geometry.vertices} vértices` : '',
+        part.horizontalAccuracy ? `precisión ${part.horizontalAccuracy} m` : ''
+      ].filter(Boolean).join(' · ') || 'Datos geométricos disponibles'}`;
+      partsList.appendChild(li);
+    });
+  }
+  const otherItems = info.otherConstructions || [];
+  if (otherItems.length) {
+    $('cadastralOtherConstructionsWrap').hidden = false;
+    otherItems.slice(0, CATASTRO.maxDisplayedBuildings).forEach((other, index) => {
+      const li = document.createElement('li');
+      li.textContent = `Otra construcción ${index + 1}: ${other.constructionNature || 'Construcción auxiliar'}${other.geometry && other.geometry.vertices ? ` · ${other.geometry.vertices} vértices` : ''}`;
+      otherList.appendChild(li);
+    });
+  }
+
+  if (info.candidateCount) {
+    const row = createDetailRow('Inmuebles vinculados a la parcela consultados', `${records.length} de ${info.candidateCount}`);
+    if (row) facts.appendChild(row);
+  }
+  if (info.error) {
+    const row = createDetailRow('Datos alfanuméricos adicionales', info.error);
+    if (row) facts.appendChild(row);
+  }
+  if (info.wfsErrors && info.wfsErrors.length) {
+    $('cadastralWfsNotes').hidden = false;
+    $('cadastralWfsNotes').textContent = `Algunos conjuntos INSPIRE no han respondido: ${info.wfsErrors.join(' | ')}`;
+  }
+  $('cadastralNote').textContent = info.note || 'Se consultan datos públicos no protegidos. No se incluye titularidad ni valor catastral protegido.';
+}
+
+function cadastralLines(info) {
+  if (!info) return [];
+  if (info.status === 'not-found' || info.status === 'error') return [`Estado catastral: ${info.message || 'No disponible'}`];
+  const lines = [
+    `Referencia catastral de parcela: ${info.parcelReference || info.reference || 'No disponible'}`,
+    `Dirección catastral: ${info.address || 'No disponible'}`,
+    `Municipio: ${info.municipality || 'No disponible'}`,
+    `Provincia: ${info.province || 'No disponible'}`
+  ];
+  if (info.centroid) lines.push(`Centroide catastral: ${info.centroid.x}, ${info.centroid.y} (${info.centroid.srs})`);
+  if (info.parcelGeometry) {
+    const parcel = info.parcelGeometry;
+    if (parcel.label) lines.push(`Etiqueta / número de parcela: ${parcel.label}`);
+    if (parcel.areaValue) lines.push(`Superficie oficial de parcela: ${parcel.areaValue} ${parcel.areaUnit || 'm²'}`);
+    if (parcel.beginLifespanVersion) lines.push(`Alta de parcela en Catastro: ${parcel.beginLifespanVersion}`);
+    if (parcel.endLifespanVersion) lines.push(`Fin de vigencia de parcela: ${parcel.endLifespanVersion}`);
+    if (parcel.estimatedAccuracy) lines.push(`Precisión geométrica declarada de parcela: ${parcel.estimatedAccuracy} m`);
+    if (parcel.levelName || parcel.level) lines.push(`Nivel catastral de parcela: ${parcel.levelName || parcel.level}`);
+    if (parcel.namespace || parcel.localId) lines.push(`Identificador INSPIRE parcela: ${[parcel.namespace, parcel.localId].filter(Boolean).join(' · ')}`);
+    if (parcel.geometry) {
+      lines.push(`Geometría parcelaria INSPIRE: ${parcel.geometry.vertices} vértices, ${parcel.geometry.rings} anillos, ${parcel.geometry.surfaces} superficies${parcel.geometry.srs ? ` · ${parcel.geometry.srs}` : ''}`);
+      if (parcel.geometry.calculatedArea) lines.push(`Área calculada de anillos (aproximada): ${parcel.geometry.calculatedArea.toFixed(2)} m²`);
+      if (parcel.geometry.bbox) lines.push(`Envolvente UTM: ${parcel.geometry.bbox.minX.toFixed(2)}, ${parcel.geometry.bbox.minY.toFixed(2)} – ${parcel.geometry.bbox.maxX.toFixed(2)}, ${parcel.geometry.bbox.maxY.toFixed(2)}`);
+    }
+    if (parcel.referencePoint) lines.push(`Punto de referencia interior UTM: ${parcel.referencePoint.x.toFixed(3)}, ${parcel.referencePoint.y.toFixed(3)}`);
+  }
+  if (info.zoning) {
+    lines.push(`Manzana / polígono catastral: ${[info.zoning.levelName, info.zoning.reference, info.zoning.label].filter(Boolean).join(' · ')}`);
+    if (info.zoning.namespace || info.zoning.localId) lines.push(`Identificador INSPIRE de zona: ${[info.zoning.namespace, info.zoning.localId].filter(Boolean).join(' · ')}`);
+    if (info.zoning.originalMapScaleDenominator) lines.push(`Escala original de cartografía de zona: 1:${info.zoning.originalMapScaleDenominator}`);
+    if (info.zoning.beginLifespanVersion) lines.push(`Alta de manzana / polígono: ${info.zoning.beginLifespanVersion}`);
+    if (info.zoning.estimatedAccuracy) lines.push(`Precisión geométrica declarada de zona: ${info.zoning.estimatedAccuracy} m`);
+    if (info.zoning.referencePoint) lines.push(`Punto de referencia de zona UTM: ${info.zoning.referencePoint.x.toFixed(3)}, ${info.zoning.referencePoint.y.toFixed(3)}`);
+    if (info.zoning.geometry) lines.push(`Geometría de zona: ${info.zoning.geometry.vertices} vértices, ${info.zoning.geometry.rings} anillos, ${info.zoning.geometry.surfaces} superficies`);
+    if (info.zoning.bbox) lines.push(`Envolvente UTM de zona: ${info.zoning.bbox.minX.toFixed(2)}, ${info.zoning.bbox.minY.toFixed(2)} – ${info.zoning.bbox.maxX.toFixed(2)}, ${info.zoning.bbox.maxY.toFixed(2)}`);
+  }
+  (info.addresses || []).slice(0, 8).forEach((address, index) => {
+    lines.push(`Dirección catastral ${index + 1}: ${[address.streetName, address.number, address.postalCode, address.municipality].filter(Boolean).join(', ')} · ${address.specification || 'posición catastral'}${address.streetCode ? ` · código de vía ${address.streetCode}` : ''}${address.method ? ` · método ${address.method}` : ''}${address.position ? ` · UTM ${address.position.x.toFixed(2)}, ${address.position.y.toFixed(2)}` : ''}${address.positionSrs ? ` · ${address.positionSrs}` : ''}${address.distance != null ? ` · ${address.distance.toFixed(1)} m` : ''}${address.dateAdded ? ` · alta ${address.dateAdded}` : ''}`);
+  });
+  (info.buildings || []).forEach((building, index) => {
+    lines.push(`Edificio ${index + 1}${building.reference ? ` (${building.reference})` : ''}: ${[
+      building.currentUse ? `uso ${building.currentUse}` : '',
+      building.condition ? `estado ${building.condition}` : '',
+      building.constructionStart || building.constructionEnd ? `construcción ${building.constructionStart || '?'}–${building.constructionEnd || '?'}` : '',
+      building.beginLifespanVersion ? `alta catastral ${building.beginLifespanVersion}` : '',
+      building.officialArea ? `${building.officialArea} ${building.officialAreaUnit || 'm²'} ${building.officialAreaType || ''}` : '',
+      building.photoUrl ? `foto fachada ${building.photoUrl}` : '',
+      building.informationSystem ? `sistema de información ${building.informationSystem}` : '',
+      building.geometryReference ? `geometría ${building.geometryReference}` : '',
+      building.units ? `${building.units} unidades` : '', building.dwellings ? `${building.dwellings} viviendas` : ''
+    ].filter(Boolean).join(' · ')}`);
+  });
+  (info.buildingParts || []).forEach((part, index) => lines.push(`Parte de edificio ${index + 1}: ${[part.floorsAbove ? `${part.floorsAbove} plantas sobre rasante` : '', part.floorsBelow ? `${part.floorsBelow} plantas bajo rasante` : '', part.heightBelow ? `${part.heightBelow} m bajo rasante` : ''].filter(Boolean).join(' · ')}`));
+  (info.otherConstructions || []).forEach((item, index) => lines.push(`Otra construcción ${index + 1}: ${item.constructionNature || 'Construcción auxiliar'}`));
+  (info.wfsErrors || []).forEach(error => lines.push(`Aviso WFS: ${error}`));
+  (info.details || []).forEach((item, index) => {
+    lines.push(`Inmueble ${index + 1}: ${item.reference || 'RC asociada no indicada'}`);
+    if (item.type) lines.push(`Naturaleza: ${item.type === 'UR' ? 'Urbana' : item.type === 'RU' ? 'Rústica' : item.type}`);
+    if (item.builtUse) lines.push(`Uso: ${item.builtUse}`);
+    if (item.builtSurface) lines.push(`Superficie construida: ${item.builtSurface} m²`);
+    if (item.plotSurface) lines.push(`Superficie de finca: ${item.plotSurface} m²`);
+    if (item.solarSurface) lines.push(`Superficie de solar: ${item.solarSurface} m²`);
+    if (item.age) lines.push(`Antigüedad: ${item.age}`);
+    if (item.participation) lines.push(`Coeficiente de participación: ${item.participation}`);
+    if (item.estateType) lines.push(`Tipo de finca: ${item.estateType}`);
+    (item.units || []).forEach((unit, i) => lines.push(`Unidad constructiva ${i + 1}: ${[unit.use, unit.surface ? `${unit.surface} m²` : '', unit.typology].filter(Boolean).join(' · ')}`));
+    (item.subparcels || []).forEach((parcel, i) => lines.push(`Subparcela ${i + 1}: ${[parcel.code, parcel.crop, parcel.qualification, parcel.intensity, parcel.surface ? `${parcel.surface} m²` : ''].filter(Boolean).join(' · ')}`));
+  });
+  lines.push('Datos públicos no protegidos; no se facilita titularidad ni valor catastral.');
+  return lines;
+}
+
+
 async function runLookup(position, strictAccuracy) {
   const requestId = ++state.lookupRequestId;
   state.lastLookupPosition = position;
   state.lastLookupAccuracy = Number(position.coords.accuracy);
+  state.cadastre = null;
+  displayCadastral({ status: 'loading' });
+  const cadastralPromise = queryCadastralParcel(position).catch(error => ({
+    status: 'error', message: error.message || 'No se ha podido consultar el Catastro.', source: 'Dirección General del Catastro'
+  }));
   try {
     const match = await lookupLocation(position, strictAccuracy);
     if (requestId !== state.lookupRequestId) return;
     state.currentPosition = position;
     showCoordinates(position);
+    state.match = match;
     displayMatch(match);
     setBusy(false);
     $('locateButtonText').textContent = 'Actualizar mi posición';
@@ -879,8 +1933,20 @@ async function runLookup(position, strictAccuracy) {
         : 'Coordenadas capturadas; no se ha localizado una vía cercana en las capas consultadas.', 'error');
     } else {
       setGpsStatus(state.watchId !== null
-        ? 'Consulta cartográfica completada. La búsqueda GPS continúa activa.'
-        : 'Consulta cartográfica completada.', strictAccuracy ? 'good' : 'waiting');
+        ? 'Consulta del ICV completada. La búsqueda GPS continúa activa; Catastro está comprobando la parcela.'
+        : 'Consulta del ICV completada. Catastro está comprobando la parcela.', strictAccuracy ? 'good' : 'waiting');
+    }
+    const cadastral = await cadastralPromise;
+    if (requestId !== state.lookupRequestId) return;
+    state.cadastre = cadastral;
+    state.match = enrichStreetFromCadastre(state.match, cadastral);
+    state.match.cadastre = cadastral;
+    displayCadastral(cadastral);
+    displayMatch(state.match);
+    if (cadastral.status === 'found' || cadastral.status === 'partial') {
+      setGpsStatus(state.watchId !== null
+        ? 'Consulta cartográfica del ICV y Catastro completada. El GPS sigue activo.'
+        : 'Consulta cartográfica del ICV y Catastro completada.', strictAccuracy ? 'good' : 'waiting');
     }
   } catch (error) {
     if (requestId !== state.lookupRequestId) return;
@@ -888,6 +1954,8 @@ async function runLookup(position, strictAccuracy) {
     $('locateButtonText').textContent = 'Reintentar consulta';
     setGpsStatus(`No se ha podido completar la consulta cartográfica: ${error.message}`, 'error');
     if (!state.match) $('resultCard').hidden = true;
+    const cadastral = await cadastralPromise;
+    if (requestId === state.lookupRequestId) displayCadastral(cadastral);
   }
 }
 
@@ -1123,6 +2191,9 @@ function displayMatch(match) {
     $('resultNote').textContent = match.note;
   }
 
+  if (match.type === 'street' && match.cadastralStreetAddress) {
+    $('resultNote').textContent += ` Dirección contrastada con Catastro: ${match.cadastralStreetAddress}.`;
+  }
   if (!match.strictAccuracy) {
     $('resultNote').textContent = `BAJA PRECISIÓN ACEPTADA: Android comunicó ± ${match.accuracy.toFixed(1)} metros, por encima del umbral estricto de 5 metros. La posición se ha utilizado porque has pulsado «Aceptar de todos modos». La búsqueda GPS continúa activa hasta conseguir una lectura mejor. ${$('resultNote').textContent}`;
     $('resultNote').classList.remove('good');
@@ -1148,7 +2219,10 @@ function resultAsText() {
   } else {
     details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
-  return `${coords}${details}\n\nFuente: Institut Cartogràfic Valencià · Servicio WFS 0901_Viarias.`;
+  const cadastreText = cadastralLines(state.cadastre).length
+    ? `\n\nINFORMACIÓN CATASTRAL · DIRECCIÓN GENERAL DEL CATASTRO\n${cadastralLines(state.cadastre).join('\n')}`
+    : '';
+  return `${coords}${details}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro.`;
 }
 
 function reportSections() {
@@ -1195,9 +2269,14 @@ function reportSections() {
   } else {
     sections.push({ type: 'heading', text: 'RESULTADO CARTOGRÁFICO' }, { type: 'row', text: match.note || 'Sin coincidencia próxima.' });
   }
+  const cadastreRows = cadastralLines(state.cadastre);
+  if (cadastreRows.length) {
+    sections.push({ type: 'heading', text: 'INFORMACIÓN CATASTRAL · DIRECCIÓN GENERAL DEL CATASTRO' });
+    cadastreRows.forEach(line => sections.push({ type: 'row', text: line }));
+  }
   if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a 5 m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
   if (match.type === 'road' && match.interpolated) sections.push({ type: 'note', text: 'El PK interpolado es una estimación geométrica y no un dato certificado emitido directamente por el ICV.' });
-  sections.push({ type: 'footer', text: 'Fuente: Institut Cartogràfic Valencià · Servicio WFS 0901_Viarias. Coordenadas WGS84.' });
+  sections.push({ type: 'footer', text: 'Fuentes: Institut Cartogràfic Valencià · Dirección General del Catastro. Coordenadas WGS84.' });
   return sections;
 }
 

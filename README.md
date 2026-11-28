@@ -1,4 +1,4 @@
-# Localizador CV · PWA · Versión 10
+# Localizador CV · PWA · Versión 14
 
 Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
 
@@ -133,3 +133,77 @@ Para publicar: subir todo el contenido de esta carpeta a la raíz del repositori
 - El service worker V10 precarga primero los recursos esenciales y trata los iconos como recursos opcionales, de modo que un fallo al descargar un icono no impide instalar el service worker.
 
 Para que Android recoja el icono nuevo, sustituye todos los archivos de la raíz del repositorio, desinstala el acceso directo/aplicación antiguo y vuelve a abrir la URL de GitHub Pages. En Chrome, usa preferentemente **Instalar aplicación**; si solo se ofrece **Añadir a pantalla de inicio**, el favicon PNG de 192 píxeles también está enlazado explícitamente.
+
+
+## Versión 11 · Integración de Catastro
+
+- Se incorpora consulta automática de parcela por coordenadas al servicio oficial `COVCCoordenadas.svc/json/Consulta_RCCOOR`, enviando la posición en ETRS89 / UTM 30N (EPSG:25830). La referencia devuelta corresponde a la parcela localizada en ese punto, no a la parcela más cercana. Si el servicio no encuentra una parcela que contenga el punto, se informa de ello y no se inventa una coincidencia.
+- Con la referencia base de 14 caracteres se invoca `COVCCallejero.svc/json/Consulta_DNPRC` para recuperar datos catastrales públicos no protegidos. Cuando la consulta devuelve referencias individuales de inmuebles, la app intenta recuperar sus detalles, con un máximo limitado de 8 registros por consulta.
+- Se consulta `Consulta_CPMRC` para obtener el centroide catastral en EPSG:25830 cuando el servicio lo ofrece.
+- Se muestran, cuando están disponibles: referencia catastral, domicilio tributario, municipio y provincia, naturaleza urbana/rústica, uso, superficie construida, superficie de finca/solar, antigüedad, coeficiente de participación, tipo de finca, código postal, polígono/parcela/paraje, unidades constructivas y subparcelas/cultivos.
+- En una calle, una dirección urbana estructurada de Catastro puede completar nombre y número del Callejero del ICV o ayudar a recuperar una calle cuando el resultado previo era camino/no encontrado. Nunca sustituye una carretera identificada por el Catálogo Viario. Si la dirección catastral no coincide claramente con el nombre del ICV, se conserva la identificación ICV y se muestra la dirección catastral como contraste.
+- La referencia de parcela es la que devuelve el servicio oficial para las coordenadas suministradas. En ubicaciones con precisión GPS peor de 5 m o cerca de un límite parcelario, puede cambiar la parcela devuelta al mejorar la posición.
+- Solo se consultan datos públicos no protegidos. El servicio libre no devuelve titularidad ni valor catastral; la app no intenta obtener ni inferir esos datos.
+- Los informes copiados y capturas PNG incluyen la información catastral que haya llegado a tiempo para la captura.
+- Se utiliza `fetch` desde el navegador a los endpoints oficiales REST JSON del Catastro. Si el dominio del servicio no permite CORS desde GitHub Pages, la tarjeta informa del bloqueo. En ese caso será necesario un proxy HTTPS propio; no se envía la ubicación a proxies públicos de terceros.
+
+### Servicios oficiales del Catastro
+
+- Servicios INSPIRE / WFS parcelas, direcciones y edificios: https://www.catastro.hacienda.gob.es/webinspire/
+- Servicio de coordenadas y documentación de servicios libres: https://www.catastro.hacienda.gob.es/ws/Webservices_Libres.pdf
+- Servicio de coordenadas (RCCOOR y CPMRC): `https://ovc.catastro.meh.es/OVCServWeb/OVCWcfCallejero/COVCCoordenadas.svc/json/`
+- Datos no protegidos por referencia (DNPRC): `https://ovc.catastro.meh.es/OVCServWeb/OVCWcfCallejero/COVCCallejero.svc/json/`
+
+La documentación oficial indica que RCCOOR convierte coordenadas y sistema de referencia en la referencia catastral y domicilio de la parcela ubicada en el punto; DNPRC proporciona los datos no protegidos del inmueble.
+
+
+## Versión 12 · Catastro INSPIRE ampliado: parcelas, direcciones y edificios
+
+La consulta automática por coordenadas continúa identificando primero la parcela que contiene el punto. Con la referencia catastral de 14 caracteres, la aplicación amplía la consulta a los servicios WFS INSPIRE oficiales:
+
+- **CP · CadastralParcel:** geometría GML de la parcela, área oficial publicada, etiqueta/número de parcela, referencia catastral, fecha de alta, punto de referencia interior, número de vértices/anillos/superficies, envolvente UTM y vínculo de zoning cuando esté disponible.
+- **AD · Addresses:** direcciones georreferenciadas asociadas a la parcela, nombre de vía, número de portal, código postal, municipio, tipo de georreferenciación (Entrance/Parcel), fecha de alta y distancia a la posición. Se utiliza para completar/contrastar el nombre y número de la calle; solo puede convertir una coincidencia de camino/no encontrada en calle si la dirección oficial es urbana y la posición del portal es suficientemente próxima (o la consulta alfanumérica ya confirma dirección urbana). Nunca sustituye una carretera identificada.
+- **BU · Buildings:** edificios de la parcela, uso dominante, estado de construcción, intervalo de fechas de construcción, número de unidades, viviendas, superficie oficial de edificio, precisión y tipo de huella geométrica.
+- **BU · BuildingPart:** partes de edificios, plantas sobre/bajo rasante, altura bajo rasante, precisión y huella geométrica.
+- **BU · OtherConstruction:** otras construcciones (el modelo español incluye, entre otras, piscinas).
+- Se mantiene la consulta alfanumérica DNPRC: uso, superficie construida, superficies de finca/solar, antigüedad, participación, unidades constructivas y subparcelas/cultivos cuando se publican.
+
+La app mantiene como opcionales los WFS INSPIRE complementarios. Si un servicio no responde, se conserva la referencia catastral base y se muestra qué conjunto no pudo consultarse. Los informes copiados y capturas PNG incorporan los atributos que hayan llegado correctamente.
+
+**Límites de los datos:** los servicios de acceso libre no ofrecen información protegida como titularidad ni valor catastral. En una posición cercana a un límite parcelario, la referencia depende de las coordenadas y de la precisión GPS; un error de ubicación puede situar el punto en una parcela vecina. Los datos INSPIRE cubren el 95% del territorio responsabilidad de la DGC según la documentación del servicio, con exclusión del País Vasco y Navarra.
+
+**Servicios oficiales consultados:**
+- WFS de parcelas CP: `https://ovc.catastro.meh.es/INSPIRE/wfsCP.aspx` — consulta almacenada `GetParcel`.
+- WFS de direcciones AD: `https://ovc.catastro.meh.es/INSPIRE/wfsAD.aspx` — consulta almacenada `GetADByRefCat`.
+- WFS de edificios BU: `https://ovc.catastro.meh.es/INSPIRE/wfsBU.aspx` — consultas almacenadas `GetBuildingByParcel`, `GetBuildingPartByParcel` y `GetOtherBuildingByParcel`.
+- Documentación: `https://www.catastro.hacienda.gob.es/webinspire/`.
+
+La consulta se hace directamente desde el navegador mediante `fetch`. La disponibilidad depende de que los servicios permitan CORS desde el dominio GitHub Pages; si el navegador bloquea alguno, la app informa del error parcial. No se emplean proxies públicos para no enviar la ubicación a terceros.
+
+
+## Versión 13 · Ajustes de consultas WFS y detalle catastral ampliado
+
+- Se envía primero el identificador de consulta almacenada estándar de WFS 2.0 (`STOREDQUERY_ID`), que también aparece en los enlaces GML generados por el propio Catastro. Si el servicio devuelve un error de consulta, se prueba además la variante de parámetro que aparece en algunas versiones de la documentación técnica (`STOREDQUERIE_ID` / `StoredQuerie_id`). Los errores de CORS y de tiempo de espera no se repiten con parámetros alternativos.
+- Las consultas se adaptan al nombre de parámetro indicado en cada servicio: CP, AD y BU. Esto evita que un único error de escritura/capitalización deje sin geometría parcelaria, direcciones y edificios.
+- Se amplían los atributos leídos de direcciones: identificador, fecha de alta, método, tipo de georreferenciación (entrada o parcela), posición UTM y si el punto está marcado como predeterminado.
+- Se amplían los atributos de edificios y construcciones: identificador INSPIRE, referencia externa, fecha de alta, estado, intervalo de construcción, uso, unidades, viviendas, área oficial y unidad, precisión/tipo de huella y URL de fotografía de fachada cuando el servicio la publica. Las partes de edificio incluyen plantas y altura bajo rasante, además de fecha de alta.
+- La tarjeta Catastro ofrece enlaces a las fotografías de fachada cuando existe una URL HTTPS válida. La dirección georreferenciada del Catastro se utiliza para completar y contrastar el nombre y número de las calles, manteniendo la jerarquía viaria previamente identificada.
+- La consulta de parcelas, direcciones y edificios sigue siendo opcional por conjunto: si falla un WFS, los datos de las otras consultas y la referencia obtenida por coordenadas se conservan.
+- La caché del shell se actualiza a V13.
+
+**Precisión:** la parcela devuelta es la asociada por Catastro a las coordenadas enviadas. No puede garantizarse que el teléfono esté físicamente dentro de esa parcela cuando la precisión GPS sea baja o el punto esté próximo a un límite catastral.
+
+
+## Versión 14 · Integración catastral ampliada
+
+- La identificación de parcela parte de la coordenada GPS mediante `Consulta_RCCOOR`; el servicio oficial devuelve la referencia catastral de la parcela localizada y su domicilio catastral.
+- Con la referencia de 14 caracteres, la aplicación consulta la geometría y superficie de la parcela en CP, las direcciones georreferenciadas en AD, y edificios, partes de edificio y otras construcciones en BU.
+- Se añade la consulta del objeto INSPIRE `CadastralZoning` (manzana urbana o polígono rústico) desde el enlace `cp:zoning` de la parcela. La tarjeta y la captura informan de su referencia, nivel, escala cartográfica y geometría cuando se recibe.
+- Se amplían los atributos visibles/exportables: vigencia y precisión geométrica declarada de parcela; identificadores INSPIRE; coordenadas del punto de referencia; código de vía, tipo de georreferenciación, método y fecha de alta de las direcciones; uso, estado, fechas de construcción, superficies, unidades, viviendas, geometría y fotografía de fachada de edificios cuando existe un enlace publicado.
+- Los WFS complementarios siguen siendo opcionales. Si un servicio responde con error de parámetros/solicitud, se repite con la variante de identificador de consulta almacenada publicada por ese servicio; no se repite ante errores CORS ni tiempos de espera.
+- Para calles, las direcciones catastrales INSPIRE y el domicilio estructurado de la ficha no protegida sirven para contrastar y completar el nombre y número. La información catastral no sustituye una carretera identificada por la cartografía viaria.
+- La referencia de parcela corresponde a la posición enviada al Catastro. Si el GPS tiene baja precisión o el punto está cerca del límite entre parcelas, el resultado puede corresponder a una parcela adyacente; la app conserva la precisión GPS para interpretar el resultado.
+- Solo se muestran datos públicos no protegidos. No se consultan titulares ni valor catastral protegido.
+- Se actualiza el shell de la PWA a V14.
+
+**Servicios oficiales consultados:** `Consulta_RCCOOR`, `Consulta_DNPRC`, `Consulta_CPMRC` y WFS INSPIRE CP, AD y BU de la Dirección General del Catastro.
