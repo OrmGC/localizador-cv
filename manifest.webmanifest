@@ -4,7 +4,7 @@
   "short_name": "Localizador CV",
   "description": "Localización GPS con carreteras, caminos, calles, PK, parcelas, direcciones y edificios catastrales.",
   "lang": "es-ES",
-  "start_url": "./",
+  "start_url": "./?v=18",
   "scope": "./",
   "display": "standalone",
   "display_override": [

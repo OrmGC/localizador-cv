@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, PK, parcelas, direcciones y construcciones catastrales oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=14">
+  <link rel="manifest" href="./manifest.json?v=18">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./styles.css?v=18">
 </head>
 <body>
   <div class="app-shell">
@@ -37,7 +37,7 @@
           <h2>¿Dónde estoy<br><em>exactamente?</em></h2>
           <p class="intro-text">Obtén tus coordenadas y clasifica la posición como carretera, camino o calle, mostrando únicamente los datos de la categoría identificada.</p>
         </div>
-        <div class="target-art" aria-hidden="true"><img class="hero-emblem" src="./localizador-cv-icon-512-v10.png" alt="Escudo de Localizador CV" width="104" height="104"></div>
+        <div class="target-art" aria-hidden="true"><img class="hero-emblem" src="./localizador-cv-icon-512-v10.png" alt="Escudo de Localizador CV" width="512" height="512"></div>
       </section>
 
       <section class="locate-panel" aria-labelledby="locateTitle">
@@ -56,6 +56,16 @@
         <div class="gps-status" id="gpsStatus" role="status" aria-live="polite">
           <span class="status-dot muted"></span>
           <span id="gpsStatusText">Pulsa para activar el GPS de alta precisión.</span>
+        </div>
+        <div class="cadastre-access-panel" id="cadastreAccessPanel" aria-label="Acceso al Catastro">
+          <div class="cadastre-access-copy">
+            <span class="eyebrow">CARTOGRAFÍA CATASTRAL OFICIAL</span>
+            <strong>Consulta la parcela donde se encuentra tu posición</strong>
+            <small id="cadastreMapStatus" aria-live="polite">Botón disponible siempre. Captura una posición GPS; se abrirá la parcela identificada por Catastro.</small>
+          </div>
+          <button type="button" class="cadastre-map-button" id="openCadastreMap" aria-describedby="cadastreMapStatus">
+            <span aria-hidden="true">▧</span> Abrir parcela en el visor del Catastro <span aria-hidden="true">↗</span>
+          </button>
         </div>
         <div class="accuracy-row" id="accuracyRow" hidden>
           <div><span class="muted-label">Precisión comunicada por el dispositivo</span><strong id="accuracyValue">—</strong></div>
@@ -80,6 +90,7 @@
         </div>
         <div class="coordinate-footer"><span id="coordinateAccuracy">Precisión GPS: —</span><button type="button" id="copyCoordinates">Copiar coordenadas</button></div>
         <div class="acquired-row"><span>Fecha y hora de adquisición</span><strong id="acquisitionTime">—</strong></div>
+        <div class="acquired-row altitude-row"><span>Altitud sobre el nivel medio del mar</span><strong id="elevationValue">Consultando altitud…</strong><small id="elevationSource">IGN/CNIG · Modelo digital del terreno MDT05</small></div>
       </section>
 
       <section class="result-card" id="resultCard" hidden>
@@ -93,26 +104,22 @@
           <div class="detail-list">
             <div id="roadCodeRow" hidden><span>Código / designación</span><strong id="roadCode">—</strong></div>
             <div><span>PK oficial de referencia</span><strong id="pkReference">—</strong></div>
-            <div><span>Distancia al hito de referencia</span><strong id="pkDistance">—</strong></div>
-            <div id="roadMatchRow"><span>Distancia al eje de carretera</span><strong id="roadDistance">—</strong></div>
           </div>
+          <div class="detail-list viario-details" id="roadViarioDetails"></div>
         </div>
         <div id="streetResult" hidden>
           <div class="primary-result"><span class="result-icon">⌖</span><div><span class="result-kicker">DIRECCIÓN MÁS PRÓXIMA</span><strong id="streetName">—</strong></div></div>
           <div class="address-display"><span>NÚMERO DE PORTAL</span><strong id="streetNumber">—</strong><small id="streetMethod">—</small></div>
-          <div class="detail-list">
-            <div><span>Distancia al portal</span><strong id="portalDistance">—</strong></div>
-            <div><span>Distancia al eje de calle</span><strong id="streetDistance">—</strong></div>
-          </div>
+          <div class="detail-list viario-details" id="streetViarioDetails"></div>
         </div>
         <div class="path-result" id="pathResult">
           <div class="primary-result"><span class="result-icon">⌁</span><div><span class="result-kicker">CAMINOS · CARTOGRAFÍA ICV</span><strong id="pathName">Consultando capa Caminos…</strong></div></div>
           <div class="detail-list">
             <div><span>Capa / servicio</span><strong id="pathLayerName">—</strong></div>
             <div><span>Coordenadas de la posición</span><strong id="pathCoordinates">—</strong></div>
-            <div><span>Distancia al eje del camino</span><strong id="pathDistance">—</strong></div>
             <div><span>Estado de la consulta</span><strong id="pathStatus">—</strong></div>
           </div>
+          <div class="detail-list viario-details" id="pathViarioDetails"></div>
         </div>
         <div class="result-note" id="resultNote"></div>
         <div class="result-actions">
@@ -184,6 +191,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js" defer></script>
+  <script src="./app.js?v=18" defer></script>
 </body>
 </html>

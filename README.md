@@ -1,21 +1,43 @@
-# Localizador CV · PWA · Versión 14
+# Localizador CV · Versión 18
 
-Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
+## Cambios de esta versión
+
+- El acceso **«Abrir parcela en el visor del Catastro»** aparece siempre en el panel de geoposicionamiento, no dentro de una tarjeta que depende de la consulta GPS/viaria. El botón sigue visible desde el primer acceso. Cuando Catastro resuelve la parcela a partir de las coordenadas, abre el visor oficial centrado en la parcela identificada.
+- Se corrige la consulta de parcela por coordenadas: el servicio oficial `Consulta_RCCOOR` exige los parámetros `Coordenada_X` y `Coordenada_Y`; la versión previa enviaba `CoorX` y `CoorY`. Se usa `SRS=EPSG:25830` para las coordenadas UTM de la Comunitat Valenciana.
+- Para los resultados de calle, se elimina desde el primer render el número del portal que aporta el Callejero Digital Normalizado del ICV. La app muestra «Consultando Catastro…» y solo añade un número cuando Catastro lo devuelve para la parcela localizada por las coordenadas. Si Catastro no lo confirma, el número queda como «No identificado por Catastro»; no se sustituye por el portal aproximado del ICV.
+- En V18, la dirección INSPIRE georreferenciada más próxima dentro de la parcela es la primera opción para escoger el portal; la dirección alfanumérica DNP asociada a esa parcela sirve como respaldo.
+- Se corrige la distancia de los puntos INSPIRE AD cuando llegan en coordenadas geográficas: se convierten a UTM 30N antes de compararlos con la posición GPS en metros.
+- Toda referencia al modelo concreto de teléfono se elimina. La PWA está diseñada para teléfonos Android compatibles con Chrome/Chromium y servicios de geolocalización.
+- Manifiesto, CSS, JavaScript y caché del service worker actualizados a V18.
+
+**Visor oficial:** se abre por la referencia de parcela que devuelve `Consulta_RCCOOR`, mediante `mapa.aspx?refcat=...&from=OVCBusqueda&pest=rc`; añade provincia y municipio cuando la consulta alfanumérica los publica.
+
+---
+
+# Localizador CV · PWA · Versión 15
+
+Aplicación web progresiva orientada a Android (incluido teléfonos Android) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
 
 ## Funciones
+
+- Altitud del terreno sobre el nivel medio del mar mediante el servicio oficial IGN/CNIG `getElevation` y el MDT05 (resolución de 5 m). Se presenta como altura ortométrica; no como altitud elipsoidal del GNSS ni como altura sobre puentes o edificios.
+- Atributos viarios disponibles: término municipal (o código INE cuando el nombre no esté publicado), tipo de vial, clase física, firme, calzada, sentido, titularidad, acceso y restricciones por dimensiones, además de velocidad y carriles si constan. Los campos ausentes se indican como no publicados.
+- En calles, Catastro es la fuente prioritaria para identificar nombre y número de portal. El número del portal más próximo del Callejero del ICV no se usa como sustituto cuando Catastro no devuelve número.
+- Botón para acceder directamente a la ficha de información catastral desde el resultado.
+- Las distancias a los ejes viarios y a los portales no se muestran en la ficha ni en las capturas/informes.
 
 - Geolocalización del navegador con `enableHighAccuracy: true`.
 - Precisión GPS expresada en metros, con actualización en tiempo real.
 - Modo estricto: solo valida automáticamente la posición si Android informa una precisión de 5 metros o mejor.
 - Si la precisión supera los 5 metros, muestra una advertencia visible y el botón **Aceptar de todos modos** desde la primera lectura. Después de aceptar, el GPS sigue observando sin límite de tiempo y utiliza también nuevas posiciones cuando el usuario se desplaza; vuelve automáticamente al modo estricto si recibe una lectura de 5 metros o mejor.
 - Consultas WFS reforzadas: la app intenta GeoJSON WFS 2.0.0 y, si el servidor responde con HTTP 400 o rechaza JSON, reintenta con GML predeterminado, prueba BBOX con y sin CRS explícito y usa compatibilidad WFS 1.1.0 cuando sea necesario. Los errores OGC del servidor se muestran con el detalle recibido.
-- La ficha cartográfica muestra una sola categoría: carretera, calle o camino. Solo aparecen los campos propios de la categoría seleccionada; las coordenadas, precisión y fecha/hora se mantienen como datos comunes de la posición.
-- Consulta WFS de `CatalogoViarioCV.PKs` y `CatalogoViarioCV.RedCarreteras` para obtener carretera, PK y distancias a los ejes/hitos.
+- La ficha cartográfica muestra una sola categoría: carretera, calle o camino. Solo aparecen los campos propios de la categoría seleccionada; las coordenadas, precisión, fecha/hora, altitud y acceso a Catastro se mantienen como datos comunes de la posición.
+- Consulta WFS de `CatalogoViarioCV.PKs` y `CatalogoViarioCV.RedCarreteras` para obtener carretera y PK; las distancias a ejes no se muestran en la ficha.
 - Consulta de respaldo del callejero con `Callejero.Portales` y `Callejero.Calles`.
 - Detección dinámica de la capa **Caminos**: lee `GetCapabilities` del WFS `0901_Viarias`, busca una capa cuyo nombre o título sea Caminos/Camins y consulta sus geometrías. No se presupone un nombre técnico de capa que no haya anunciado el servicio.
-- Cuando encuentra una geometría de Caminos a 35 m o menos, muestra el nombre del camino, la capa, la distancia al eje y las coordenadas de la posición. Si la capa no está publicada en ese WFS o la consulta falla, lo indica expresamente en lugar de afirmar que no hay caminos.
+- Cuando encuentra una geometría de Caminos dentro del umbral cartográfico, muestra el nombre del camino, la capa y las coordenadas de la posición; no muestra distancias al eje. Si la capa no está publicada en ese WFS o la consulta falla, lo indica expresamente en lugar de afirmar que no hay caminos.
 - Coordenadas geográficas WGS84, fecha y hora de adquisición que entrega la API de geolocalización del navegador, precisión GPS, nombre/designación de carretera, hito PK de referencia y, si hay dos hitos adecuados en el mismo eje, cálculo interpolado claramente etiquetado como estimación.
-- Si no detecta un eje del Catálogo del Sistema Viario cerca de la posición, busca el portal y la calle más próximos.
+- Si no detecta una carretera, contrasta la calle con el Callejero y prioriza la dirección catastral para identificar nombre y número. No utiliza el número del portal más próximo del Callejero como sustituto cuando Catastro no devuelve un número.
 - Botón **Guardar captura PNG**: genera una imagen tipo ficha con fecha/hora, coordenadas, precisión y únicamente los datos de la categoría cartográfica seleccionada (carretera/PK, calle/portal o camino), además de las advertencias aplicables. La imagen se descarga en el dispositivo.
 - Copia de coordenadas y resultados; acceso a Google Maps y al visor oficial.
 - Caché del armazón de la app para que abra sin conexión. Las consultas cartográficas necesitan Internet y nunca se guardan en caché.
@@ -28,14 +50,14 @@ La aplicación no puede ordenar al teléfono que consiga siempre una precisión 
 
 La capa oficial `CatalogoViarioCV.PKs` contiene hitos kilométricos puntuales y atributos como `Carretera`, `Numero_pk`, `id_vial` y sentido. Un hito tiene un PK registrado exacto para ese hito; no significa que la posición actual del teléfono coincida con él. Cuando la app consigue dos hitos con el mismo `id_vial` y los proyecta sobre el mismo eje lineal, interpola un PK para la ubicación. Esa cifra se muestra como **estimación interpolada**, no como una medición oficial certificada. Si no puede interpolar, muestra el PK registrado del hito más cercano y la distancia hasta él.
 
-## Publicar y usar en el Xiaomi 17T
+## Publicar y usar en Android
 
 La geolocalización y la instalación PWA necesitan un origen seguro HTTPS (o `localhost` durante desarrollo). No abras `index.html` directamente como archivo.
 
 Opciones sencillas:
 
 1. Sube el contenido de esta carpeta a un alojamiento estático con HTTPS, por ejemplo GitHub Pages, Netlify o Cloudflare Pages.
-2. Abre la URL HTTPS en Chrome del Xiaomi 17T.
+2. Abre la URL HTTPS en Chrome de teléfonos Android.
 3. Concede permiso de ubicación precisa al sitio y activa la ubicación del teléfono.
 4. En Chrome, abre el menú ⋮ y elige **Instalar aplicación** o **Añadir a pantalla de inicio** (el texto depende de la versión de Chrome/Android).
 5. Ejecuta la aplicación instalada y pulsa **Localizar mi posición**. Para lograr una lectura de 5 metros o mejor, prueba en exterior con el móvil descubierto y espera a que el indicador confirme el umbral. Si necesitas continuar con una lectura peor, revisa la advertencia y pulsa **Aceptar de todos modos**; la app conservará la precisión comunicada junto al resultado.
@@ -109,7 +131,7 @@ Se han sustituido los iconos de la PWA (`icons/icon-192.png`, `icons/icon-512.pn
 - El encabezado de la aplicación utiliza el mismo escudo gráfico.
 - Caché del service worker renovada a `localizador-cv-shell-v8`; se precargan los manifiestos y todos los iconos.
 
-### Si el Xiaomi sigue mostrando el icono anterior
+### Si el teléfono Android sigue mostrando el icono anterior
 
 Android puede conservar en el lanzador el icono de la instalación previa. Después de publicar V8: (1) desinstala/elimina la PWA anterior de la pantalla de inicio; (2) en Chrome abre la web, pulsa el candado/ajustes del sitio y borra los datos del sitio si sigue mostrando datos antiguos; (3) vuelve a abrir la URL y selecciona **Instalar aplicación**. No basta con recargar la ventana de una PWA ya instalada para forzar al lanzador a sustituir su icono.
 
@@ -207,3 +229,58 @@ La consulta se hace directamente desde el navegador mediante `fetch`. La disponi
 - Se actualiza el shell de la PWA a V14.
 
 **Servicios oficiales consultados:** `Consulta_RCCOOR`, `Consulta_DNPRC`, `Consulta_CPMRC` y WFS INSPIRE CP, AD y BU de la Dirección General del Catastro.
+
+
+## Versión 15 · altitud, atributos viarios y Catastro prioritario
+
+- Muestra la altitud ortométrica sobre el nivel medio del mar consultando el proceso oficial IGN/CNIG `getElevation` basado en MDT05. La resolución del modelo es 5 m; no debe interpretarse como una medición centimétrica ni como la altitud GPS elipsoidal.
+- Añade término municipal, tipo de vial, firme, calzada, sentido, titularidad, acceso y restricciones por dimensiones cuando esos atributos existan en las capas del ICV. Si un atributo no está publicado por la capa se indica como no disponible.
+- En calles, el nombre/número de portal procede preferentemente de la dirección catastral georreferenciada INSPIRE o de la dirección alfanumérica urbana de Catastro. No se reutiliza el número del portal más próximo del Callejero Digital Normalizado cuando Catastro no devuelve número.
+- Elimina de la interfaz, el texto copiado y la captura PNG las distancias al eje y al portal.
+- Añade un botón «Acceder a la información catastral» que desplaza a la ficha de Catastro.
+- Ajusta la composición del escudo en la tarjeta introductoria para que la imagen completa quede dentro de su contenedor.
+
+La altitud utiliza el servicio público de API-Processes del IGN/CNIG a partir de MDT05. Se necesita conexión a Internet y que el navegador permita la solicitud CORS. La cartografía ICV y Catastro siguen dependiendo de la disponibilidad de sus servicios y de CORS desde el dominio de publicación.
+
+
+### Nota de altitud V15
+
+La altitud mostrada es una estimación de la altura del terreno del MDT05 (malla de 5 m) en la coordenada consultada, expresada como altura ortométrica sobre el nivel medio del mar. No representa necesariamente la altura del dispositivo sobre una estructura elevada (puente, viaducto o edificio), ni la altitud elipsoidal del receptor GNSS. Si IGN no responde o el navegador bloquea CORS, la app indica que el dato no está disponible y no inventa una altitud.
+
+
+## Corrección V17: acceso permanente al Catastro y dirección por parcela
+
+- El acceso al visor cartográfico del Catastro está visible desde el inicio en el panel de geoposicionamiento. Permanece deshabilitado hasta que se captura una posición válida y se habilita con la última coordenada GPS.
+- El botón abre el visor oficial centrado mediante la búsqueda por coordenadas de la última posición; ya no depende de la tarjeta de coordenadas ni de que el ICV haya completado sus consultas.
+- Se corrigen los parámetros del servicio oficial `Consulta_RCCOOR`: usa `Coordenada_X` y `Coordenada_Y` (no `CoorX`/`CoorY`), además de `SRS=EPSG:25830`. Son los nombres documentados por la Dirección General del Catastro.
+- La referencia de parcela se obtiene con la consulta punto-en-parcela `Consulta_RCCOOR`; los datos no protegidos se consultan después por la referencia de 14 caracteres.
+- La dirección estructurada del inmueble/parcela devuelta por Catastro se prioriza sobre los puntos de dirección INSPIRE. Los puntos INSPIRE solo se consideran si pertenecen a la parcela devuelta por RCCOOR; el Callejero Digital Normalizado del ICV nunca proporciona un número definitivo.
+- Mientras Catastro está consultando, la app no muestra ni por un instante el portal más próximo del ICV. Si Catastro no devuelve una dirección/número para el punto, se indica como no identificado y no se sustituye por un portal aproximado.
+- Se reproyectan a UTM 30N las posiciones INSPIRE AD en EPSG geográfico antes de calcular proximidad; las geometrías almacenadas en coordenadas geográficas no se comparan directamente con metros UTM.
+- Caché, recursos y manifiesto actualizados a V17.
+
+
+## Nota de actualización V17
+La PWA está diseñada para teléfonos Android en general; no depende de una marca o modelo concreto. El botón «Abrir visor del Catastro» permanece visible en el panel de geoposicionamiento desde el inicio. Si todavía no hay una posición validada/aceptada, muestra un aviso; cuando hay posición, abre el mapa oficial centrado en sus coordenadas.
+
+
+## Versión 18 · botón permanente y acceso directo a la parcela catastral
+
+- El botón «Abrir parcela en el visor del Catastro» está en el panel principal de geoposicionamiento, visible desde el primer acceso y sin depender de que aparezca la tarjeta de coordenadas o el resultado cartográfico.
+- Tras capturar la posición, el estado del botón informa si Catastro está resolviendo la parcela, la ha localizado o no ha podido identificarla.
+- Cuando Catastro devuelve la referencia de parcela mediante `Consulta_RCCOOR`, el botón abre el visor oficial con un enlace directo basado en `refcat`, `from=OVCBusqueda`, `pest=rc` y `RCCompleta`, usando los 14 caracteres de la parcela. Añade provincia y municipio cuando la consulta alfanumérica los publica. Si no existe referencia, la app informa del motivo y no finge abrir una ubicación exacta. La referencia de parcela se obtiene de las coordenadas GPS, no del número del portal del ICV.
+- Para calles, se prioriza el punto de entrada/dirección georreferenciado de INSPIRE AD más próximo dentro de la parcela que Catastro ha identificado a partir del GPS. La dirección alfanumérica DNP asociada a esa parcela queda como respaldo. El número del Callejero Digital Normalizado del ICV no se muestra como sustituto.
+- Se corrigen los parámetros `Coordenada_X` y `Coordenada_Y` de la consulta punto-en-parcela `Consulta_RCCOOR`.
+- Se mantiene la app genérica para teléfonos Android compatibles; no se menciona ningún modelo de dispositivo.
+- Caché, recursos y manifiestos actualizados a V18.
+
+**Precisión y límites:** la parcela es la que Catastro asigna a las coordenadas GPS recibidas. Si la precisión GPS es insuficiente o el punto cae cerca de un lindero, la parcela resultante puede ser otra. En parcelas con varios accesos, la dirección INSPIRE elegida es la entrada georreferenciada más próxima dentro de la parcela localizada; si Catastro no publica una dirección georreferenciada, se utiliza la dirección alfanumérica catastral disponible, y si tampoco existe se deja el número sin identificar.
+
+**Enlace oficial de cartografía:** la aplicación construye el acceso directo al visor de cartografía de la SEC a partir de la referencia parcelaria resuelta por coordenadas. La SEC también documenta búsquedas por coordenadas desde el propio visor.
+
+
+## Revisión adicional V18
+
+- La referencia de parcela se convierte en el enlace directo del visor de cartografía de la SEC; se añaden los códigos de provincia y municipio cuando los devuelve Catastro. La apertura se basa en la parcela punto-en-parcela, no en la dirección del ICV.
+- La obtención de la dirección urbana prioriza la entrada georreferenciada Catastro INSPIRE más cercana dentro de la parcela consultada; la dirección alfanumérica del DNP queda como alternativa.
+- El resultado Catastro se conserva incluso si falla la consulta del ICV, para que el botón de acceso no dependa de la consulta viaria.

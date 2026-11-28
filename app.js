@@ -29,7 +29,10 @@ const state = {
   lastLookupAccuracy: Infinity,
   toastTimer: null,
   pathsLayerDiscovery: null,
-  cadastre: null
+  cadastre: null,
+  altitude: null,
+  elevationRequestId: 0,
+  elevationController: null
 };
 
 function setGpsStatus(message, tone = 'muted') {
@@ -65,7 +68,7 @@ function updateAccuracy(position) {
   if (!accurate) {
     $('accuracyWarningText').textContent = state.acceptedLowAccuracy
       ? `Has aceptado continuar con una precisión comunicada de ± ${accuracy.toFixed(1)} metros. La app mantiene la búsqueda GPS activa indefinidamente y actualizará el resultado cuando consiga una lectura mejor.`
-      : `Android comunica ± ${accuracy.toFixed(1)} metros. La app seguirá buscando sin límite de tiempo. No validará automáticamente esta lectura; puedes esperar a que mejore o aceptar expresamente continuar. En interiores, el umbral estricto puede bloquear la localización.`;
+      : `El dispositivo comunica ± ${accuracy.toFixed(1)} metros. La app seguirá buscando sin límite de tiempo. No validará automáticamente esta lectura; puedes esperar a que mejore o aceptar expresamente continuar. En interiores, el umbral estricto puede bloquear la localización.`;
     $('approxButton').hidden = state.acceptedLowAccuracy || !state.bestPosition;
   } else {
     $('approxButton').hidden = true;
@@ -91,8 +94,14 @@ function startLocation() {
   state.lookupRequestId += 1; // invalidate any older WFS request still in flight
   state.bestPosition = null;
   state.currentPosition = null;
+  const cadastreStatus = $('cadastreMapStatus');
+  if (cadastreStatus) cadastreStatus.textContent = 'El botón está disponible. Captura una posición y espera a que Catastro resuelva la parcela para abrirla directamente.';
   state.match = null;
   state.cadastre = null;
+  if (state.elevationController) state.elevationController.abort();
+  state.elevationRequestId += 1;
+  state.elevationController = null;
+  state.altitude = null;
   state.acceptedLowAccuracy = false;
   state.lastLookupPosition = null;
   state.lastLookupAccuracy = Infinity;
@@ -222,6 +231,128 @@ function formatAcquisitionTime(position) {
   }).format(acquisitionDate(position));
 }
 
+const IGN_ELEVATION_ENDPOINT = 'https://api-processes.idee.es/processes/getElevation/execution?f=json';
+
+function firstFiniteNumber(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = firstFiniteNumber(item);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
+
+async function queryOrthometricElevation(position, signal) {
+  const featureCollection = {
+    type: 'FeatureCollection',
+    features: [{
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [Number(position.coords.longitude), Number(position.coords.latitude)] },
+      properties: {}
+    }]
+  };
+  const body = {
+    inputs: {
+      geom: JSON.stringify(featureCollection),
+      formato: 'geojson',
+      crs: 4326,
+      withCoord: false,
+      outputFormat: 'array'
+    }
+  };
+  const response = await fetch(IGN_ELEVATION_ENDPOINT, {
+    method: 'POST',
+    mode: 'cors',
+    credentials: 'omit',
+    cache: 'no-store',
+    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal
+  });
+  if (!response.ok) throw new Error(`El servicio de elevación IGN respondió HTTP ${response.status}.`);
+  const payload = await response.json();
+  const altitude = firstFiniteNumber(payload && payload.values);
+  if (altitude === null || altitude < -500 || altitude > 9000) {
+    throw new Error('El modelo MDT05 no ha devuelto una altitud válida para este punto.');
+  }
+  return {
+    status: 'found',
+    value: altitude,
+    source: 'IGN · API-Processes getElevation · MDT05',
+    datum: 'Altura ortométrica (sobre el nivel medio del mar)',
+    resolution: 'Modelo digital del terreno de 5 m'
+  };
+}
+
+function displayElevation(info, position) {
+  const value = $('elevationValue');
+  const source = $('elevationSource');
+  if (!value || !source) return;
+  if (!info || info.status === 'loading') {
+    value.textContent = 'Consultando altitud…';
+    source.textContent = 'Modelo digital del terreno MDT05 del IGN';
+    return;
+  }
+  if (info.status === 'found') {
+    value.textContent = `${info.value.toFixed(1)} m s. n. m.`;
+    source.textContent = `${info.datum}. ${info.resolution}. Fuente: IGN/CNIG.`;
+    return;
+  }
+  value.textContent = 'No disponible';
+  const gnss = position && Number.isFinite(Number(position.coords.altitude))
+    ? ` El receptor GNSS comunica ${Number(position.coords.altitude).toFixed(1)} m de altitud elipsoidal, que no equivale a altura sobre el nivel del mar.`
+    : '';
+  source.textContent = `${info.message || 'El servicio MDT05 no ha respondido.'}${gnss}`;
+}
+
+function requestElevation(position) {
+  if (state.elevationController) state.elevationController.abort();
+  const requestId = ++state.elevationRequestId;
+  const controller = new AbortController();
+  state.elevationController = controller;
+  state.altitude = { status: 'loading' };
+  displayElevation(state.altitude, position);
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  queryOrthometricElevation(position, controller.signal)
+    .then(info => {
+      if (requestId !== state.elevationRequestId) return;
+      state.altitude = info;
+      displayElevation(info, position);
+    })
+    .catch(error => {
+      if (requestId !== state.elevationRequestId) return;
+      state.altitude = { status: 'error', message: error.name === 'AbortError' ? 'La consulta de altitud ha agotado su tiempo de espera o ha sido cancelada.' : (error.message || 'No se ha podido consultar el MDT05.') };
+      displayElevation(state.altitude, position);
+    })
+    .finally(() => clearTimeout(timeoutId));
+}
+
+function altitudeText() {
+  const info = state.altitude;
+  if (info && info.status === 'found') return `Altitud sobre el nivel medio del mar: ${info.value.toFixed(1)} m (altura ortométrica, IGN MDT05).`;
+  if (info && info.message) return `Altitud sobre el nivel medio del mar: no disponible (${info.message}).`;
+  return 'Altitud sobre el nivel medio del mar: consulta pendiente.';
+}
+
+function updateCadastreMapStatus(cadastre) {
+  const node = $('cadastreMapStatus');
+  if (!node) return;
+  if (cadastre && cadastre.parcelReference) {
+    node.textContent = `Parcela catastral ${cadastre.parcelReference} localizada. El visor se abrirá directamente sobre esa parcela.`;
+  } else if (cadastre && cadastre.status === 'error') {
+    node.textContent = 'Catastro no ha respondido. No se puede centrar el visor en una parcela exacta todavía.';
+  } else if (cadastre && cadastre.status === 'not-found') {
+    node.textContent = 'Catastro no ha identificado una parcela para estas coordenadas.';
+  } else if (cadastre && cadastre.status === 'loading') {
+    node.textContent = 'Catastro está identificando la parcela correspondiente a las coordenadas GPS…';
+  } else {
+    node.textContent = 'Captura una posición GPS; cuando Catastro identifique la parcela, el visor se abrirá directamente sobre ella.';
+  }
+}
+
 function showCoordinates(position) {
   const lat = position.coords.latitude;
   const lon = position.coords.longitude;
@@ -229,7 +360,10 @@ function showCoordinates(position) {
   $('longitudeValue').textContent = lon.toFixed(7);
   $('coordinateAccuracy').textContent = `Precisión GPS: ± ${position.coords.accuracy.toFixed(1)} metros`;
   $('acquisitionTime').textContent = formatAcquisitionTime(position);
+  displayElevation(state.altitude, position);
   $('coordinatesCard').hidden = false;
+  const cadastreStatus = $('cadastreMapStatus');
+  if (cadastreStatus) cadastreStatus.textContent = 'Posición capturada. Esperando a que Catastro identifique la parcela para abrirla directamente en el visor.';
 }
 
 // The official datasets are stored in ETRS89 / UTM zone 30 (EPSG:25830).
@@ -275,6 +409,92 @@ function getProperty(props, aliases) {
     if (match && props[match] !== null && props[match] !== undefined && String(props[match]).trim() !== '') return props[match];
   }
   return undefined;
+}
+
+function extractViarioAttributes(props, fallbackKind = 'other') {
+  const read = aliases => getProperty(props, aliases);
+  const idTramo = read(['id_tramo', 'idtramo', 'ID_TRAMO']);
+  const clau = read(['clau', 'codigo_carretera', 'codi_carretera']);
+  const restrictions = [
+    ['Altura máxima', read(['restricAltura', 'restricaltura', 'restric_altura'])],
+    ['Peso máximo', read(['restricPeso', 'restricpeso', 'restric_peso'])],
+    ['Longitud máxima', read(['restricLongitud', 'restriclongitud', 'restric_longitud'])],
+    ['Anchura máxima', read(['restricAnchura', 'restricanchura', 'restric_anchura'])]
+  ].filter(([, value]) => value !== undefined).map(([label, value]) => `${label}: ${value}`);
+  const municipality = read([
+    'municipio', 'municipi', 'nombre_municipio', 'nom_municipi', 'nom_municipio',
+    'municipio_nombre', 'municipality', 'termino_municipal', 'termini_municipal', 'muni_nom'
+  ]);
+  const municipalityCode = idTramo ? String(idTramo).replace(/\D/g, '').slice(0, 5) : '';
+  const vialType = read(['dtipovial', 'tipo_vial', 'tipovial', 'tipo']);
+  const physicalClass = read(['clase_cas', 'clase_val', 'clase', 'clase_vial']);
+  const firm = read(['firme_cas', 'firme_val', 'firme']);
+  const carriageway = read(['calzada_cas', 'calzada_val', 'calzada']);
+  const direction = read(['sentido_cas', 'sentido_val', 'sentido']);
+  const owner = read(['titular_cas', 'titular_val', 'titular']);
+  const access = read(['acceso_cas', 'acceso_val', 'acceso']);
+  const speedLimit = read(['limiteVelocidad', 'limitevelocidad', 'limite_velocidad', 'velocidad_maxima']);
+  const lanes = read(['ncarriles', 'num_carriles', 'numero_carriles']);
+  const segmentType = read(['tipotramo_cas', 'tipotramo_val', 'tipotramo', 'tipo_tramo']);
+  const vehicleType = read(['tipovehiculo_cas', 'tipovehiculo_val', 'tipovehiculo', 'tipo_vehiculo']);
+  const verticalSituation = read(['situacionvertical_cas', 'situacionvertical_val', 'situacionvertical']);
+  const currentStatus = read(['estadoactual_cas', 'estadoactual_val', 'estadoactual']);
+  const platformWidth = read(['anchoplataforma', 'ancho_plataforma']);
+  return {
+    municipality: municipality ? String(municipality).trim() : '',
+    municipalityCode,
+    vialType: vialType ? String(vialType).trim() : '',
+    physicalClass: physicalClass ? String(physicalClass).trim() : '',
+    firm: firm ? String(firm).trim() : '',
+    carriageway: carriageway ? String(carriageway).trim() : '',
+    direction: direction ? String(direction).trim() : '',
+    owner: owner ? String(owner).trim() : '',
+    access: access ? String(access).trim() : '',
+    accessRestrictions: restrictions,
+    speedLimit: speedLimit ? String(speedLimit).trim() : '',
+    lanes: lanes ? String(lanes).trim() : '',
+    segmentType: segmentType ? String(segmentType).trim() : '',
+    vehicleType: vehicleType ? String(vehicleType).trim() : '',
+    verticalSituation: verticalSituation ? String(verticalSituation).trim() : '',
+    currentStatus: currentStatus ? String(currentStatus).trim() : '',
+    platformWidth: platformWidth ? String(platformWidth).trim() : '',
+    clau: clau ? String(clau).trim() : '',
+    fallbackKind
+  };
+}
+
+function renderViarioDetails(containerId, match, fallbackType) {
+  const container = $(containerId);
+  if (!container) return;
+  container.replaceChildren();
+  const info = match.viarioAttributes || {};
+  const cadastralMunicipality = state.cadastre && state.cadastre.municipality;
+  const municipality = info.municipality || match.municipality || cadastralMunicipality || '';
+  const municipalityCode = info.municipalityCode || '';
+  const typeLabel = info.vialType || fallbackType;
+  const rows = [
+    ['Término municipal', municipality || (municipalityCode ? `Código INE ${municipalityCode} (nombre no publicado por el ICV)` : 'No disponible en la cartografía consultada')],
+    ['Tipo de vial', typeLabel || 'No disponible'],
+    ['Clase física', info.physicalClass],
+    ['Firme', info.firm || 'No publicado en la capa consultada'],
+    ['Tipo de calzada', info.carriageway || 'No publicado en la capa consultada'],
+    ['Sentido de circulación', info.direction || 'No publicado en la capa consultada'],
+    ['Titular', info.owner || 'No publicado en la capa consultada'],
+    ['Restricción de acceso', info.access || 'No publicada en la capa consultada']
+  ];
+  if (info.accessRestrictions && info.accessRestrictions.length) rows.push(['Restricciones por dimensiones', info.accessRestrictions.join(' · ')]);
+  if (info.speedLimit) rows.push(['Límite de velocidad', `${info.speedLimit} km/h`]);
+  if (info.lanes) rows.push(['Número de carriles', info.lanes]);
+  if (info.vehicleType) rows.push(['Vehículos autorizados/diseño', info.vehicleType]);
+  if (info.verticalSituation) rows.push(['Situación vertical', info.verticalSituation]);
+  if (info.segmentType) rows.push(['Tipo de tramo', info.segmentType]);
+  if (info.currentStatus) rows.push(['Estado del tramo', info.currentStatus]);
+  if (info.platformWidth) rows.push(['Anchura de plataforma', `${info.platformWidth} m`]);
+  rows.forEach(([label, value]) => {
+    if (value === undefined || value === null || String(value).trim() === '') return;
+    const row = createDetailRow(label, value);
+    if (row) container.appendChild(row);
+  });
 }
 
 function normId(value) {
@@ -651,6 +871,7 @@ async function queryCatalogPaths(bbox, userPoint) {
     layerTitle: layer.title || layer.name,
     featureCount: features.length,
     name: nearest.name || 'Camino del catálogo (sin nombre publicado)',
+    attributes: extractViarioAttributes(nearest.props, 'path'),
     distance: nearest.projection.distance,
     nearestName: nearest.name || '',
     nearestDistance: nearest.projection.distance
@@ -1197,7 +1418,13 @@ function parseInspireAddressWfs(doc, userPoint) {
   }
   const addresses = xmlNodes(doc, 'Address');
   const entries = addresses.map(node => {
-    const pos = parseGmlPos(xmlText(xmlFirst(node, 'position') || node, 'pos'));
+    const positionNode = xmlFirst(node, 'position') || node;
+    const rawPos = parseGmlPos(xmlText(positionNode, 'pos'));
+    const positionSrs = xmlAttribute(positionNode, 'srsName') || xmlAttribute(xmlFirst(positionNode, 'Point'), 'srsName');
+    // INSPIRE AD positions may be geographic (EPSG:4258/4326) or projected.
+    // Distances are compared with the GPS point in UTM metres, so reproject lon/lat first.
+    const pos = rawPos && Math.abs(rawPos.x) <= 180 && Math.abs(rawPos.y) <= 90
+      ? lonLatToUtm30(rawPos.x, rawPos.y) : (rawPos ? [rawPos.x, rawPos.y] : null);
     const locator = xmlFirst(node, 'locator');
     const number = locator ? xmlText(locator, 'designator') : '';
     const specification = xmlText(node, 'specification');
@@ -1215,13 +1442,14 @@ function parseInspireAddressWfs(doc, userPoint) {
       if (name === 'PostalDescriptor') postalCode = xmlText(component, 'postCode') || postalCode;
       if (name === 'AdminUnitName') municipality = xmlText(component, 'text') || municipality;
     }
-    const distance = pos && userPoint ? Math.hypot(pos.x - userPoint[0], pos.y - userPoint[1]) : Infinity;
+    const distance = pos && userPoint ? Math.hypot(pos[0] - userPoint[0], pos[1] - userPoint[1]) : Infinity;
     return {
       streetName, number, postalCode, municipality, streetCode, specification, method,
       dateAdded: xmlText(node, 'beginLifespanVersion'),
       validFrom: xmlText(node, 'validFrom'),
-      position: pos,
-      positionSrs: xmlAttribute(xmlFirst(node, 'position'), 'srsName') || xmlAttribute(xmlFirst(node, 'Point'), 'srsName'),
+      position: rawPos,
+      positionUtm30: pos,
+      positionSrs,
       distance: Number.isFinite(distance) ? distance : null,
       id: xmlNodeId(node)
     };
@@ -1407,6 +1635,8 @@ function parseDnpRecord(record, payload) {
     rawAddress: pathText(dt, ['ldt']) || deepText(dt, ['ldt']) || pathText(finca, ['ldt']),
     municipality: pathText(dt, ['nm']) || deepText(dt, ['nm']),
     province: pathText(dt, ['np']) || deepText(dt, ['np']),
+    provinceCode: pathText(dt, ['loine', 'cp']) || deepText(dt, ['cp']),
+    municipalityCode: pathText(dt, ['loine', 'cm']) || deepText(dt, ['cm']),
     builtUse, builtSurface, participation, age,
     estateType: pathText(finca, ['ltp']) || deepText(finca, ['ltp']),
     plotSurface, solarSurface,
@@ -1445,7 +1675,7 @@ async function queryCadastralParcel(position) {
   const userPoint = lonLatToUtm30(position.coords.longitude, position.coords.latitude);
   const [x, y] = userPoint;
   const coordinatesPayload = await fetchCatastroJson(CATASTRO.coordinates, {
-    CoorX: x.toFixed(3), CoorY: y.toFixed(3), SRS: 'EPSG:25830'
+    Coordenada_X: x.toFixed(3), Coordenada_Y: y.toFixed(3), SRS: 'EPSG:25830'
   }, 'Localización por coordenadas');
   const coordinateResult = parseCadastralCoordinate(coordinatesPayload);
   if (!coordinateResult.parcelReference) {
@@ -1534,13 +1764,20 @@ async function queryCadastralParcel(position) {
     status: anyPublicDetails ? 'found' : 'partial',
     reference: coordinateResult.reference,
     parcelReference: ref14,
-    address: (nearestAddress && [nearestAddress.streetName, nearestAddress.number, nearestAddress.postalCode, nearestAddress.municipality].filter(Boolean).join(', '))
-      || coordinateResult.address || (firstRecord && firstRecord.rawAddress) || '',
+    // The RCCOOR response is the point-in-parcel result: preserve its LDT address
+    // separately so that it can never be confused with a nearby ICV street portal.
+    coordinateAddress: coordinateResult.address || '',
+    address: (structuredAddress && structuredAddress.address)
+      || coordinateResult.address
+      || (nearestAddress && [nearestAddress.streetName, nearestAddress.number, nearestAddress.postalCode, nearestAddress.municipality].filter(Boolean).join(', '))
+      || (firstRecord && firstRecord.rawAddress) || '',
     structuredAddress,
     nearestAddress,
     addresses,
-    municipality: (nearestAddress && nearestAddress.municipality) || (firstRecord && firstRecord.municipality) || (structuredAddress && structuredAddress.municipality) || '',
+    municipality: (structuredAddress && structuredAddress.municipality) || (firstRecord && firstRecord.municipality) || (nearestAddress && nearestAddress.municipality) || '',
     province: (firstRecord && firstRecord.province) || (structuredAddress && structuredAddress.province) || '',
+    provinceCode: (firstRecord && firstRecord.provinceCode) || '',
+    municipalityCode: (firstRecord && firstRecord.municipalityCode) || '',
     centroid,
     parcelGeometry,
     zoning,
@@ -1562,51 +1799,113 @@ function normalizeStreetForCompare(value) {
     .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
 }
 
+function preferredCadastralUrbanAddress(cadastre) {
+  const candidates = (cadastre && Array.isArray(cadastre.addresses) ? cadastre.addresses : [])
+    .filter(item => item && item.streetName && Number.isFinite(item.distance) && item.distance <= 150);
+  const entrances = candidates.filter(item => /entrance|entrada/i.test(String(item.specification || ''))
+    && item.distance <= 75);
+  if (entrances.length) return entrances.sort((a, b) => a.distance - b.distance)[0];
+  if (candidates.length) return candidates.sort((a, b) => a.distance - b.distance)[0];
+  return null;
+}
+
+function prepareStreetForCadastralLookup(match) {
+  if (!match || match.type !== 'street') return match;
+  // Never flash the ICV nearest-portal number while the point-in-parcel Catastro
+  // lookup is still running. That number is not an exact address for this GPS fix.
+  return {
+    ...match,
+    number: null,
+    cadastralPending: true,
+    streetSource: 'Consultando Catastro a partir de las coordenadas GPS…',
+    cadastralStreetAddress: ''
+  };
+}
+
 function enrichStreetFromCadastre(match, cadastre) {
-  if (!cadastre) return match;
-  const inspireAddress = cadastre.nearestAddress && cadastre.nearestAddress.streetName ? cadastre.nearestAddress : null;
-  const structured = cadastre.structuredAddress && cadastre.structuredAddress.isUrban ? cadastre.structuredAddress : null;
-  const address = inspireAddress && (inspireAddress.distance == null || inspireAddress.distance <= 100)
-    ? {
-        streetName: inspireAddress.streetName,
-        number: inspireAddress.number,
-        address: [inspireAddress.streetName, inspireAddress.number, inspireAddress.postalCode, inspireAddress.municipality].filter(Boolean).join(', '),
-        isUrban: true,
-        specification: inspireAddress.specification,
-        distance: inspireAddress.distance,
-        source: 'Catastro INSPIRE · direcciones georreferenciadas'
-      }
-    : structured;
-  if (!address || !address.isUrban) return match;
-  if (match.type === 'road') return match; // never override a road already identified as such.
-  const addressDistance = Number.isFinite(address.distance) ? address.distance : null;
-  if (match.type === 'not-found' || match.type === 'path') {
-    const isCloseEntrance = address.specification === 'Entrance' && addressDistance !== null && addressDistance <= 35;
-    const canUseDnpParcelAddress = Boolean(structured && structured.isUrban);
-    if (!isCloseEntrance && !canUseDnpParcelAddress) return match;
-    return {
-      ...match,
-      type: 'street', streetName: address.streetName || 'Vía urbana identificada por Catastro',
-      number: address.number || null, portalDistance: addressDistance, streetDistance: null,
-      streetSource: address.source || 'Catastro · dirección de parcela urbana',
-      cadastralStreetAddress: address.address
+  if (!match) return match;
+  if (match.type === 'road') return match; // cadastral addresses never override an identified road.
+
+  const structured = cadastre && cadastre.structuredAddress && cadastre.structuredAddress.isUrban
+    ? cadastre.structuredAddress : null;
+  const inspireAddress = preferredCadastralUrbanAddress(cadastre);
+  // DNP is queried by the exact 14-character parcel reference returned by RCCOOR
+  // for the GPS coordinate. INSPIRE AD addresses are only secondary candidates
+  // and are already linked to that same parcel.
+  let address = null;
+  // Prefer the nearest georeferenced Catastro address/entrance linked to the
+  // exact parcel returned by the coordinate-in-parcel query. This is more
+  // position-specific than taking the first alphanumeric property record,
+  // which may represent another dwelling within a multi-portal parcel.
+  if (inspireAddress) {
+    address = {
+      streetName: inspireAddress.streetName,
+      number: inspireAddress.number || null,
+      address: [inspireAddress.streetName, inspireAddress.number, inspireAddress.postalCode, inspireAddress.municipality].filter(Boolean).join(', '),
+      municipality: inspireAddress.municipality || (cadastre && cadastre.municipality) || '',
+      postalCode: inspireAddress.postalCode || '',
+      isUrban: true,
+      specification: inspireAddress.specification,
+      distance: inspireAddress.distance,
+      source: /entrance|entrada/i.test(String(inspireAddress.specification || ''))
+        ? 'Catastro INSPIRE · acceso georreferenciado de la parcela localizada por coordenadas'
+        : 'Catastro INSPIRE · dirección georreferenciada asociada a la parcela localizada por coordenadas'
+    };
+  } else if (structured) {
+    address = {
+      ...structured,
+      streetName: [structured.streetType, structured.streetName].filter(Boolean).join(' ').trim(),
+      address: structured.address || [structured.streetType, structured.streetName, structured.number, structured.postalCode, structured.municipality].filter(Boolean).join(', '),
+      source: 'Catastro · dirección alfanumérica del inmueble de la parcela localizada por coordenadas',
+      isUrban: true
     };
   }
+
   if (match.type === 'street') {
-    const current = normalizeStreetForCompare(match.streetName);
-    const cadastreStreet = normalizeStreetForCompare(address.streetName);
-    const sameName = !current || !cadastreStreet || current === cadastreStreet
-      || current.includes(cadastreStreet) || cadastreStreet.includes(current);
-    const enriched = { ...match, cadastralStreetAddress: address.address };
-    if (sameName && address.streetName) enriched.streetName = address.streetName;
-    if (!enriched.number && address.number && (addressDistance === null || addressDistance <= 100)) enriched.number = address.number;
-    if (sameName) {
-      enriched.streetSource = `${match.streetSource || 'Callejero Digital Normalizado'} + contraste Catastro INSPIRE`;
-      if (addressDistance !== null) enriched.portalDistance = addressDistance;
+    if (!address || !address.isUrban) {
+      const catastroStatus = cadastre && cadastre.status;
+      return {
+        ...match,
+        number: null,
+        cadastralPending: false,
+        municipality: (cadastre && cadastre.municipality) || match.municipality || '',
+        streetSource: catastroStatus === 'error'
+          ? 'Catastro no disponible; no se utiliza el portal aproximado del ICV'
+          : 'Catastro no ha publicado un número para la parcela de estas coordenadas',
+        cadastralStreetAddress: cadastre && cadastre.coordinateAddress ? cadastre.coordinateAddress : ''
+      };
     }
-    return enriched;
+    return {
+      ...match,
+      streetName: address.streetName || match.streetName,
+      number: address.number || null,
+      cadastralPending: false,
+      municipality: address.municipality || (cadastre && cadastre.municipality) || '',
+      postalCode: address.postalCode || '',
+      streetSource: address.source,
+      cadastralStreetAddress: address.address || (cadastre && cadastre.coordinateAddress) || '',
+      cadastralAddressSpecification: address.specification || 'Dirección del inmueble/parcela localizada por coordenadas'
+    };
   }
-  return match;
+
+  // If the ICV did not classify the point as a street but the exact Catastro
+  // parcel carries an urban address, promote it to a street result.
+  if (!address || !address.isUrban || !['not-found', 'path'].includes(match.type)) return match;
+  const addressDistance = Number.isFinite(address.distance) ? address.distance : null;
+  const isCloseEntrance = /entrance|entrada/i.test(String(address.specification || ''))
+    && addressDistance !== null && addressDistance <= 35;
+  const canUseDnpParcelAddress = Boolean(structured && structured.isUrban);
+  if (!isCloseEntrance && !canUseDnpParcelAddress) return match;
+  return {
+    ...match,
+    type: 'street', streetName: address.streetName || 'Vía urbana identificada por Catastro',
+    number: address.number || null, portalDistance: null, streetDistance: null,
+    municipality: address.municipality || (cadastre && cadastre.municipality) || '',
+    postalCode: address.postalCode || '',
+    cadastralPending: false,
+    streetSource: address.source || 'Catastro · dirección de parcela urbana',
+    cadastralStreetAddress: address.address || (cadastre && cadastre.coordinateAddress) || ''
+  };
 }
 
 function createDetailRow(label, value) {
@@ -1742,7 +2041,7 @@ function displayCadastral(info) {
     $('cadastralAddressesWrap').hidden = false;
     addresses.slice(0, 8).forEach((address, index) => {
       const li = document.createElement('li');
-      li.textContent = `${index === 0 ? 'Dirección más próxima: ' : ''}${[address.streetName, address.number, address.postalCode, address.municipality].filter(Boolean).join(', ')} · ${address.specification || 'posición catastral'}${address.streetCode ? ` · código de vía ${address.streetCode}` : ''}${address.method ? ` · método ${address.method}` : ''}${address.position ? ` · UTM ${address.position.x.toFixed(2)}, ${address.position.y.toFixed(2)}` : ''}${address.positionSrs ? ` · ${address.positionSrs}` : ''}${address.distance != null ? ` · ${address.distance.toFixed(1)} m` : ''}${address.dateAdded ? ` · alta ${address.dateAdded.slice(0,10)}` : ''}`;
+      li.textContent = `${index === 0 ? 'Dirección más próxima: ' : ''}${[address.streetName, address.number, address.postalCode, address.municipality].filter(Boolean).join(', ')} · ${address.specification || 'posición catastral'}${address.streetCode ? ` · código de vía ${address.streetCode}` : ''}${address.method ? ` · método ${address.method}` : ''}${address.position ? ` · UTM ${address.position.x.toFixed(2)}, ${address.position.y.toFixed(2)}` : ''}${address.positionSrs ? ` · ${address.positionSrs}` : ''}${address.dateAdded ? ` · alta ${address.dateAdded.slice(0,10)}` : ''}`;
       addressesList.appendChild(li);
     });
   }
@@ -1873,7 +2172,7 @@ function cadastralLines(info) {
     if (info.zoning.bbox) lines.push(`Envolvente UTM de zona: ${info.zoning.bbox.minX.toFixed(2)}, ${info.zoning.bbox.minY.toFixed(2)} – ${info.zoning.bbox.maxX.toFixed(2)}, ${info.zoning.bbox.maxY.toFixed(2)}`);
   }
   (info.addresses || []).slice(0, 8).forEach((address, index) => {
-    lines.push(`Dirección catastral ${index + 1}: ${[address.streetName, address.number, address.postalCode, address.municipality].filter(Boolean).join(', ')} · ${address.specification || 'posición catastral'}${address.streetCode ? ` · código de vía ${address.streetCode}` : ''}${address.method ? ` · método ${address.method}` : ''}${address.position ? ` · UTM ${address.position.x.toFixed(2)}, ${address.position.y.toFixed(2)}` : ''}${address.positionSrs ? ` · ${address.positionSrs}` : ''}${address.distance != null ? ` · ${address.distance.toFixed(1)} m` : ''}${address.dateAdded ? ` · alta ${address.dateAdded}` : ''}`);
+    lines.push(`Dirección catastral ${index + 1}: ${[address.streetName, address.number, address.postalCode, address.municipality].filter(Boolean).join(', ')} · ${address.specification || 'posición catastral'}${address.streetCode ? ` · código de vía ${address.streetCode}` : ''}${address.method ? ` · método ${address.method}` : ''}${address.position ? ` · UTM ${address.position.x.toFixed(2)}, ${address.position.y.toFixed(2)}` : ''}${address.positionSrs ? ` · ${address.positionSrs}` : ''}${address.dateAdded ? ` · alta ${address.dateAdded}` : ''}`);
   });
   (info.buildings || []).forEach((building, index) => {
     lines.push(`Edificio ${index + 1}${building.reference ? ` (${building.reference})` : ''}: ${[
@@ -1911,6 +2210,9 @@ function cadastralLines(info) {
 
 async function runLookup(position, strictAccuracy) {
   const requestId = ++state.lookupRequestId;
+  state.currentPosition = position;
+  showCoordinates(position);
+  requestElevation(position);
   state.lastLookupPosition = position;
   state.lastLookupAccuracy = Number(position.coords.accuracy);
   state.cadastre = null;
@@ -1923,8 +2225,9 @@ async function runLookup(position, strictAccuracy) {
     if (requestId !== state.lookupRequestId) return;
     state.currentPosition = position;
     showCoordinates(position);
-    state.match = match;
-    displayMatch(match);
+    const initialMatch = prepareStreetForCadastralLookup(match);
+    state.match = initialMatch;
+    displayMatch(initialMatch);
     setBusy(false);
     $('locateButtonText').textContent = 'Actualizar mi posición';
     if (match.type === 'not-found') {
@@ -1939,7 +2242,9 @@ async function runLookup(position, strictAccuracy) {
     const cadastral = await cadastralPromise;
     if (requestId !== state.lookupRequestId) return;
     state.cadastre = cadastral;
+    updateCadastreMapStatus(cadastral);
     state.match = enrichStreetFromCadastre(state.match, cadastral);
+    if (cadastral && cadastral.municipality) state.match.municipality = state.match.municipality || cadastral.municipality;
     state.match.cadastre = cadastral;
     displayCadastral(cadastral);
     displayMatch(state.match);
@@ -1955,7 +2260,11 @@ async function runLookup(position, strictAccuracy) {
     setGpsStatus(`No se ha podido completar la consulta cartográfica: ${error.message}`, 'error');
     if (!state.match) $('resultCard').hidden = true;
     const cadastral = await cadastralPromise;
-    if (requestId === state.lookupRequestId) displayCadastral(cadastral);
+    if (requestId === state.lookupRequestId) {
+      state.cadastre = cadastral;
+      updateCadastreMapStatus(cadastral);
+      displayCadastral(cadastral);
+    }
   }
 }
 
@@ -2041,6 +2350,7 @@ async function lookupLocation(position, strictAccuracy) {
     return {
       type: 'road', roadName, roadCode: roadCode && roadCode !== roadName ? roadCode : '',
       interpolated, nearestPk, roadDistance: road.projection.distance,
+      viarioAttributes: extractViarioAttributes(road.props, 'road'),
       accuracy, strictAccuracy, position,
       source: 'Catálogo del Sistema Viario',
       roadPriority: Boolean(catalogPath && catalogPath.projection.distance <= CONFIG.pathSnapLimitMeters)
@@ -2052,10 +2362,10 @@ async function lookupLocation(position, strictAccuracy) {
   if (streetUsable || portalUsable) {
     return {
       type: 'street', streetName: streetName || 'Callejero Digital Normalizado',
-      number: portalUsable ? portal.number : null,
-      portalDistance: portalUsable ? portal.distance : null,
+      number: null,
+      portalDistance: null,
       streetDistance, accuracy, strictAccuracy, position,
-      streetSource: 'Callejero Digital Normalizado',
+      streetSource: 'Callejero Digital Normalizado · nombre de vía; número pendiente de contraste catastral',
       sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length }
     };
   }
@@ -2069,6 +2379,7 @@ async function lookupLocation(position, strictAccuracy) {
     return {
       type: 'street', streetName: urbanName ? String(urbanName) : 'Vía urbana sin nombre publicado', number: null,
       portalDistance: null, streetDistance: catalogUrbanDistance,
+      viarioAttributes: extractViarioAttributes(catalogUrban.props, 'street'),
       accuracy, strictAccuracy, position,
       streetSource: 'Catálogo del Sistema Viario · tramo clasificado como urbano',
       sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length }
@@ -2081,6 +2392,7 @@ async function lookupLocation(position, strictAccuracy) {
   if (pathInfo.status === 'found') {
     return {
       type: 'path', pathInfo, pathName: pathInfo.name,
+      viarioAttributes: pathInfo.attributes || {},
       pathDistance: pathInfo.distance,
       accuracy, strictAccuracy, position,
       pathSource: pathInfo.layerTitle || pathInfo.layerName
@@ -2098,8 +2410,10 @@ async function lookupLocation(position, strictAccuracy) {
         layerName: 'CatalogoViarioCV.RedCarreteras',
         layerTitle: 'Catálogo del Sistema Viario · tramo auxiliar/camino de servicio',
         name: pathName ? String(pathName) : 'Camino de servicio sin nombre publicado',
-        distance: catalogPath.projection.distance
+        distance: catalogPath.projection.distance,
+        attributes: extractViarioAttributes(props, 'path')
       },
+      viarioAttributes: extractViarioAttributes(props, 'path'),
       pathName: pathName ? String(pathName) : 'Camino de servicio sin nombre publicado',
       pathDistance: catalogPath.projection.distance,
       accuracy, strictAccuracy, position,
@@ -2125,11 +2439,9 @@ function displayPathInfo(pathInfo, position, matchType) {
   $('pathResult').classList.toggle('path-unavailable', info.status === 'unavailable');
   if (info.status === 'found') {
     $('pathName').textContent = info.name || 'Camino del catálogo';
-    $('pathDistance').textContent = metres(info.distance);
-    $('pathStatus').textContent = `Coincidencia localizada (≤ ${CONFIG.pathSnapLimitMeters} m)`;
+    $('pathStatus').textContent = 'Camino localizado en la capa cartográfica oficial.';
   } else {
     $('pathName').textContent = 'No se ha podido identificar el camino';
-    $('pathDistance').textContent = 'No disponible';
     $('pathStatus').textContent = info.error || 'Consulta no disponible';
   }
 }
@@ -2153,9 +2465,8 @@ function displayMatch(match) {
     $('roadName').textContent = match.roadName;
     $('roadCodeRow').hidden = !match.roadCode;
     $('roadCode').textContent = match.roadCode || '—';
-    $('roadDistance').textContent = metres(match.roadDistance);
-    $('pkDistance').textContent = match.nearestPk ? metres(match.nearestPk.distance) : 'No disponible';
     $('pkReference').textContent = match.nearestPk && match.nearestPk.numberRaw !== undefined ? `PK ${match.nearestPk.numberRaw}` : 'No se encontró un hito PK';
+    renderViarioDetails('roadViarioDetails', match, 'Carretera');
     if (match.interpolated) {
       $('pkValue').textContent = formatPk(match.interpolated.km);
       $('pkMethod').textContent = 'Estimación interpolada entre dos hitos oficiales del mismo vial';
@@ -2172,19 +2483,18 @@ function displayMatch(match) {
   } else if (match.type === 'street') {
     $('roadCodeRow').hidden = true;
     $('streetName').textContent = match.streetName;
-    $('streetNumber').textContent = match.number || 'No identificado';
-    $('streetMethod').textContent = match.streetSource && match.streetSource.startsWith('Catálogo')
-      ? match.streetSource
-      : match.number ? 'Portal más próximo del Callejero Digital Normalizado' : 'Se ha localizado la calle, pero no un número de portal fiable';
-    $('portalDistance').textContent = match.portalDistance === null ? 'No disponible' : metres(match.portalDistance);
-    $('streetDistance').textContent = match.streetDistance === null ? 'No disponible' : metres(match.streetDistance);
-    $('resultNote').textContent = match.streetSource && match.streetSource.startsWith('Catálogo')
-      ? 'El Catálogo del Sistema Viario clasifica este tramo como vía urbana.'
+    $('streetNumber').textContent = match.cadastralPending ? 'Consultando Catastro…' : (match.number || 'No identificado por Catastro');
+    $('streetMethod').textContent = match.streetSource || 'Catastro · dirección catastral';
+    renderViarioDetails('streetViarioDetails', match, match.viarioAttributes && match.viarioAttributes.vialType ? match.viarioAttributes.vialType : 'Calle urbana');
+    $('resultNote').textContent = match.cadastralPending
+      ? 'Se está consultando la parcela que contiene las coordenadas GPS. No se muestra el portal aproximado del Callejero del ICV.'
       : match.number
-        ? 'La calle y el número se han asociado al portal más próximo del callejero oficial.'
-        : 'Se ha identificado el eje de calle, pero no existe un portal suficientemente próximo para asignar un número sin riesgo de error.';
+        ? 'El nombre y el número proceden de la dirección catastral de la parcela identificada por coordenadas. El portal del Callejero del ICV no se utiliza como sustituto.'
+        : 'Se ha identificado la calle, pero Catastro no ha confirmado un número para la parcela de estas coordenadas. No se muestra el portal más próximo del Callejero del ICV.';
   } else if (match.type === 'path') {
     $('roadCodeRow').hidden = true;
+    $('pathName').textContent = match.pathName || (match.pathInfo && match.pathInfo.name) || 'Camino sin nombre publicado';
+    renderViarioDetails('pathViarioDetails', { ...match, viarioAttributes: match.viarioAttributes || (match.pathInfo && match.pathInfo.attributes) || {} }, 'Camino');
     $('resultNote').textContent = `Camino identificado en ${match.pathSource || 'la cartografía oficial'}.`;
   } else {
     $('roadCodeRow').hidden = true;
@@ -2192,7 +2502,7 @@ function displayMatch(match) {
   }
 
   if (match.type === 'street' && match.cadastralStreetAddress) {
-    $('resultNote').textContent += ` Dirección contrastada con Catastro: ${match.cadastralStreetAddress}.`;
+    $('resultNote').textContent += ` Dirección catastral utilizada: ${match.cadastralStreetAddress}.`;
   }
   if (!match.strictAccuracy) {
     $('resultNote').textContent = `BAJA PRECISIÓN ACEPTADA: Android comunicó ± ${match.accuracy.toFixed(1)} metros, por encima del umbral estricto de 5 metros. La posición se ha utilizado porque has pulsado «Aceptar de todos modos». La búsqueda GPS continúa activa hasta conseguir una lectura mejor. ${$('resultNote').textContent}`;
@@ -2202,27 +2512,50 @@ function displayMatch(match) {
   }
 }
 
+function viarioTextLines(match) {
+  if (!match || !['road', 'path', 'street'].includes(match.type)) return [];
+  const info = match.viarioAttributes || {};
+  const municipality = info.municipality || match.municipality || (state.cadastre && state.cadastre.municipality) || '';
+  const municipalityCode = info.municipalityCode || '';
+  const fallbackType = match.type === 'road' ? 'Carretera' : match.type === 'path' ? 'Camino' : 'Calle urbana';
+  const notPublished = 'No publicado en la capa consultada';
+  const rows = [
+    ['Término municipal', municipality || (municipalityCode ? `Código INE ${municipalityCode} (nombre no publicado)` : 'No disponible en la cartografía consultada')],
+    ['Tipo de vial', info.vialType || fallbackType],
+    ['Firme', info.firm || notPublished],
+    ['Tipo de calzada', info.carriageway || notPublished],
+    ['Sentido de circulación', info.direction || notPublished],
+    ['Titular', info.owner || notPublished],
+    ['Restricción de acceso', info.access || notPublished]
+  ];
+  if (info.accessRestrictions && info.accessRestrictions.length) rows.push(['Restricciones adicionales', info.accessRestrictions.join(' · ')]);
+  if (info.speedLimit) rows.push(['Límite de velocidad', `${info.speedLimit} km/h`]);
+  if (info.lanes) rows.push(['Número de carriles', info.lanes]);
+  return rows.map(([label, value]) => `${label}: ${value}`);
+}
+
 function resultAsText() {
   const p = state.currentPosition;
   if (!p) return '';
-  const coords = `Fecha y hora de adquisición: ${formatAcquisitionTime(p)}\nLatitud: ${p.coords.latitude.toFixed(7)}\nLongitud: ${p.coords.longitude.toFixed(7)}\nPrecisión GPS: ± ${p.coords.accuracy.toFixed(1)} metros${p.coords.accuracy > CONFIG.strictAccuracyMeters ? ' (baja precisión aceptada manualmente)' : ' (umbral de 5 metros cumplido)'}`;
+  const coords = `Fecha y hora de adquisición: ${formatAcquisitionTime(p)}\nLatitud: ${p.coords.latitude.toFixed(7)}\nLongitud: ${p.coords.longitude.toFixed(7)}\nPrecisión GPS: ± ${p.coords.accuracy.toFixed(1)} metros${p.coords.accuracy > CONFIG.strictAccuracyMeters ? ' (baja precisión aceptada manualmente)' : ' (umbral de 5 metros cumplido)'}\n${altitudeText()}`;
   const match = state.match;
   if (!match) return coords;
   let details = '';
   if (match.type === 'road') {
     const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (interpolado)` : match.nearestPk ? `PK ${match.nearestPk.numberRaw} (hito más próximo)` : 'No disponible';
-    details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nDistancia al eje viario: ${metres(match.roadDistance)}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}\nDistancia al hito PK: ${match.nearestPk ? metres(match.nearestPk.distance) : 'No disponible'}`;
+    details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}`;
   } else if (match.type === 'street') {
-    details = `\nCalle: ${match.streetName}\nFuente: ${match.streetSource || 'Callejero Digital Normalizado'}\nNúmero: ${match.number || 'No identificado'}\nDistancia al portal: ${match.portalDistance === null ? 'No disponible' : metres(match.portalDistance)}\nDistancia al eje de calle: ${match.streetDistance === null ? 'No disponible' : metres(match.streetDistance)}`;
+    details = `\nCalle: ${match.streetName}\nFuente: ${match.streetSource || 'Catastro'}\nNúmero: ${match.number || 'No identificado por Catastro'}\nDirección catastral: ${match.cadastralStreetAddress || 'No disponible'} `;
   } else if (match.type === 'path') {
-    details = `\nCamino: ${match.pathName || (match.pathInfo && match.pathInfo.name) || 'Sin nombre publicado'}\nCapa: ${(match.pathInfo && (match.pathInfo.layerTitle || match.pathInfo.layerName)) || match.pathSource || 'Caminos'}\nDistancia al eje del camino: ${metres(match.pathDistance)}`;
+    details = `\nCamino: ${match.pathName || (match.pathInfo && match.pathInfo.name) || 'Sin nombre publicado'}\nCapa: ${(match.pathInfo && (match.pathInfo.layerTitle || match.pathInfo.layerName)) || match.pathSource || 'Caminos'}`;
   } else {
     details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
+  const viario = viarioTextLines(match).length ? `\n${viarioTextLines(match).join('\n')}` : '';
   const cadastreText = cadastralLines(state.cadastre).length
     ? `\n\nINFORMACIÓN CATASTRAL · DIRECCIÓN GENERAL DEL CATASTRO\n${cadastralLines(state.cadastre).join('\n')}`
     : '';
-  return `${coords}${details}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro.`;
+  return `${coords}${details}${viario}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · IGN/CNIG.`;
 }
 
 function reportSections() {
@@ -2236,7 +2569,8 @@ function reportSections() {
     { type: 'row', text: `Validación: ${accuracy <= CONFIG.strictAccuracyMeters ? 'umbral estricto de 5 m cumplido' : 'baja precisión aceptada manualmente; GPS sigue buscando una lectura mejor'}` },
     { type: 'heading', text: 'COORDENADAS GEOGRÁFICAS · WGS84' },
     { type: 'row', text: `Latitud: ${p.coords.latitude.toFixed(7)}` },
-    { type: 'row', text: `Longitud: ${p.coords.longitude.toFixed(7)}` }
+    { type: 'row', text: `Longitud: ${p.coords.longitude.toFixed(7)}` },
+    { type: 'row', text: altitudeText() }
   ];
   if (match.type === 'road') {
     const pk = match.interpolated ? `${formatPk(match.interpolated.km)} · estimación interpolada` : match.nearestPk ? `PK ${match.nearestPk.numberRaw} · hito oficial más próximo` : 'No disponible';
@@ -2245,30 +2579,27 @@ function reportSections() {
       { type: 'row', text: `Carretera: ${match.roadName}` },
       ...(match.roadCode ? [{ type: 'row', text: `Código / designación: ${match.roadCode}` }] : []),
       { type: 'row', text: `Punto kilométrico: ${pk}` },
-      { type: 'row', text: `Distancia al eje: ${metres(match.roadDistance)}` },
-      { type: 'row', text: `Hito PK de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}` },
-      { type: 'row', text: `Distancia al hito: ${match.nearestPk ? metres(match.nearestPk.distance) : 'No disponible'}` }
+      { type: 'row', text: `Hito PK de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}` }
     );
   } else if (match.type === 'street') {
     sections.push(
-      { type: 'heading', text: 'CALLEJERO DIGITAL NORMALIZADO' },
+      { type: 'heading', text: 'CALLE · DIRECCIÓN CATASTRAL' },
       { type: 'row', text: `Calle: ${match.streetName}` },
-      { type: 'row', text: `Fuente: ${match.streetSource || 'Callejero Digital Normalizado'}` },
-      { type: 'row', text: `Número de portal: ${match.number || 'No identificado'}` },
-      { type: 'row', text: `Distancia al portal: ${match.portalDistance === null ? 'No disponible' : metres(match.portalDistance)}` },
-      { type: 'row', text: `Distancia al eje de calle: ${match.streetDistance === null ? 'No disponible' : metres(match.streetDistance)}` }
+      { type: 'row', text: `Fuente: ${match.streetSource || 'Catastro'}` },
+      { type: 'row', text: `Número de portal: ${match.number || 'No identificado por Catastro'}` },
+      { type: 'row', text: `Dirección catastral: ${match.cadastralStreetAddress || 'No disponible'}` }
     );
   } else if (match.type === 'path') {
     const pathInfo = match.pathInfo || {};
     sections.push(
       { type: 'heading', text: 'CAMINO · CARTOGRAFÍA ICV' },
       { type: 'row', text: `Nombre del camino: ${match.pathName || pathInfo.name || 'Sin nombre publicado'}` },
-      { type: 'row', text: `Capa: ${pathInfo.layerTitle || pathInfo.layerName || match.pathSource || 'Caminos'}` },
-      { type: 'row', text: `Distancia al eje del camino: ${metres(match.pathDistance)}` }
+      { type: 'row', text: `Capa: ${pathInfo.layerTitle || pathInfo.layerName || match.pathSource || 'Caminos'}` }
     );
   } else {
     sections.push({ type: 'heading', text: 'RESULTADO CARTOGRÁFICO' }, { type: 'row', text: match.note || 'Sin coincidencia próxima.' });
   }
+  viarioTextLines(match).forEach(line => sections.push({ type: 'row', text: line }));
   const cadastreRows = cadastralLines(state.cadastre);
   if (cadastreRows.length) {
     sections.push({ type: 'heading', text: 'INFORMACIÓN CATASTRAL · DIRECCIÓN GENERAL DEL CATASTRO' });
@@ -2276,7 +2607,7 @@ function reportSections() {
   }
   if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a 5 m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
   if (match.type === 'road' && match.interpolated) sections.push({ type: 'note', text: 'El PK interpolado es una estimación geométrica y no un dato certificado emitido directamente por el ICV.' });
-  sections.push({ type: 'footer', text: 'Fuentes: Institut Cartogràfic Valencià · Dirección General del Catastro. Coordenadas WGS84.' });
+  sections.push({ type: 'footer', text: 'Fuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · IGN/CNIG MDT05. Coordenadas WGS84.' });
   return sections;
 }
 
@@ -2405,6 +2736,50 @@ document.querySelectorAll('[data-copy]').forEach(button => button.addEventListen
   const node = $(button.dataset.copy);
   if (node) copyText(node.textContent);
 }));
+function buildCatastroMapUrl(cadastre) {
+  const reference = String(cadastre && (cadastre.parcelReference || cadastre.reference) || '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{14,20}$/.test(reference)) {
+    throw new Error('Catastro todavía no ha devuelto una referencia de parcela válida para esta posición.');
+  }
+  // Official SEC parcel deep-link pattern: open cartography focused on the
+  // 14-character parcel reference returned by Consulta_RCCOOR.
+  const parcelReference = reference.slice(0, 14);
+  const url = new URL('https://www1.sedecatastro.gob.es/Cartografia/mapa.aspx');
+  url.searchParams.set('refcat', parcelReference);
+  url.searchParams.set('from', 'OVCBusqueda');
+  url.searchParams.set('pest', 'rc');
+  url.searchParams.set('final', '');
+  url.searchParams.set('RCCompleta', parcelReference);
+  if (cadastre && cadastre.provinceCode) url.searchParams.set('del', String(cadastre.provinceCode).padStart(2, '0'));
+  if (cadastre && cadastre.municipalityCode) url.searchParams.set('mun', String(cadastre.municipalityCode).padStart(3, '0'));
+  url.searchParams.set('ZV', 'NO');
+  url.searchParams.set('anyoZV', '');
+  return url.toString();
+}
+
+$('openCadastreMap').addEventListener('click', () => {
+  if (!state.currentPosition) {
+    toast('Primero captura y valida una posición GPS.');
+    $('cadastreMapStatus').textContent = 'Captura una posición GPS para poder localizar la parcela.';
+    return;
+  }
+  if (!state.cadastre || !state.cadastre.parcelReference) {
+    const pending = !state.cadastre || state.cadastre.status === 'loading';
+    const message = pending
+      ? 'Catastro todavía está identificando la parcela. Espera a que termine la consulta y vuelve a pulsar.'
+      : 'Catastro no ha podido identificar una parcela para esta posición. No se abrirá un mapa aproximado.';
+    toast(message);
+    $('cadastreMapStatus').textContent = message;
+    return;
+  }
+  try {
+    const url = buildCatastroMapUrl(state.cadastre);
+    const mapWindow = window.open(url, '_blank', 'noopener,noreferrer');
+    if (!mapWindow) window.location.assign(url);
+  } catch (error) {
+    toast(error.message || 'No se ha podido abrir el visor del Catastro.');
+  }
+});
 $('copyResult').addEventListener('click', () => copyText(resultAsText()));
 $('captureScreenshot').addEventListener('click', captureScreenshot);
 $('openMaps').addEventListener('click', () => {
