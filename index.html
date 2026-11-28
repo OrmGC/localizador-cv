@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, PK, parcelas, direcciones y construcciones catastrales oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=19">
+  <link rel="manifest" href="./manifest.json?v=20">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=19">
+  <link rel="stylesheet" href="./styles.css?v=20">
 </head>
 <body>
   <div class="app-shell">
@@ -109,7 +109,7 @@
         </div>
         <div id="streetResult" hidden>
           <div class="primary-result"><span class="result-icon">⌖</span><div><span class="result-kicker">DIRECCIÓN MÁS PRÓXIMA</span><strong id="streetName">—</strong></div></div>
-          <div class="address-display"><span>NÚMERO DE PORTAL</span><strong id="streetNumber">—</strong><small id="streetMethod">—</small></div>
+          <div class="address-display"><span>NÚMERO DE PORTAL · ICV</span><strong id="streetNumber">—</strong><small id="streetMethod">—</small><small class="street-source-note">Nombre y portal consultados en el Callejero Digital Normalizado del ICV.</small></div>
           <div class="detail-list viario-details" id="streetViarioDetails"></div>
         </div>
         <div class="path-result" id="pathResult">
@@ -152,10 +152,6 @@
           <strong>Geometría exacta de parcela · INSPIRE CP</strong>
           <ul id="cadastralGeometry"></ul>
         </div>
-        <div class="cadastral-subsection" id="cadastralAddressesWrap" hidden>
-          <strong>Direcciones catastrales georreferenciadas · INSPIRE AD</strong>
-          <ul id="cadastralAddresses"></ul>
-        </div>
         <div class="cadastral-subsection" id="cadastralBuildingsWrap" hidden>
           <strong>Edificios y huellas · INSPIRE BU</strong>
           <ul id="cadastralBuildings"></ul>
@@ -191,6 +187,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=19" defer></script>
+  <script src="./app.js?v=20" defer></script>
 </body>
 </html>

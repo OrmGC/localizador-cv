@@ -411,12 +411,36 @@ function featureXY(coord) {
 
 function getProperty(props, aliases) {
   if (!props) return undefined;
-  const keys = Object.keys(props);
-  for (const alias of aliases) {
-    const match = keys.find(key => key.toLowerCase() === alias.toLowerCase());
-    if (match && props[match] !== null && props[match] !== undefined && String(props[match]).trim() !== '') return props[match];
+  const wanted = new Set((Array.isArray(aliases) ? aliases : [aliases]).map(normalizedKey));
+  for (const [key, value] of Object.entries(props)) {
+    if (wanted.has(normalizedKey(key)) && value !== null && value !== undefined && String(value).trim() !== '') return value;
   }
   return undefined;
+}
+
+function firstNonEmptyProperty(...values) {
+  return values.find(value => value !== undefined && value !== null && String(value).trim() !== '');
+}
+
+function callejeroPortalNumber(props) {
+  const direct = getProperty(props, [
+    'Portal_label', 'portal_label', 'portal', 'portal_numero', 'numero_portal',
+    'num_portal', 'n_portal', 'num_policia', 'numero_policia', 'numero',
+    'num', 'house_number', 'address_number', 'locator_designator', 'designator'
+  ]);
+  if (direct !== undefined) return String(direct).trim();
+
+  // Schema aliases vary between ICV export formats. As a guarded fallback,
+  // accept a field explicitly describing a portal number, never IDs/codes,
+  // kilometre points, ranges or aggregate counts.
+  const candidates = Object.entries(props || {}).filter(([key, value]) => {
+    const k = normalizedKey(key);
+    if (value === null || value === undefined || String(value).trim() === '') return false;
+    if (!/(portal|numero|numer|policia|police|housenumber|designator)/.test(k)) return false;
+    if (/(^id|codigo|codig|tipo|type|pk|kilomet|total|count|desde|hasta|inicio|fin|from|to)/.test(k)) return false;
+    return true;
+  });
+  return candidates.length ? String(candidates[0][1]).trim() : null;
 }
 
 function extractViarioAttributes(props, fallbackKind = 'other') {
@@ -476,7 +500,7 @@ function renderViarioDetails(containerId, match, fallbackType) {
   if (!container) return;
   container.replaceChildren();
   const info = match.viarioAttributes || {};
-  const cadastralMunicipality = state.cadastre && state.cadastre.municipality;
+  const cadastralMunicipality = match.type === 'street' ? '' : (state.cadastre && state.cadastre.municipality);
   const municipality = info.municipality || match.municipality || cadastralMunicipality || '';
   const municipalityCode = info.municipalityCode || '';
   const typeLabel = info.vialType || fallbackType;
@@ -1031,6 +1055,53 @@ function interpolatePk(pkFeatures, road, userPoint) {
   return { km, before, after, span };
 }
 
+function callejeroName(props) {
+  return getProperty(props, [
+    'nombre', 'name', 'nom_via', 'nom_calle', 'via', 'nombre_via', 'nom',
+    'nomvia', 'nomvial', 'nom_cas', 'nom_es', 'nom_cast', 'nombre_calle',
+    'denominacion', 'denominació', 'toponimo', 'topònim', 'nomb_via',
+    'street_name', 'road_name', 'thoroughfarename'
+  ]);
+}
+
+function callejeroVialId(props) {
+  return normId(getProperty(props, [
+    'id_vial', 'idvial', 'id_via', 'idvia', 'id_calle', 'idcalle',
+    'vial_id', 'vialid', 'id_del_vial', 'cod_via', 'codigo_via', 'codi_via',
+    'codi_vial', 'cod_vial', 'codigo_calle', 'cod_calle', 'street_id', 'road_id',
+    'id_tramo', 'idtramo', 'id_callejero'
+  ]));
+}
+
+function extractCallejeroAttributes(street, portal) {
+  const streetProps = street && street.props ? street.props : {};
+  const portalProps = portal && portal.props ? portal.props : {};
+  const read = aliases => firstNonEmptyProperty(getProperty(portalProps, aliases), getProperty(streetProps, aliases));
+  const municipality = read([
+    'municipio', 'municipi', 'nombre_municipio', 'nom_municipi', 'nom_municipio',
+    'municipio_nombre', 'municipality', 'termino_municipal', 'termini_municipal',
+    'muni_nom', 'nom_mun', 'nommun', 'municipality_name'
+  ]);
+  const municipalityCode = read([
+    'cmun', 'cod_municipio', 'codigo_municipio', 'codi_municipi', 'ine_municipio',
+    'municipio_ine', 'codmun', 'cmun_ine', 'codigo_ine_municipio'
+  ]);
+  const postalCode = read(['codigo_postal', 'cod_postal', 'codpostal', 'cpostal', 'postal_code', 'postcode', 'cp']);
+  const streetCode = read(['id_vial', 'idvial', 'id_via', 'idvia', 'cod_via', 'codigo_via', 'codi_via', 'codcalle']);
+  const vialType = firstNonEmptyProperty(
+    getProperty(streetProps, ['tipo_via', 'tipovia', 'tipo_calle', 'clase_via', 'dtipovial', 'tipo_vial', 'vial_type', 'formofway']),
+    getProperty(portalProps, ['tipo_via', 'tipovia', 'tipo_calle', 'clase_via', 'dtipovial', 'tipo_vial', 'vial_type', 'formofway'])
+  );
+  return {
+    municipality: municipality ? String(municipality).trim() : '',
+    municipalityCode: municipalityCode ? String(municipalityCode).trim() : '',
+    postalCode: postalCode ? String(postalCode).trim() : '',
+    streetCode: streetCode ? String(streetCode).trim() : '',
+    vialType: vialType ? String(vialType).trim() : 'Calle urbana',
+    source: 'Institut Cartogràfic Valencià · WFS 0901_Viarias · Callejero.Calles / Callejero.Portales'
+  };
+}
+
 function nearestStreet(features, userPoint) {
   let bestNamed = null;
   let bestAny = null;
@@ -1043,15 +1114,12 @@ function nearestStreet(features, userPoint) {
     if (!projection) continue;
     const candidate = {
       feature, props, projection,
-      id: normId(getProperty(props, ['id_vial', 'id_tramo', 'id'])),
-      name: getProperty(props, ['nombre', 'name', 'nom_via', 'nom_calle', 'via', 'nombre_via', 'nom'])
+      id: callejeroVialId(props),
+      name: callejeroName(props)
     };
     if (!bestAny || projection.distance < bestAny.projection.distance) bestAny = candidate;
     if (candidate.name && (!bestNamed || projection.distance < bestNamed.projection.distance)) bestNamed = candidate;
   }
-  // The ICV Callejero is the authoritative urban-address network. Prefer a
-  // named street edge within the wider urban search window over an unnamed
-  // nearby edge; never infer a "Camino" from the absence of one nearest edge.
   if (bestNamed && bestNamed.projection.distance <= CONFIG.streetSnapLimitMeters) return bestNamed;
   return bestAny;
 }
@@ -1062,24 +1130,35 @@ function nearestPortal(features, street, userPoint) {
     const props = feature.properties || {};
     const xy = pointFromFeature(feature);
     if (!xy) continue;
-    const rawType = getProperty(props, ['dtipo_porpK', 'dtipo_porpk', 'tipo', 'tipo_elemento']);
+    const rawType = getProperty(props, [
+      'dtipo_porpK', 'dtipo_porpk', 'tipo_portal_pk', 'tipo_portal', 'tipo_elemento', 'tipo'
+    ]);
     const type = normalizeLayerText(rawType || '');
-    const num = getProperty(props, ['Portal_label', 'portal_label', 'numero_portal', 'numero', 'num_portal', 'portal']);
-    const extension = getProperty(props, ['extension', 'ext']);
-    // The ICV model defines dtipo_porpK as an integer coded domain (Portal/Pk).
-    // Text labels can be filtered directly. Numeric codes are not guessed here:
-    // retain only records carrying a portal label/extension, or no type at all.
-    const explicitPk = /(^|\b)(pk|punto kilometrico)(\b|$)/.test(type);
+    const number = callejeroPortalNumber(props);
+    const extension = getProperty(props, ['extension', 'ext', 'letra', 'sufijo']);
+    const explicitPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type);
     const numericCode = /^\d+$/.test(type);
-    const hasPortalFields = Boolean(getProperty(props, ['Portal_label', 'portal_label']) || extension);
+    const hasPortalFields = Boolean(number || extension);
     if (explicitPk || (type && !numericCode && !/portal/.test(type))) continue;
     if (numericCode && !hasPortalFields) continue;
-    const id = normId(getProperty(props, ['id_vial', 'idvial']));
-    const name = getProperty(props, ['nombre', 'name', 'nom_via', 'nom_calle']);
-    const sameStreet = street && street.id && id && id === street.id;
-    const sameName = street && street.name && name && String(name).toLocaleLowerCase() === String(street.name).toLocaleLowerCase();
-    const number = num ? `${num}${extension && !String(num).includes(String(extension)) ? ` ${extension}` : ''}`.trim() : null;
-    portals.push({ feature, props, xy, id, name, number, distance: distance(userPoint, xy), sameStreet: Boolean(sameStreet || sameName) });
+
+    const id = callejeroVialId(props);
+    const nameValue = callejeroName(props);
+    const name = nameValue ? String(nameValue).trim() : '';
+    const sameStreet = Boolean(street && street.id && id && id === street.id);
+    const sameName = Boolean(street && street.name && name
+      && normalizeStreetForCompare(name) === normalizeStreetForCompare(street.name));
+    const formattedNumber = number
+      ? `${number}${extension && !String(number).includes(String(extension)) ? ` ${extension}` : ''}`.trim()
+      : null;
+    portals.push({
+      feature, props, xy, id, name, number: formattedNumber,
+      postalCode: getProperty(props, ['codigo_postal', 'cod_postal', 'codpostal', 'cpostal', 'postal_code', 'postcode', 'cp']) || '',
+      municipality: getProperty(props, ['municipio', 'municipi', 'nombre_municipio', 'nom_municipi', 'nom_municipio', 'municipality', 'nommun']) || '',
+      distance: distance(userPoint, xy),
+      sameStreet: Boolean(sameStreet || sameName),
+      isPortal: Boolean(formattedNumber || /portal/.test(type))
+    });
   }
   portals.sort((a, b) => Number(b.sameStreet) - Number(a.sameStreet) || a.distance - b.distance);
   return portals[0] || null;
@@ -1099,7 +1178,6 @@ const CATASTRO = {
   coordinatesByParcel: 'https://ovc.catastro.meh.es/OVCServWeb/OVCWcfCallejero/COVCCoordenadas.svc/json/Consulta_CPMRC',
   propertyByReference: 'https://ovc.catastro.meh.es/OVCServWeb/OVCWcfCallejero/COVCCallejero.svc/json/Consulta_DNPRC',
   parcelWfs: 'https://ovc.catastro.meh.es/INSPIRE/wfsCP.aspx',
-  addressWfs: 'https://ovc.catastro.meh.es/INSPIRE/wfsAD.aspx',
   buildingWfs: 'https://ovc.catastro.meh.es/INSPIRE/wfsBU.aspx',
   timeoutMs: 12000,
   wfsTimeoutMs: 16000,
@@ -1417,60 +1495,6 @@ function cadastralZoningCode(parcel) {
   }
 }
 
-function parseInspireAddressWfs(doc, userPoint) {
-  const allFeatures = Array.from(doc.getElementsByTagNameNS('*', '*'));
-  const byId = new Map();
-  for (const node of allFeatures) {
-    const id = xmlNodeId(node);
-    if (id) byId.set(id, node);
-  }
-  const addresses = xmlNodes(doc, 'Address');
-  const entries = addresses.map(node => {
-    const positionNode = xmlFirst(node, 'position') || node;
-    const rawPos = parseGmlPos(xmlText(positionNode, 'pos'));
-    const positionSrs = xmlAttribute(positionNode, 'srsName') || xmlAttribute(xmlFirst(positionNode, 'Point'), 'srsName');
-    // INSPIRE AD positions may be geographic (EPSG:4258/4326) or projected.
-    // Distances are compared with the GPS point in UTM metres, so reproject lon/lat first.
-    const pos = rawPos && Math.abs(rawPos.x) <= 180 && Math.abs(rawPos.y) <= 90
-      ? lonLatToUtm30(rawPos.x, rawPos.y) : (rawPos ? [rawPos.x, rawPos.y] : null);
-    const locator = xmlFirst(node, 'locator');
-    const number = locator ? xmlText(locator, 'designator') : '';
-    const specification = xmlText(node, 'specification');
-    const method = xmlText(node, 'method');
-    const components = xmlNodes(node, 'component').map(component => xmlAttribute(component, 'href').replace(/^#/, '')).filter(Boolean);
-    let streetName = '', postalCode = '', municipality = '', streetCode = '';
-    for (const id of components) {
-      const component = byId.get(id);
-      if (!component) continue;
-      const name = component.localName || component.nodeName.split(':').pop();
-      if (name === 'ThoroughfareName') {
-        streetName = xmlText(component, 'text') || streetName;
-        streetCode = xmlText(component, 'alternativeIdentifier') || streetCode;
-      }
-      if (name === 'PostalDescriptor') postalCode = xmlText(component, 'postCode') || postalCode;
-      if (name === 'AdminUnitName') municipality = xmlText(component, 'text') || municipality;
-    }
-    const distance = pos && userPoint ? Math.hypot(pos[0] - userPoint[0], pos[1] - userPoint[1]) : Infinity;
-    return {
-      streetName, number, postalCode, municipality, streetCode, specification, method,
-      dateAdded: xmlText(node, 'beginLifespanVersion'),
-      validFrom: xmlText(node, 'validFrom'),
-      position: rawPos,
-      positionUtm30: pos,
-      positionSrs,
-      distance: Number.isFinite(distance) ? distance : null,
-      id: xmlNodeId(node)
-    };
-  }).filter(item => item.streetName || item.number || item.position);
-  entries.sort((a, b) => {
-    const da = a.distance == null ? Infinity : a.distance;
-    const db = b.distance == null ? Infinity : b.distance;
-    const entranceBias = (a.specification === 'Entrance' ? -0.5 : 0) - (b.specification === 'Entrance' ? -0.5 : 0);
-    return da - db + entranceBias;
-  });
-  return entries;
-}
-
 function parseBuildingFeature(node, kind) {
   const dateNode = xmlFirst(node, 'dateOfConstruction');
   const geometry = gmlGeometrySummary(xmlFirst(node, 'geometry') || node);
@@ -1563,39 +1587,13 @@ function parseCadastralCoordinate(payload) {
   const coord = deepNode(payload, ['coord']) || payload;
   const pcNode = childNode(coord, 'pc') || deepNode(payload, ['pc']);
   const ref = cadastralReferenceFromNode(pcNode || coord);
-  const address = pathText(coord, ['ldt']) || deepText(payload, ['ldt']);
   const errorText = deepText(payload, ['des', 'error', 'err', 'mensaje']);
   const errorCount = Number(deepText(payload, ['cuerr']) || 0);
   return {
     reference: ref,
     parcelReference: ref ? ref.slice(0, 14) : '',
-    address,
     errorText,
     hasServiceErrors: Number.isFinite(errorCount) && errorCount > 0
-  };
-}
-
-function parseStructuredCadastralAddress(record) {
-  const dt = childNode(record, 'dt') || deepNode(record, ['dt']);
-  const locs = childNode(dt, 'locs') || deepNode(dt, ['locs']);
-  const urban = childNode(locs, 'lous') || deepNode(locs, ['lous']);
-  const urbanAddress = childNode(urban, 'lourb') || deepNode(urban, ['lourb']);
-  const dir = childNode(urbanAddress, 'dir') || deepNode(urbanAddress, ['dir']);
-  if (!dir) return null;
-  const type = pathText(dir, ['tv']);
-  const street = pathText(dir, ['nv']);
-  const firstNo = `${pathText(dir, ['pnp'])}${pathText(dir, ['plp'])}`;
-  const secondNo = `${pathText(dir, ['snp'])}${pathText(dir, ['slp'])}`;
-  const postal = pathText(urbanAddress, ['dp']) || pathText(urban, ['dp']);
-  const municipality = pathText(dt, ['nm']) || deepText(dt, ['nm']);
-  const province = pathText(dt, ['np']) || deepText(dt, ['np']);
-  const streetName = [type, street].filter(Boolean).join(' ').trim();
-  const number = firstNo || secondNo;
-  return {
-    streetType: type, streetName: street, number,
-    address: [streetName, number, postal, municipality, province].filter(Boolean).join(', '),
-    municipality, province, postalCode: postal,
-    isUrban: Boolean(street || firstNo || secondNo)
   };
 }
 
@@ -1605,7 +1603,6 @@ function parseDnpRecord(record, payload) {
   const ref = cadastralReferenceFromNode(refNode) || cadastralReferenceFromNode(record);
   const dt = childNode(record, 'dt') || deepNode(record, ['dt']);
   const debi = childNode(record, 'debi') || deepNode(record, ['debi']);
-  const address = parseStructuredCadastralAddress(record);
   const root = payload || record;
   const finca = childNode(root, 'finca') || deepNode(root, ['finca']);
   const dff = childNode(finca, 'dff') || deepNode(finca, ['dff']);
@@ -1627,7 +1624,6 @@ function parseDnpRecord(record, payload) {
     intensity: pathText(item, ['dspr', 'ip']) || deepText(item, ['ip']),
     surface: pathText(item, ['dspr', 'ssp']) || deepText(item, ['ssp'])
   })).filter(item => Object.values(item).some(Boolean));
-  const localUrban = pathNode(dt, ['locs', 'lous', 'lourb']);
   const localRural = pathNode(dt, ['locs', 'lors', 'lorus']) || pathNode(dt, ['locs', 'lous', 'lorus']);
   const locationRoot = localUrban || localRural || dt;
   const builtUse = pathText(debi, ['luso']) || deepText(debi, ['luso']);
@@ -1639,8 +1635,6 @@ function parseDnpRecord(record, payload) {
   return {
     reference: ref,
     type: pathText(idbi, ['cn']) || deepText(record, ['cn']),
-    address: address,
-    rawAddress: pathText(dt, ['ldt']) || deepText(dt, ['ldt']) || pathText(finca, ['ldt']),
     municipality: pathText(dt, ['nm']) || deepText(dt, ['nm']),
     province: pathText(dt, ['np']) || deepText(dt, ['np']),
     provinceCode: pathText(dt, ['loine', 'cp']) || deepText(dt, ['cp']),
@@ -1648,7 +1642,6 @@ function parseDnpRecord(record, payload) {
     builtUse, builtSurface, participation, age,
     estateType: pathText(finca, ['ltp']) || deepText(finca, ['ltp']),
     plotSurface, solarSurface,
-    postalCode: address ? address.postalCode : pathText(localUrban, ['dp']),
     ruralPolygon: pathText(localRural, ['cpp', 'cpo']),
     ruralParcel: pathText(localRural, ['cpp', 'cpa']),
     placeName: pathText(localRural, ['npa']),
@@ -1695,7 +1688,6 @@ async function queryCadastralParcel(position) {
   const detailRequest = fetchCatastroJson(CATASTRO.propertyByReference, { RefCat: ref14 }, 'Datos de la parcela');
   const centroidRequest = fetchCatastroJson(CATASTRO.coordinatesByParcel, { RefCat: ref14, SRS: 'EPSG:25830' }, 'Centroide catastral').catch(() => null);
   const cpBase = { service: 'wfs', version: '2', request: 'getfeature', refcat: ref14, srsname: 'EPSG::25830' };
-  const adBase = { service: 'wfs', version: '2', request: 'getfeature', REFCAT: ref14 };
   const buBase = { service: 'wfs', version: '2', request: 'getfeature', REFCAT: ref14, SRSNAME: 'EPSG::25830' };
   // STOREDQUERY_ID is the OGC WFS 2.0 parameter and appears in Catastro's
   // own INSPIRE GML links. Retry spelling aliases present in service PDFs only
@@ -1703,9 +1695,6 @@ async function queryCadastralParcel(position) {
   const parcelWfsRequest = optionalWfsQuery(CATASTRO.parcelWfs,
     { ...cpBase, STOREDQUERY_ID: 'GetParcel' }, 'Geometría de parcela INSPIRE', parseCadastralParcelWfs,
     [{ ...cpBase, STOREDQUERIE_ID: 'GetParcel' }]);
-  const addressWfsRequest = optionalWfsQuery(CATASTRO.addressWfs,
-    { ...adBase, STOREDQUERY_ID: 'GetADByRefCat' }, 'Direcciones INSPIRE', doc => parseInspireAddressWfs(doc, userPoint),
-    [{ ...adBase, StoredQuerie_id: 'GetADByRefCat' }]);
   const buildingWfsRequest = optionalWfsQuery(CATASTRO.buildingWfs,
     { ...buBase, STOREDQUERY_ID: 'GetBuildingByParcel' }, 'Edificios INSPIRE', doc => parseBuildingWfs(doc, ['Building'], 'Edificio'),
     [{ ...buBase, StoredQuerie_id: 'GetBuildingByParcel' }]);
@@ -1726,11 +1715,10 @@ async function queryCadastralParcel(position) {
         [{ ...zoningBase, STOREDQUERIE_ID: 'GetZoning' }])
     : Promise.resolve({ status: 'not-requested', items: null, error: '' });
 
-  const [dnpResult, centroidPayload, parcelWfs, addressWfs, buildingWfs, buildingPartWfs, otherConstructionWfs, zoningWfs] = await Promise.all([
+  const [dnpResult, centroidPayload, parcelWfs, buildingWfs, buildingPartWfs, otherConstructionWfs, zoningWfs] = await Promise.all([
     detailRequest.catch(error => ({ __error: error.message })),
     centroidRequest,
     parcelWfsRequest,
-    addressWfsRequest,
     buildingWfsRequest,
     buildingPartWfsRequest,
     otherConstructionWfsRequest,
@@ -1756,34 +1744,23 @@ async function queryCadastralParcel(position) {
     if (resolved.length) parsed.records = resolved;
   }
   const details = parsed.records || [];
-  const structuredAddress = details.map(record => record.address).find(item => item && item.isUrban) || null;
-  const addresses = addressWfs.items || [];
-  const nearestAddress = addresses.find(item => item.streetName) || null;
   const parcelGeometry = parcelWfs.status === 'ok' ? parcelWfs.items : null;
   const buildings = buildingWfs.items || [];
   const buildingParts = buildingPartWfs.items || [];
   const otherConstructions = otherConstructionWfs.items || [];
   const zoning = zoningWfs.status === 'ok' ? zoningWfs.items : null;
-  const wfsErrors = [parcelWfs, addressWfs, buildingWfs, buildingPartWfs, otherConstructionWfs, zoningWfs]
+  const wfsErrors = [parcelWfs, buildingWfs, buildingPartWfs, otherConstructionWfs, zoningWfs]
     .filter(result => result.status === 'error').map(result => result.error);
   const firstRecord = details[0] || null;
-  const anyPublicDetails = details.length || parcelGeometry || addresses.length || buildings.length || buildingParts.length || otherConstructions.length;
+  const anyPublicDetails = details.length || parcelGeometry || buildings.length || buildingParts.length || otherConstructions.length;
   return {
     status: anyPublicDetails ? 'found' : 'partial',
     reference: coordinateResult.reference,
     parcelReference: ref14,
-    // The RCCOOR response is the point-in-parcel result: preserve its LDT address
-    // separately so that it can never be confused with a nearby ICV street portal.
-    coordinateAddress: coordinateResult.address || '',
-    address: (structuredAddress && structuredAddress.address)
-      || coordinateResult.address
-      || (nearestAddress && [nearestAddress.streetName, nearestAddress.number, nearestAddress.postalCode, nearestAddress.municipality].filter(Boolean).join(', '))
-      || (firstRecord && firstRecord.rawAddress) || '',
-    structuredAddress,
-    nearestAddress,
-    addresses,
-    municipality: (structuredAddress && structuredAddress.municipality) || (firstRecord && firstRecord.municipality) || (nearestAddress && nearestAddress.municipality) || '',
-    province: (firstRecord && firstRecord.province) || (structuredAddress && structuredAddress.province) || '',
+    // DGC is used here for parcel/building information only. Urban street names
+    // and house numbers are resolved exclusively by the ICV Callejero WFS layers.
+    municipality: (firstRecord && firstRecord.municipality) || '',
+    province: (firstRecord && firstRecord.province) || '',
     provinceCode: (firstRecord && firstRecord.provinceCode) || '',
     municipalityCode: (firstRecord && firstRecord.municipalityCode) || '',
     centroid,
@@ -1796,8 +1773,8 @@ async function queryCadastralParcel(position) {
     candidateCount: parsed.candidates.length,
     wfsErrors,
     error: dnpResult && dnpResult.__error ? dnpResult.__error : '',
-    source: 'Dirección General del Catastro · REST y WFS INSPIRE CP, AD y BU',
-    note: 'Datos catastrales públicos no protegidos. La titularidad y el valor catastral protegido no se consultan.'
+    source: 'Dirección General del Catastro · REST y WFS INSPIRE CP y BU (solo parcelas y construcciones)',
+    note: 'Datos catastrales públicos de parcelas y construcciones. Las calles y los portales se obtienen exclusivamente del Callejero del ICV. No se consultan titulares ni valores protegidos.'
   };
 }
 
@@ -1807,113 +1784,21 @@ function normalizeStreetForCompare(value) {
     .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
 }
 
-function preferredCadastralUrbanAddress(cadastre) {
-  const candidates = (cadastre && Array.isArray(cadastre.addresses) ? cadastre.addresses : [])
-    .filter(item => item && item.streetName && Number.isFinite(item.distance) && item.distance <= 150);
-  const entrances = candidates.filter(item => /entrance|entrada/i.test(String(item.specification || ''))
-    && item.distance <= 75);
-  if (entrances.length) return entrances.sort((a, b) => a.distance - b.distance)[0];
-  if (candidates.length) return candidates.sort((a, b) => a.distance - b.distance)[0];
-  return null;
-}
-
 function prepareStreetForCadastralLookup(match) {
   if (!match || match.type !== 'street') return match;
-  // Never flash the ICV nearest-portal number while the point-in-parcel Catastro
-  // lookup is still running. That number is not an exact address for this GPS fix.
+  // Urban street names and portal numbers come directly from the ICV WFS
+  // Callejero layers. DGC parcel lookups must not overwrite those values.
   return {
     ...match,
-    number: null,
-    cadastralPending: true,
-    streetSource: 'Consultando Catastro a partir de las coordenadas GPS…',
-    cadastralStreetAddress: ''
+    cadastralPending: false,
+    streetSource: match.streetSource || 'Institut Cartogràfic Valencià · Callejero.Calles / Callejero.Portales'
   };
 }
 
 function enrichStreetFromCadastre(match, cadastre) {
-  if (!match) return match;
-  if (match.type === 'road') return match; // cadastral addresses never override an identified road.
-
-  const structured = cadastre && cadastre.structuredAddress && cadastre.structuredAddress.isUrban
-    ? cadastre.structuredAddress : null;
-  const inspireAddress = preferredCadastralUrbanAddress(cadastre);
-  // DNP is queried by the exact 14-character parcel reference returned by RCCOOR
-  // for the GPS coordinate. INSPIRE AD addresses are only secondary candidates
-  // and are already linked to that same parcel.
-  let address = null;
-  // Prefer the nearest georeferenced Catastro address/entrance linked to the
-  // exact parcel returned by the coordinate-in-parcel query. This is more
-  // position-specific than taking the first alphanumeric property record,
-  // which may represent another dwelling within a multi-portal parcel.
-  if (inspireAddress) {
-    address = {
-      streetName: inspireAddress.streetName,
-      number: inspireAddress.number || null,
-      address: [inspireAddress.streetName, inspireAddress.number, inspireAddress.postalCode, inspireAddress.municipality].filter(Boolean).join(', '),
-      municipality: inspireAddress.municipality || (cadastre && cadastre.municipality) || '',
-      postalCode: inspireAddress.postalCode || '',
-      isUrban: true,
-      specification: inspireAddress.specification,
-      distance: inspireAddress.distance,
-      source: /entrance|entrada/i.test(String(inspireAddress.specification || ''))
-        ? 'Catastro INSPIRE · acceso georreferenciado de la parcela localizada por coordenadas'
-        : 'Catastro INSPIRE · dirección georreferenciada asociada a la parcela localizada por coordenadas'
-    };
-  } else if (structured) {
-    address = {
-      ...structured,
-      streetName: [structured.streetType, structured.streetName].filter(Boolean).join(' ').trim(),
-      address: structured.address || [structured.streetType, structured.streetName, structured.number, structured.postalCode, structured.municipality].filter(Boolean).join(', '),
-      source: 'Catastro · dirección alfanumérica del inmueble de la parcela localizada por coordenadas',
-      isUrban: true
-    };
-  }
-
-  if (match.type === 'street') {
-    if (!address || !address.isUrban) {
-      const catastroStatus = cadastre && cadastre.status;
-      return {
-        ...match,
-        number: null,
-        cadastralPending: false,
-        municipality: (cadastre && cadastre.municipality) || match.municipality || '',
-        streetSource: catastroStatus === 'error'
-          ? 'Catastro no disponible; no se utiliza el portal aproximado del ICV'
-          : 'Catastro no ha publicado un número para la parcela de estas coordenadas',
-        cadastralStreetAddress: cadastre && cadastre.coordinateAddress ? cadastre.coordinateAddress : ''
-      };
-    }
-    return {
-      ...match,
-      streetName: address.streetName || match.streetName,
-      number: address.number || null,
-      cadastralPending: false,
-      municipality: address.municipality || (cadastre && cadastre.municipality) || '',
-      postalCode: address.postalCode || '',
-      streetSource: address.source,
-      cadastralStreetAddress: address.address || (cadastre && cadastre.coordinateAddress) || '',
-      cadastralAddressSpecification: address.specification || 'Dirección del inmueble/parcela localizada por coordenadas'
-    };
-  }
-
-  // If the ICV did not classify the point as a street but the exact Catastro
-  // parcel carries an urban address, promote it to a street result.
-  if (!address || !address.isUrban || !['not-found', 'path'].includes(match.type)) return match;
-  const addressDistance = Number.isFinite(address.distance) ? address.distance : null;
-  const isCloseEntrance = /entrance|entrada/i.test(String(address.specification || ''))
-    && addressDistance !== null && addressDistance <= 35;
-  const canUseDnpParcelAddress = Boolean(structured && structured.isUrban);
-  if (!isCloseEntrance && !canUseDnpParcelAddress) return match;
-  return {
-    ...match,
-    type: 'street', streetName: address.streetName || 'Vía urbana identificada por Catastro',
-    number: address.number || null, portalDistance: null, streetDistance: null,
-    municipality: address.municipality || (cadastre && cadastre.municipality) || '',
-    postalCode: address.postalCode || '',
-    cadastralPending: false,
-    streetSource: address.source || 'Catastro · dirección de parcela urbana',
-    cadastralStreetAddress: address.address || (cadastre && cadastre.coordinateAddress) || ''
-  };
+  // DGC remains available for the independent parcel-information card and
+  // parcel map link, but it does not identify urban streets or portal numbers.
+  return match;
 }
 
 function createDetailRow(label, value) {
@@ -1933,12 +1818,11 @@ function displayCadastral(info) {
   const units = $('cadastralUnits');
   const subparcels = $('cadastralSubparcels');
   const geometryList = $('cadastralGeometry');
-  const addressesList = $('cadastralAddresses');
   const buildingsList = $('cadastralBuildings');
   const partsList = $('cadastralBuildingParts');
   const otherList = $('cadastralOtherConstructions');
-  [facts, units, subparcels, geometryList, addressesList, buildingsList, partsList, otherList].forEach(node => node && node.replaceChildren());
-  ['cadastralUnitsWrap','cadastralSubparcelsWrap','cadastralGeometryWrap','cadastralAddressesWrap','cadastralBuildingsWrap','cadastralBuildingPartsWrap','cadastralOtherConstructionsWrap'].forEach(id => { if ($(id)) $(id).hidden = true; });
+  [facts, units, subparcels, geometryList, buildingsList, partsList, otherList].forEach(node => node && node.replaceChildren());
+  ['cadastralUnitsWrap','cadastralSubparcelsWrap','cadastralGeometryWrap','cadastralBuildingsWrap','cadastralBuildingPartsWrap','cadastralOtherConstructionsWrap'].forEach(id => { if ($(id)) $(id).hidden = true; });
   $('cadastralWfsNotes').hidden = true;
   $('cadastralWfsNotes').textContent = '';
   card.hidden = false;
@@ -1974,8 +1858,7 @@ function displayCadastral(info) {
   const first = records[0] || {};
   const parcel = info.parcelGeometry || null;
   const addRows = [
-    ['Dirección catastral', info.address || first.rawAddress],
-    ['Municipio', info.municipality || first.municipality],
+    ['Municipio de la parcela (Catastro)', info.municipality || first.municipality],
     ['Provincia', info.province || first.province],
     ['Naturaleza del inmueble', first.type === 'UR' ? 'Urbana' : first.type === 'RU' ? 'Rústica' : first.type],
     ['Número / etiqueta de parcela', parcel && parcel.label],
@@ -2003,7 +1886,6 @@ function displayCadastral(info) {
     ['Antigüedad', first.age],
     ['Coeficiente de participación', first.participation],
     ['Tipo de finca', first.estateType],
-    ['Código postal', (info.nearestAddress && info.nearestAddress.postalCode) || first.postalCode || (first.address && first.address.postalCode)],
     ['Polígono', first.ruralPolygon],
     ['Parcela rústica', first.ruralParcel],
     ['Paraje', first.placeName]
@@ -2042,16 +1924,6 @@ function displayCadastral(info) {
       parcel.zoningUrl ? 'La parcela está vinculada a una manzana urbana o polígono rústico (zoning INSPIRE).' : ''
     ].filter(Boolean);
     geometryFacts.forEach(text => { const li = document.createElement('li'); li.textContent = text; geometryList.appendChild(li); });
-  }
-
-  const addresses = info.addresses || [];
-  if (addresses.length) {
-    $('cadastralAddressesWrap').hidden = false;
-    addresses.slice(0, 8).forEach((address, index) => {
-      const li = document.createElement('li');
-      li.textContent = `${index === 0 ? 'Dirección más próxima: ' : ''}${[address.streetName, address.number, address.postalCode, address.municipality].filter(Boolean).join(', ')} · ${address.specification || 'posición catastral'}${address.streetCode ? ` · código de vía ${address.streetCode}` : ''}${address.method ? ` · método ${address.method}` : ''}${address.position ? ` · UTM ${address.position.x.toFixed(2)}, ${address.position.y.toFixed(2)}` : ''}${address.positionSrs ? ` · ${address.positionSrs}` : ''}${address.dateAdded ? ` · alta ${address.dateAdded.slice(0,10)}` : ''}`;
-      addressesList.appendChild(li);
-    });
   }
 
   const buildingItems = info.buildings || [];
@@ -2148,8 +2020,7 @@ function cadastralLines(info) {
   if (info.status === 'not-found' || info.status === 'error') return [`Estado catastral: ${info.message || 'No disponible'}`];
   const lines = [
     `Referencia catastral de parcela: ${info.parcelReference || info.reference || 'No disponible'}`,
-    `Dirección catastral: ${info.address || 'No disponible'}`,
-    `Municipio: ${info.municipality || 'No disponible'}`,
+    `Municipio de la parcela (Catastro): ${info.municipality || 'No disponible'}`,
     `Provincia: ${info.province || 'No disponible'}`
   ];
   if (info.centroid) lines.push(`Centroide catastral: ${info.centroid.x}, ${info.centroid.y} (${info.centroid.srs})`);
@@ -2179,9 +2050,6 @@ function cadastralLines(info) {
     if (info.zoning.geometry) lines.push(`Geometría de zona: ${info.zoning.geometry.vertices} vértices, ${info.zoning.geometry.rings} anillos, ${info.zoning.geometry.surfaces} superficies`);
     if (info.zoning.bbox) lines.push(`Envolvente UTM de zona: ${info.zoning.bbox.minX.toFixed(2)}, ${info.zoning.bbox.minY.toFixed(2)} – ${info.zoning.bbox.maxX.toFixed(2)}, ${info.zoning.bbox.maxY.toFixed(2)}`);
   }
-  (info.addresses || []).slice(0, 8).forEach((address, index) => {
-    lines.push(`Dirección catastral ${index + 1}: ${[address.streetName, address.number, address.postalCode, address.municipality].filter(Boolean).join(', ')} · ${address.specification || 'posición catastral'}${address.streetCode ? ` · código de vía ${address.streetCode}` : ''}${address.method ? ` · método ${address.method}` : ''}${address.position ? ` · UTM ${address.position.x.toFixed(2)}, ${address.position.y.toFixed(2)}` : ''}${address.positionSrs ? ` · ${address.positionSrs}` : ''}${address.dateAdded ? ` · alta ${address.dateAdded}` : ''}`);
-  });
   (info.buildings || []).forEach((building, index) => {
     lines.push(`Edificio ${index + 1}${building.reference ? ` (${building.reference})` : ''}: ${[
       building.currentUse ? `uso ${building.currentUse}` : '',
@@ -2253,7 +2121,9 @@ async function runLookup(position, strictAccuracy) {
     state.cadastre = cadastral;
     updateCadastreMapStatus(cadastral);
     state.match = enrichStreetFromCadastre(state.match, cadastral);
-    if (cadastral && cadastral.municipality) state.match.municipality = state.match.municipality || cadastral.municipality;
+    if (state.match && state.match.type !== 'street' && cadastral && cadastral.municipality) {
+      state.match.municipality = state.match.municipality || cadastral.municipality;
+    }
     state.match.cadastre = cadastral;
     displayCadastral(cadastral);
     displayMatch(state.match);
@@ -2322,16 +2192,16 @@ async function lookupLocation(position, strictAccuracy) {
   const portal = nearestPortal(portalFeatures, street, userPoint);
   const streetLineName = street && street.name ? String(street.name).trim() : '';
   const streetDistance = street ? street.projection.distance : null;
-  // If no named Callejero axis was returned, a nearby official portal can
-  // identify the street. Prefer a portal if it is closer than a mismatched edge.
-  const portalIsCloserThanStreetAxis = Boolean(portal && streetDistance !== null && portal.distance < streetDistance);
-  const portalUsable = Boolean(portal && portal.distance <= CONFIG.portalSnapLimitMeters
-    && (portal.sameStreet || !streetLineName || portal.distance <= 18 || portalIsCloserThanStreetAxis));
+  // The ICV street-axis layer owns the street name. A portal number is accepted
+  // only when the portal can be linked to that same street by an explicit vial ID
+  // or by the same normalized street name; proximity alone never assigns a number
+  // from a crossing or parallel street.
+  const portalLimit = Math.min(45, Math.max(12, (Number(accuracy) || 5) * 1.25 + 8));
   const streetUsable = Boolean(street && streetDistance <= CONFIG.streetSnapLimitMeters);
-  const preferPortalName = Boolean(portalUsable && portal && portal.name
-    && (!streetLineName || (!portal.sameStreet && portalIsCloserThanStreetAxis)));
-  const streetName = preferPortalName ? portal.name
-    : streetLineName || (portalUsable && portal && portal.name) || (portal && portal.name) || '';
+  const portalHasStreetLink = Boolean(portal && portal.sameStreet);
+  const portalUsable = Boolean(portal && portal.isPortal && portal.number
+    && portal.distance <= portalLimit && portalHasStreetLink);
+  const streetName = streetLineName || (portalUsable && portal.name) || '';
   const catalogUrbanDistance = catalogUrban ? catalogUrban.projection.distance : null;
   const catalogUrbanUsable = Boolean(catalogUrban && catalogUrbanDistance <= CONFIG.streetSnapLimitMeters);
   const streetEvidenceDistances = [
@@ -2370,27 +2240,41 @@ async function lookupLocation(position, strictAccuracy) {
 
   if (streetUsable || portalUsable) {
     return {
-      type: 'street', streetName: streetName || 'Callejero Digital Normalizado',
-      number: null,
+      type: 'street', streetName: streetName || 'Vía sin nombre publicado en Callejero.Calles',
+      number: portalUsable && portal ? portal.number : null,
+      municipality: (street && extractCallejeroAttributes(street, portal).municipality) || (portalUsable && portal && portal.municipality) || '',
+      postalCode: (street && extractCallejeroAttributes(street, portal).postalCode) || (portalUsable && portal && portal.postalCode) || '',
+      streetCode: extractCallejeroAttributes(street, portal).streetCode,
+      viarioAttributes: extractCallejeroAttributes(street, portal),
       portalDistance: null,
-      streetDistance, accuracy, strictAccuracy, position,
-      streetSource: 'Callejero Digital Normalizado · nombre de vía; número pendiente de contraste catastral',
-      sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length }
+      streetDistance: null, accuracy, strictAccuracy, position,
+      streetSource: portalUsable
+        ? 'ICV · Transportes / Infraestructuras / Viarias / Callejero · nombre: Callejero.Calles; portal: Callejero.Portales'
+        : 'ICV · Transportes / Infraestructuras / Viarias / Callejero · nombre: Callejero.Calles; sin portal vinculado y próximo en Callejero.Portales',
+      sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length },
+      portalFeatureId: portalUsable && portal ? (portal.feature.id || portal.feature.fid || '') : ''
     };
   }
 
   // The Catalog's explicit Camino-Vial urbano / Urbano classes are addresses,
   // not caminos. Keep that category as street even if a portal was not returned.
   if (catalogUrbanUsable) {
-    const urbanName = getProperty(catalogUrban.props, [
-      'nombre', 'name', 'nom_via', 'nom_calle', 'denominacion', 'denominació'
-    ]);
+    // The road catalogue may confirm that the segment is urban, but it is not
+    // used as an address source. Keep the street category while making clear
+    // that the ICV Callejero did not return a usable street-axis/portal record.
     return {
-      type: 'street', streetName: urbanName ? String(urbanName) : 'Vía urbana sin nombre publicado', number: null,
-      portalDistance: null, streetDistance: catalogUrbanDistance,
-      viarioAttributes: extractViarioAttributes(catalogUrban.props, 'street'),
+      type: 'street',
+      streetName: 'Vía urbana sin nombre publicado en Callejero.Calles',
+      number: null,
+      municipality: '',
+      postalCode: '',
+      streetCode: '',
+      portalDistance: null,
+      streetDistance: null,
+      catalogUrbanFallback: true,
+      viarioAttributes: { municipality: '', municipalityCode: '', vialType: 'Calle urbana' },
       accuracy, strictAccuracy, position,
-      streetSource: 'Catálogo del Sistema Viario · tramo clasificado como urbano',
+      streetSource: 'Callejero del ICV sin coincidencia utilizable; el Catálogo del Sistema Viario solo confirma la clasificación urbana, no se usa para nombre ni portal',
       sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length }
     };
   }
@@ -2492,14 +2376,14 @@ function displayMatch(match) {
   } else if (match.type === 'street') {
     $('roadCodeRow').hidden = true;
     $('streetName').textContent = match.streetName;
-    $('streetNumber').textContent = match.cadastralPending ? 'Consultando Catastro…' : (match.number || 'No identificado por Catastro');
-    $('streetMethod').textContent = match.streetSource || 'Catastro · dirección catastral';
+    $('streetNumber').textContent = match.number || 'No identificado en Callejero.Portales';
+    $('streetMethod').textContent = match.streetSource || 'Institut Cartogràfic Valencià · WFS 0901_Viarias · Callejero';
     renderViarioDetails('streetViarioDetails', match, match.viarioAttributes && match.viarioAttributes.vialType ? match.viarioAttributes.vialType : 'Calle urbana');
-    $('resultNote').textContent = match.cadastralPending
-      ? 'Se está consultando la parcela que contiene las coordenadas GPS. No se muestra el portal aproximado del Callejero del ICV.'
+    $('resultNote').textContent = match.catalogUrbanFallback
+      ? 'El Catálogo del Sistema Viario confirma un tramo urbano, pero el WFS Callejero.Calles / Callejero.Portales no ha devuelto una dirección utilizable. No se inventa un nombre ni un número de portal.'
       : match.number
-        ? 'El nombre y el número proceden de la dirección catastral de la parcela identificada por coordenadas. El portal del Callejero del ICV no se utiliza como sustituto.'
-        : 'Se ha identificado la calle, pero Catastro no ha confirmado un número para la parcela de estas coordenadas. No se muestra el portal más próximo del Callejero del ICV.';
+        ? 'Nombre de vía y número de portal obtenidos exclusivamente del WFS oficial del ICV: Callejero.Calles y Callejero.Portales. No se consulta el servicio de direcciones de la Dirección General del Catastro.'
+        : 'La vía se identifica mediante Callejero.Calles. No se ha encontrado un portal vinculado a esta misma vía y suficientemente próximo en Callejero.Portales; no se sustituye por un número de otra calle ni por una dirección de Catastro.';
   } else if (match.type === 'path') {
     $('roadCodeRow').hidden = true;
     $('pathName').textContent = match.pathName || (match.pathInfo && match.pathInfo.name) || 'Camino sin nombre publicado';
@@ -2510,9 +2394,6 @@ function displayMatch(match) {
     $('resultNote').textContent = match.note;
   }
 
-  if (match.type === 'street' && match.cadastralStreetAddress) {
-    $('resultNote').textContent += ` Dirección catastral utilizada: ${match.cadastralStreetAddress}.`;
-  }
   if (!match.strictAccuracy) {
     $('resultNote').textContent = `BAJA PRECISIÓN ACEPTADA: Android comunicó ± ${match.accuracy.toFixed(1)} metros, por encima del umbral estricto de 5 metros. La posición se ha utilizado porque has pulsado «Aceptar de todos modos». La búsqueda GPS continúa activa hasta conseguir una lectura mejor. ${$('resultNote').textContent}`;
     $('resultNote').classList.remove('good');
@@ -2524,7 +2405,7 @@ function displayMatch(match) {
 function viarioTextLines(match) {
   if (!match || !['road', 'path', 'street'].includes(match.type)) return [];
   const info = match.viarioAttributes || {};
-  const municipality = info.municipality || match.municipality || (state.cadastre && state.cadastre.municipality) || '';
+  const municipality = info.municipality || match.municipality || (match.type === 'street' ? '' : (state.cadastre && state.cadastre.municipality)) || '';
   const municipalityCode = info.municipalityCode || '';
   const fallbackType = match.type === 'road' ? 'Carretera' : match.type === 'path' ? 'Camino' : 'Calle urbana';
   const notPublished = 'No publicado en la capa consultada';
@@ -2554,7 +2435,7 @@ function resultAsText() {
     const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (interpolado)` : match.nearestPk ? `PK ${match.nearestPk.numberRaw} (hito más próximo)` : 'No disponible';
     details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}`;
   } else if (match.type === 'street') {
-    details = `\nCalle: ${match.streetName}\nFuente: ${match.streetSource || 'Catastro'}\nNúmero: ${match.number || 'No identificado por Catastro'}\nDirección catastral: ${match.cadastralStreetAddress || 'No disponible'} `;
+    details = `\nCalle: ${match.streetName}\nFuente: ${match.streetSource || 'ICV · Callejero.Calles'}\nNúmero de portal ICV: ${match.number || 'No identificado en Callejero.Portales'}${match.postalCode ? `\nCódigo postal ICV: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
   } else if (match.type === 'path') {
     details = `\nCamino: ${match.pathName || (match.pathInfo && match.pathInfo.name) || 'Sin nombre publicado'}\nCapa: ${(match.pathInfo && (match.pathInfo.layerTitle || match.pathInfo.layerName)) || match.pathSource || 'Caminos'}`;
   } else {
@@ -2562,7 +2443,7 @@ function resultAsText() {
   }
   const viario = viarioTextLines(match).length ? `\n${viarioTextLines(match).join('\n')}` : '';
   const cadastreText = cadastralLines(state.cadastre).length
-    ? `\n\nINFORMACIÓN CATASTRAL · DIRECCIÓN GENERAL DEL CATASTRO\n${cadastralLines(state.cadastre).join('\n')}`
+    ? `\n\nINFORMACIÓN PARCELARIA · DIRECCIÓN GENERAL DEL CATASTRO\n${cadastralLines(state.cadastre).join('\n')}`
     : '';
   return `${coords}${details}${viario}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · IGN/CNIG.`;
 }
@@ -2592,11 +2473,12 @@ function reportSections() {
     );
   } else if (match.type === 'street') {
     sections.push(
-      { type: 'heading', text: 'CALLE · DIRECCIÓN CATASTRAL' },
+      { type: 'heading', text: 'CALLE · CALLEJERO DIGITAL NORMALIZADO DEL ICV' },
       { type: 'row', text: `Calle: ${match.streetName}` },
-      { type: 'row', text: `Fuente: ${match.streetSource || 'Catastro'}` },
-      { type: 'row', text: `Número de portal: ${match.number || 'No identificado por Catastro'}` },
-      { type: 'row', text: `Dirección catastral: ${match.cadastralStreetAddress || 'No disponible'}` }
+      { type: 'row', text: `Fuente: ${match.streetSource || 'ICV · Callejero.Calles'}` },
+      { type: 'row', text: `Número de portal ICV: ${match.number || 'No identificado en Callejero.Portales'}` },
+      ...(match.postalCode ? [{ type: 'row', text: `Código postal ICV: ${match.postalCode}` }] : []),
+      ...(match.streetCode ? [{ type: 'row', text: `Código de vía ICV: ${match.streetCode}` }] : [])
     );
   } else if (match.type === 'path') {
     const pathInfo = match.pathInfo || {};
@@ -2611,7 +2493,7 @@ function reportSections() {
   viarioTextLines(match).forEach(line => sections.push({ type: 'row', text: line }));
   const cadastreRows = cadastralLines(state.cadastre);
   if (cadastreRows.length) {
-    sections.push({ type: 'heading', text: 'INFORMACIÓN CATASTRAL · DIRECCIÓN GENERAL DEL CATASTRO' });
+    sections.push({ type: 'heading', text: 'INFORMACIÓN PARCELARIA · DIRECCIÓN GENERAL DEL CATASTRO' });
     cadastreRows.forEach(line => sections.push({ type: 'row', text: line }));
   }
   if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a 5 m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
