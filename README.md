@@ -1,4 +1,4 @@
-# Localizador CV · PWA · Versión 8
+# Localizador CV · PWA · Versión 10
 
 Aplicación web progresiva orientada a Android (incluido Xiaomi 17T) para obtener coordenadas WGS84 y consultar las capas oficiales del Institut Cartogràfic Valencià.
 
@@ -122,3 +122,14 @@ Android puede conservar en el lanzador el icono de la instalación previa. Despu
 - Service worker V9 precarga todos los nuevos recursos, elimina las cachés antiguas propias y solicita actualización sin reutilizar la caché HTTP.
 
 Para publicar: subir todo el contenido de esta carpeta a la raíz del repositorio GitHub Pages, sustituyendo los ficheros existentes y conservando la carpeta `icons`. Después, quitar la PWA antigua del lanzador e instalarla de nuevo desde Chrome.
+
+
+## Corrección V10: icono del acceso directo Android
+
+- El mismo PNG del escudo se utiliza ahora dentro de la aplicación, como favicon y como icono de instalación PWA.
+- Los iconos de instalación se publican en la raíz del repositorio (`localizador-cv-icon-192-v10.png`, `localizador-cv-icon-512-v10.png` y variantes maskable), evitando depender de rutas dentro de `icons/`.
+- `index.html` enlaza de forma explícita los favicons PNG, ICO y Apple Touch Icon, y usa `manifest.json?v=10`.
+- El manifiesto declara iconos `any` y `maskable` de 192 y 512 píxeles con rutas verificadas.
+- El service worker V10 precarga primero los recursos esenciales y trata los iconos como recursos opcionales, de modo que un fallo al descargar un icono no impide instalar el service worker.
+
+Para que Android recoja el icono nuevo, sustituye todos los archivos de la raíz del repositorio, desinstala el acceso directo/aplicación antiguo y vuelve a abrir la URL de GitHub Pages. En Chrome, usa preferentemente **Instalar aplicación**; si solo se ofrece **Añadir a pantalla de inicio**, el favicon PNG de 192 píxeles también está enlazado explícitamente.

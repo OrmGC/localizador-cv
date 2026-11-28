@@ -1,28 +1,40 @@
-const CACHE_NAME = 'localizador-cv-shell-v9';
-const APP_SHELL = [
+const CACHE_NAME = 'localizador-cv-shell-v10';
+const CORE_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
-  './manifest.webmanifest?v=9',
-  './favicon-v9.ico',
-  './icons/escudo-localizador-cv-48-v9.png',
-  './icons/escudo-localizador-cv-180-v9.png',
-  './icons/escudo-localizador-cv-192-v9.png',
-  './icons/escudo-localizador-cv-512-v9.png',
-  './icons/escudo-localizador-cv-maskable-192-v9.png',
-  './icons/escudo-localizador-cv-maskable-512-v9.png'
+  './manifest.json?v=10',
+  './manifest.webmanifest?v=10',
+  './favicon.ico',
+  './favicon-v10.ico'
+];
+const ICON_ASSETS = [
+  './localizador-cv-icon-32-v10.png',
+  './localizador-cv-icon-48-v10.png',
+  './localizador-cv-icon-180-v10.png',
+  './localizador-cv-icon-192-v10.png',
+  './localizador-cv-icon-512-v10.png',
+  './localizador-cv-icon-maskable-192-v10.png',
+  './localizador-cv-icon-maskable-512-v10.png'
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL)));
-  self.skipWaiting();
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.addAll(CORE_ASSETS);
+    // Missing optional icons must never prevent the application shell from installing.
+    await Promise.all(ICON_ASSETS.map(path => cache.add(path).catch(() => undefined)));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter(key => key.startsWith('localizador-cv-shell-') && key !== CACHE_NAME).map(key => caches.delete(key)));
+    await Promise.all(keys
+      .filter(key => key.startsWith('localizador-cv-shell-') && key !== CACHE_NAME)
+      .map(key => caches.delete(key)));
     await self.clients.claim();
   })());
 });
@@ -31,11 +43,14 @@ self.addEventListener('fetch', event => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
-  event.respondWith(caches.match(request).then(cached => cached || fetch(request).then(response => {
-    if (response.ok && (url.pathname.endsWith('.html') || url.pathname.endsWith('.css') || url.pathname.endsWith('.js') || url.pathname.endsWith('.webmanifest') || url.pathname.endsWith('.json') || url.pathname.endsWith('.png') || url.pathname.endsWith('.ico'))) {
+  event.respondWith((async () => {
+    const cached = await caches.match(request);
+    if (cached) return cached;
+    const response = await fetch(request);
+    if (response.ok && /\.(html|css|js|webmanifest|json|png|ico)$/.test(url.pathname)) {
       const copy = response.clone();
-      caches.open(CACHE_NAME).then(cache => cache.put(request, copy));
+      caches.open(CACHE_NAME).then(cache => cache.put(request, copy)).catch(() => {});
     }
     return response;
-  })));
+  })());
 });
