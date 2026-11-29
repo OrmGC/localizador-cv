@@ -1,14 +1,24 @@
-# Localizador CV V28
+# Localizador CV V29
 
-## Cambios de esta versión
-- Eliminado de la pantalla principal el bloque «Fuentes cartográficas oficiales».
-- La consulta de portales utiliza un área de búsqueda más reducida y un límite de entidades mayor para evitar que una respuesta extensa deje fuera los portales próximos.
-- El número solo se acepta cuando el registro puede identificarse como portal y su `id_vial` coincide exactamente con el `id_vial` del eje de calle detectado. No se asigna por proximidad ni por coincidencia de nombre.
-- En el modelo del ICV, `Callejero.Portales` contiene portales y puntos kilométricos en la misma estructura. Como el documento consultado no publica los códigos numéricos del dominio `dtipo_porpk`, un registro con tipo numérico solo se acepta si también incluye el atributo específico `Portal_label`. No se interpreta `numero` por sí solo como número de portal.
-- Si el servicio no ofrece un portal verificable para ese vial, se mantiene «No identificado»; no se inventa ni se toma un número de otra calle.
+## Cambios
+- Se mantiene GVA/ICV como fuente para identificar el tipo y nombre del vial (carretera, camino o calle).
+- Para calles, se añade CartoCiudad (IGN/CNIG) `reverseGeocode` como fuente principal del número de portal. Se acepta solo una respuesta `type=portal`, con número, coordenadas válidas y coincidencia normalizada del nombre de la calle.
+- Se calcula la distancia GPS-portal con Haversine y se rechazan resultados fuera de un umbral de 30–60 m según la precisión comunicada por Android. Aunque CartoCiudad puede buscar en un radio de 350 m, no se acepta sin filtro el portal más próximo.
+- Si CartoCiudad devuelve referencia catastral, se consulta el WFS INSPIRE de direcciones (AD) mediante `GetADByRefcat` para intentar contrastar la calle y el número. La comprobación se muestra como confirmada, no confirmada o no disponible. El número CartoCiudad no se oculta si el WFS no está accesible, pero la falta de contraste queda indicada.
+- Se mantiene el resto de la lógica GVA/ICV, GPS, selección de precisión, captura, visor GVA y clasificación de carreteras/caminos/calles.
+- Service worker y recursos versionados a V29.
+
+## Servicios oficiales utilizados
+- CartoCiudad Geocoder: https://www.cartociudad.es/web/portal/directorio-de-servicios/geoprocesamiento
+- Documentación de servicios CartoCiudad: https://www.idee.es/resources/documentos/Cartociudad/CartoCiudad_ServiciosWeb.pdf
+- Catastro INSPIRE AD: https://www.catastro.hacienda.gob.es/webinspire/documentos/inspire-ad-WFS.pdf
+- Portal de servicios INSPIRE: https://www.catastro.hacienda.gob.es/webinspire/
+
+## Limitaciones
+- CartoCiudad documenta que `reverseGeocode` devuelve la dirección más próxima dentro de un radio de hasta 350 m. V29 aplica un umbral propio más estricto y verifica el nombre de la calle para reducir falsos positivos; aun así, no garantiza el portal físico exacto si el punto GPS está desplazado o la cartografía no tiene el acceso representado.
+- La petición directa desde navegador depende de que los servicios permitan CORS y estén disponibles. Si el navegador bloquea la petición, se mostrará el aviso y se conservará el resultado de calle GVA/ICV.
+- La consulta WFS AD de Catastro es una comprobación secundaria por referencia catastral, no sustituye la geometría del portal ni acredita el acceso físico al edificio.
+- No se ha podido probar la conexión en vivo desde este entorno por limitaciones DNS/red. Hay que validar en GitHub Pages y en la zona de prueba.
 
 ## Instalación
-Descomprime el ZIP raíz y sube todos sus archivos directamente a la raíz del repositorio GitHub Pages, sustituyendo los anteriores. El service worker cambia a V28 para renovar la caché.
-
-## Importante sobre la verificación
-La estructura de atributos se ha contrastado con el modelo publicado por el ICV y la descripción oficial del Callejero Digital Normalizado. No se ha podido probar desde este entorno una consulta real del WFS desde el dominio GitHub Pages ni con la ubicación física del dispositivo. Si continúa sin aparecer un número, hará falta revisar una respuesta real de `Callejero.Portales` y `Callejero.Calles` del lugar de prueba; el número solo se mostrará cuando exista vínculo inequívoco por `id_vial`.
+Descomprime el ZIP raíz y sube todo su contenido a la raíz del repositorio GitHub Pages, sustituyendo los archivos anteriores. La caché del service worker cambia a V29.

@@ -2022,6 +2022,67 @@ function normalizeStreetForCompare(value) {
     .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
 }
 
+async function queryCartoCiudadPortal(lon, lat, streetName, accuracy) {
+  const url = new URL('https://www.cartociudad.es/geocoder/api/geocoder/reverseGeocode');
+  url.searchParams.set('lon', String(lon));
+  url.searchParams.set('lat', String(lat));
+  const response = await fetch(url.toString(), { headers: { Accept: 'application/json' }, cache: 'no-store' });
+  if (!response.ok) throw new Error(`CartoCiudad HTTP ${response.status}`);
+  const data = await response.json();
+  const item = Array.isArray(data) ? data[0] : data;
+  if (!item || String(item.type || '').toLowerCase() !== 'portal' || item.portalNumber === null || item.portalNumber === undefined || item.noNumber) return null;
+  const portalLat = Number(item.lat);
+  const portalLon = Number(item.lng);
+  if (!Number.isFinite(portalLat) || !Number.isFinite(portalLon)) return null;
+  const d = haversineMeters(lat, lon, portalLat, portalLon);
+  // CartoCiudad puede devolver el portal más próximo dentro de 350 m. Para
+  // no confundirlo con una dirección exacta, aplicamos un límite estricto.
+  const maxDistance = Math.min(60, Math.max(30, (Number(accuracy) || 5) * 2 + 15));
+  if (d > maxDistance) return null;
+  if (streetName && normalizeStreetForCompare(item.address) !== normalizeStreetForCompare(streetName)) return null;
+  return {
+    number: `${item.portalNumber}${item.extension ? ` ${item.extension}` : ''}`.trim(),
+    streetName: item.address || '', municipality: item.muni || '', postalCode: item.postalCode || '',
+    lat: portalLat, lon: portalLon, distance: d, reference: item.refCatastral || '',
+    source: 'CartoCiudad · IGN/CNIG · reverseGeocode', id: item.id || ''
+  };
+}
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const rad = value => value * Math.PI / 180;
+  const dLat = rad(lat2 - lat1), dLon = rad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+async function checkCatastroAddress(portal) {
+  if (!portal || !portal.reference) return { status: 'unavailable', note: 'CartoCiudad no ha devuelto referencia catastral para contrastar.' };
+  const url = new URL('https://ovc.catastro.meh.es/INSPIRE/wfsAD.aspx');
+  url.searchParams.set('service', 'WFS');
+  url.searchParams.set('version', '2.0.0');
+  url.searchParams.set('request', 'GetFeature');
+  url.searchParams.set('STOREDQUERY_ID', 'GetADByRefcat');
+  url.searchParams.set('refcat', portal.reference);
+  url.searchParams.set('srsName', 'EPSG::25830');
+  try {
+    const response = await fetch(url.toString(), { cache: 'no-store' });
+    if (!response.ok) return { status: 'unavailable', note: `Catastro INSPIRE HTTP ${response.status}` };
+    const xml = await response.text();
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    if (doc.querySelector('parsererror') || /ExceptionReport|ServiceException/i.test(xml)) return { status: 'unavailable', note: 'Catastro INSPIRE no ha devuelto una respuesta de direcciones válida.' };
+    const text = (doc.documentElement.textContent || '').replace(/\s+/g, ' ').trim();
+    const street = normalizeStreetForCompare(portal.streetName);
+    const number = String(portal.number).toLowerCase();
+    const sameStreet = street && text.toLowerCase().includes(street);
+    const sameNumber = text.toLowerCase().includes(number);
+    return sameStreet && sameNumber
+      ? { status: 'confirmed', note: 'Catastro INSPIRE AD contiene la dirección y el número devueltos por CartoCiudad.', reference: portal.reference }
+      : { status: 'not-confirmed', note: 'Catastro INSPIRE AD no ha permitido confirmar inequívocamente calle y número.', reference: portal.reference };
+  } catch (error) {
+    return { status: 'unavailable', note: `No se pudo consultar Catastro INSPIRE: ${error.message}` };
+  }
+}
+
 function cadastralViaTypeLabel(value) {
   const code = String(value || '').trim().toUpperCase();
   const types = {
@@ -2257,7 +2318,26 @@ async function runLookup(position, strictAccuracy) {
     if (requestId !== state.lookupRequestId) return;
     state.currentPosition = position;
     showCoordinates(position);
-    const initialMatch = match;
+    let initialMatch = match;
+    if (match.type === 'street') {
+      setGpsStatus('Calle identificada por GVA/ICV. Buscando número de portal en CartoCiudad y contrastando con Catastro INSPIRE…', 'waiting');
+      try {
+        const portal = await queryCartoCiudadPortal(position.coords.longitude, position.coords.latitude, match.streetName, position.coords.accuracy);
+        if (requestId !== state.lookupRequestId) return;
+        if (portal) {
+          const cadastreCheck = await checkCatastroAddress(portal);
+          if (requestId !== state.lookupRequestId) return;
+          initialMatch = { ...match, number: portal.number, streetName: match.streetName || portal.streetName,
+            municipality: match.municipality || portal.municipality, postalCode: match.postalCode || portal.postalCode,
+            portalDistance: portal.distance, portalSource: portal.source, portalReference: portal.reference,
+            catastroAddressCheck: cadastreCheck };
+        } else {
+          initialMatch = { ...match, portalSource: 'CartoCiudad · sin portal coincidente dentro del umbral de distancia y calle' };
+        }
+      } catch (portalError) {
+        initialMatch = { ...match, portalSource: `CartoCiudad no disponible: ${portalError.message}` };
+      }
+    }
     state.match = initialMatch;
     displayMatch(initialMatch);
     setBusy(false);
@@ -2268,8 +2348,8 @@ async function runLookup(position, strictAccuracy) {
         : 'Coordenadas capturadas; no se ha localizado una vía cercana en las capas consultadas.', 'error');
     } else {
       setGpsStatus(state.watchId !== null
-        ? 'Consulta del ICV completada. La búsqueda GPS continúa activa; Catastro está comprobando la parcela.'
-        : 'Consulta del ICV completada. Catastro está comprobando la parcela.', strictAccuracy ? 'good' : 'waiting');
+        ? 'Consulta de calle y portal completada. La búsqueda GPS continúa activa.'
+        : 'Consulta de calle y portal completada.', strictAccuracy ? 'good' : 'waiting');
     }
     } catch (error) {
     if (requestId !== state.lookupRequestId) return;
@@ -2511,14 +2591,11 @@ function displayMatch(match) {
   } else if (match.type === 'street') {
     $('roadCodeRow').hidden = true;
     $('streetName').textContent = match.streetName;
-    $('streetNumber').textContent = match.number || (match.cadastralAddressStatus === 'found' && match.cadastralAddress
-      ? match.cadastralAddress : match.cadastralAddressStatus === 'ambiguous'
-        ? 'Varias direcciones catastrales; no se elige una' : match.cadastralAddressStatus === 'pending'
-          ? 'Consultando Catastro por coordenadas GPS…' : 'No se ha identificado un número de portal asociado a este vial en Callejero.Portales');
-    $('streetMethod').textContent = match.streetSource || 'ICV · Callejero.Calles + Catastro Consulta_RCCOOR';
+    $('streetNumber').textContent = match.number || 'No se ha identificado un portal coincidente';
+    $('streetMethod').textContent = match.number ? `${match.portalSource || 'CartoCiudad'} · contraste ${match.catastroAddressCheck ? match.catastroAddressCheck.status : 'no disponible'}` : (match.portalSource || 'CartoCiudad · sin portal coincidente');
     const addressNote = match.number
-      ? `Número obtenido de Callejero.Portales del ICV y vinculado al mismo vial: ${match.number}. Es el portal cartográfico asociado más próximo sobre esa calle.`
-      : 'El ICV ha identificado el eje de la calle, pero Callejero.Portales no ha devuelto un portal enlazado a ese vial dentro del radio consultado. No se inventa un número.';
+      ? `Número obtenido mediante ${match.portalSource || 'CartoCiudad'}: ${match.number}. Distancia entre GPS y portal: ${Number(match.portalDistance || 0).toFixed(1)} m. ${match.catastroAddressCheck ? match.catastroAddressCheck.note : 'Sin contraste catastral disponible.'}`
+      : `No se ha encontrado un portal de CartoCiudad que coincida con esta calle dentro del umbral de distancia. ${match.portalSource || ''}`;
     renderViarioDetails('streetViarioDetails', match, match.viarioAttributes && match.viarioAttributes.vialType ? match.viarioAttributes.vialType : 'Calle urbana');
     $('resultNote').textContent = match.catalogUrbanFallback
       ? `El Catálogo del Sistema Viario confirma una vía urbana. ${addressNote}`
@@ -2574,7 +2651,7 @@ function resultAsText() {
     const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (calculado por interpolación)` : 'No calculable con los hitos disponibles';
     details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}`;
   } else if (match.type === 'street') {
-    details = `\nCalle: ${match.streetName}\nNúmero de portal catastral: ${match.number || 'No identificado por Catastro mediante coordenadas'}\nDirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}\nFuente de dirección: ${match.streetSource || 'Catastro Consulta_RCCOOR + Consulta_DNPRC'}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
+    details = `\nCalle: ${match.streetName}\nNúmero de portal: ${match.number || 'No identificado'}\nDirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}\nFuente de dirección: ${match.portalSource || match.streetSource || 'CartoCiudad + GVA/ICV'}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
   } else if (match.type === 'path') {
     details = `\nCamino: ${match.pathName || (match.pathInfo && match.pathInfo.name) || 'Sin nombre publicado'}\nCapa: ${(match.pathInfo && (match.pathInfo.layerTitle || match.pathInfo.layerName)) || match.pathSource || 'Caminos'}`;
   } else {
@@ -2612,7 +2689,7 @@ function reportSections() {
     sections.push(
       { type: 'heading', text: 'CALLE · EJE ICV + DOMICILIO CATASTRAL POR COORDENADAS' },
       { type: 'row', text: `Calle: ${match.streetName}` },
-      { type: 'row', text: `Número de portal catastral: ${match.number || 'No identificado por Catastro mediante coordenadas'}` },
+      { type: 'row', text: `Número de portal: ${match.number || 'No identificado'}` },
       { type: 'row', text: `Dirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}` },
       { type: 'row', text: `Fuente: ${match.streetSource || 'Catastro Consulta_RCCOOR + Consulta_DNPRC exacta; eje ICV Callejero.Calles'}` },
       ...(match.postalCode ? [{ type: 'row', text: `Código postal: ${match.postalCode}` }] : []),
