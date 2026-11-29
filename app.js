@@ -2126,6 +2126,54 @@ function cadastralViaTypeLabel(value) {
   return types[code] || (value ? String(value).trim() : '');
 }
 
+function parseCadastralCentroid(payload) {
+  // Consulta_CPMRC ha devuelto distintas envolturas JSON según la versión
+  // del servicio. No se presupone una ruta fija: se recorren los nodos y se
+  // buscan los campos de domicilio habituales del servicio de Catastro.
+  if (!payload || typeof payload !== 'object') return null;
+  const visited = new Set();
+  const queue = [payload];
+  let address = '', municipality = '', postalCode = '', reference = '';
+  let x = null, y = null;
+  const scalar = value => {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'string' || typeof value === 'number') return String(value).trim();
+    if (typeof value === 'object' && value['#text'] !== undefined) return String(value['#text']).trim();
+    return '';
+  };
+  const addressKeys = new Set(['ldt','direccion','domicilio','direccioncompleta','direccionpostal','address','localizacion']);
+  const municipalityKeys = new Set(['nm','nmun','municipio','municipality','nombre_municipio','nommun','nombremunicipio']);
+  const postalKeys = new Set(['dp','cp','codpostal','codigopostal','postalcode']);
+  const refKeys = new Set(['rc','refcat','referenciacatastral','nationalcadastralreference']);
+  const xKeys = new Set(['xcen','x','coordx','coordenadax']);
+  const yKeys = new Set(['ycen','y','coordy','coordenaday']);
+  while (queue.length) {
+    const node = queue.shift();
+    if (!node || typeof node !== 'object' || visited.has(node)) continue;
+    visited.add(node);
+    if (Array.isArray(node)) { queue.push(...node); continue; }
+    for (const [rawKey, value] of Object.entries(node)) {
+      const key = rawKey.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const val = scalar(value);
+      if (val) {
+        if (!address && addressKeys.has(key)) address = val;
+        if (!municipality && municipalityKeys.has(key)) municipality = val;
+        if (!postalCode && postalKeys.has(key) && /^\d{5}$/.test(val)) postalCode = val;
+        if (!reference && refKeys.has(key)) reference = val.replace(/\s/g, '').toUpperCase();
+        if (x === null && xKeys.has(key) && Number.isFinite(Number(val))) x = Number(val);
+        if (y === null && yKeys.has(key) && Number.isFinite(Number(val))) y = Number(val);
+      }
+      if (value && typeof value === 'object') queue.push(value);
+    }
+  }
+  if (!address && !municipality && !reference && x === null && y === null) return null;
+  return {
+    address: address || '', municipality: municipality || '', postalCode: postalCode || '',
+    reference: reference || '', x, y,
+    raw: payload
+  };
+}
+
 function parseCadastralParcelAddress(value, reference = '') {
   const raw = String(value || '').replace(/\s+/g, ' ').trim();
   if (!raw) return null;
