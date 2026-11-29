@@ -6,8 +6,11 @@ const CONFIG = {
   searchRadiusMeters: 2200,
   roadSnapLimitMeters: 55,
   streetSnapLimitMeters: 125,
-  portalSnapLimitMeters: 85,
-  pkMarkerSnapLimitMeters: 35,
+  portalSnapLimitMeters: 110,
+  portalToStreetSnapLimitMeters: 35,
+  pkMarkerSnapLimitMeters: 60,
+  pkSearchRadiusMeters: 12000,
+  roadNetworkRadiusMeters: 12000,
   pathSnapLimitMeters: 35,
   // After manual acceptance, repeat the cartographic query only when the
   // best GPS reading materially improves. The GPS watch itself has no limit.
@@ -535,6 +538,15 @@ function normId(value) {
   return value === undefined || value === null ? '' : String(value).trim().toLowerCase();
 }
 
+// El WFS puede serializar un mismo id_vial como entero, decimal o texto.
+// Canonizamos valores numéricos para no perder la relación portal-vial/PK-vial.
+function normVialId(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return '';
+  const raw = String(value).trim();
+  const numeric = Number(raw);
+  return Number.isFinite(numeric) ? String(Number(numeric.toFixed(6))) : raw.toLowerCase();
+}
+
 function geometryLineParts(geometry) {
   if (!geometry) return [];
   if (geometry.type === 'LineString') return [geometry.coordinates || []];
@@ -972,7 +984,7 @@ function roadCandidates(features, userPoint) {
   let nearestPathCandidate = null;
   for (const feature of features) {
     const props = feature.properties || {};
-    const id = normId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
+    const id = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
     const classification = catalogSegmentClass(props);
     const projected = projectFeatureLines(feature, userPoint);
     if (!projected) continue;
@@ -1008,7 +1020,7 @@ function findNearestPk(features, idVial, userPoint) {
   const matches = [];
   for (const feature of features) {
     const props = feature.properties || {};
-    const id = normId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
+    const id = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
     if (idVial && id !== idVial) continue;
     const xy = pointFromFeature(feature);
     if (!xy) continue;
@@ -1028,7 +1040,7 @@ function interpolatePk(pkFeatures, road, userPoint) {
   const projectedMarkers = [];
   for (const feature of pkFeatures) {
     const props = feature.properties || {};
-    const id = normId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
+    const id = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
     if (road.id && id !== road.id) continue;
     const xy = pointFromFeature(feature);
     if (!xy) continue;
@@ -1051,7 +1063,7 @@ function interpolatePk(pkFeatures, road, userPoint) {
   if (!before || !after || before === after) return null;
   const span = after.along - before.along;
   const kmSpan = Math.abs(after.km - before.km);
-  if (span < 1 || span > 3000 || kmSpan > 5) return null;
+  if (span < 1 || span > 12000 || kmSpan > 12) return null;
   const ratio = (here - before.along) / span;
   const km = before.km + ratio * (after.km - before.km);
   return { km, before, after, span };
@@ -1067,7 +1079,7 @@ function callejeroName(props) {
 }
 
 function callejeroVialId(props) {
-  return normId(getProperty(props, [
+  return normVialId(getProperty(props, [
     'id_vial', 'idvial', 'id_via', 'idvia', 'id_calle', 'idcalle',
     'vial_id', 'vialid', 'id_del_vial', 'cod_via', 'codigo_via', 'codi_via',
     'codi_vial', 'cod_vial', 'codigo_calle', 'cod_calle', 'street_id', 'road_id',
@@ -1128,38 +1140,54 @@ function nearestStreet(features, userPoint) {
 
 function nearestPortal(features, street, userPoint) {
   const portals = [];
+  const streetId = street && street.id ? normVialId(street.id) : '';
+  const streetName = street && street.name ? normalizeStreetForCompare(street.name) : '';
+  const streetPaths = street && street.paths ? street.paths : (street && street.projection && street.projection.path ? [street.projection.path] : []);
   for (const feature of features) {
     const props = feature.properties || {};
     const xy = pointFromFeature(feature);
     if (!xy) continue;
+    // Esquema oficial rtcvs_porpkvial: dtipo_porpk (1=Portal, 2=PK),
+    // id_vial, nombre, numero, extension y Portal_label.
     const rawType = getProperty(props, [
-      'dtipo_porpK', 'dtipo_porpk', 'tipo_portal_pk', 'tipo_portal', 'tipo_elemento', 'tipo'
+      'dtipo_porpk', 'tipo_porpk', 'dtipo_porpK', 'dtipo_porpkvial',
+      'tipo_portal_pk', 'tipo_portal', 'tipo_elemento', 'tipo'
     ]);
-    const type = normalizeLayerText(rawType || '');
-    const number = callejeroPortalNumber(props);
+    const type = normalizeLayerText(rawType === undefined ? '' : rawType);
+    const numericType = Number(rawType);
+    const explicitlyPortal = /(^|\b)(portal|portals|portales)(\b|$)/.test(type) || numericType === 1;
+    const explicitlyPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type) || numericType === 2;
+    if (explicitlyPk) continue;
+    const rawNumber = getProperty(props, ['Portal_label', 'portal_label', 'numero', 'number', 'num', 'portal_numero', 'numero_portal']);
     const extension = getProperty(props, ['extension', 'ext', 'letra', 'sufijo']);
-    const explicitPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type);
-    const numericCode = /^\d+$/.test(type);
-    const hasPortalFields = Boolean(number || extension);
-    if (explicitPk || (type && !numericCode && !/portal/.test(type))) continue;
-    if (numericCode && !hasPortalFields) continue;
+    let number = rawNumber === undefined ? null : String(rawNumber).trim();
+    if (number === '-997' || number === '-999' || number === '-998') number = null;
+    if (number && extension && !number.includes(String(extension))) number = `${number}${String(extension).startsWith('-') ? '' : ' '}${extension}`.trim();
+    if (!number && explicitlyPortal) number = 'S/N';
+    if (!number) continue;
 
     const id = callejeroVialId(props);
     const nameValue = callejeroName(props);
     const name = nameValue ? String(nameValue).trim() : '';
-    const sameStreet = Boolean(street && street.id && id && id === street.id);
-    const sameName = Boolean(street && street.name && name
-      && normalizeStreetForCompare(name) === normalizeStreetForCompare(street.name));
-    const formattedNumber = number
-      ? `${number}${extension && !String(number).includes(String(extension)) ? ` ${extension}` : ''}`.trim()
-      : null;
+    const sameId = Boolean(streetId && id && id === streetId);
+    const sameName = Boolean(streetName && name && normalizeStreetForCompare(name) === streetName);
+    const streetProjection = streetPaths.length ? nearestPath(xy, streetPaths) : null;
+    const liesOnStreet = Boolean(streetProjection && streetProjection.distance <= CONFIG.portalToStreetSnapLimitMeters);
+    // Preferencia estricta por el mismo id_vial; se admite el nombre idéntico
+    // como enlace secundario. Si faltan ambos, solo se acepta si el portal cae
+    // sobre el eje seleccionado y está cerca de la posición GPS.
+    const hasConflictingIds = Boolean(streetId && id && streetId !== id);
+    const linkedToStreet = sameId || sameName || (!streetId && !id && !name && liesOnStreet);
+    if (hasConflictingIds && !sameName) continue;
+    if (!linkedToStreet && !sameName) continue;
     portals.push({
-      feature, props, xy, id, name, number: formattedNumber,
+      feature, props, xy, id, name, number,
       postalCode: getProperty(props, ['codigo_postal', 'cod_postal', 'codpostal', 'cpostal', 'postal_code', 'postcode', 'cp']) || '',
       municipality: getProperty(props, ['municipio', 'municipi', 'nombre_municipio', 'nom_municipi', 'nom_municipio', 'municipality', 'nommun']) || '',
       distance: distance(userPoint, xy),
-      sameStreet: Boolean(sameStreet || sameName),
-      isPortal: Boolean(formattedNumber || /portal/.test(type))
+      streetAxisDistance: streetProjection ? streetProjection.distance : null,
+      sameStreet: Boolean(sameId || sameName || linkedToStreet),
+      isPortal: Boolean(explicitlyPortal || (!explicitlyPk && number))
     });
   }
   portals.sort((a, b) => Number(b.sameStreet) - Number(a.sameStreet) || a.distance - b.distance);
@@ -2133,57 +2161,31 @@ function chooseCadastralStreetAddress(cadastre, match) {
 
 function prepareStreetForCadastralLookup(match) {
   if (!match || match.type !== 'street') return match;
-  // Do not accept the ICV's nearest portal as the exact building address.
-  // El número queda pendiente hasta que Consulta_RCCOOR resuelva el domicilio del punto GPS.
+  // El número urbano procede de Callejero.Portales (ICV), no de un portal
+  // alternativo elegido por el Catastro. Se conserva mientras se consulta la parcela.
   return {
     ...match,
-    number: null,
-    cadastralAddressStatus: 'pending',
-    cadastralPending: true,
-    streetSource: 'ICV · Callejero.Calles (eje de la vía); domicilio exacto pendiente de Catastro WMS / Consulta_RCCOOR'
+    icvPortalNumber: match.number || null,
+    cadastralAddressStatus: 'not-used-for-street-number',
+    cadastralPending: false,
+    streetSource: match.number
+      ? 'ICV · Callejero.Calles + Callejero.Portales: número asociado al mismo vial'
+      : 'ICV · Callejero.Calles: eje identificado; Callejero.Portales no ha devuelto un número asociado al mismo vial'
   };
 }
 
 function enrichStreetFromCadastre(match, cadastre) {
   if (!match || match.type !== 'street') return match;
-  if (!cadastre || !String(cadastre.pointMethod || '').match(/Consulta_RCCOOR|GetFeatureInfo/)) {
-    return {
-      ...match, number: null, cadastralAddressStatus: 'unavailable', cadastralAddress: '',
-      streetSource: 'ICV · Callejero.Calles identifica el eje; Catastro WMS / Consulta_RCCOOR no ha confirmado la parcela bajo las coordenadas GPS. No se usa un portal cercano ni una parcela aproximada.'
-    };
-  }
-  const result = chooseCadastralStreetAddress(cadastre, match);
-  if (result.status === 'found' && result.item) {
-    const address = result.item;
-    const viaType = cadastralViaTypeLabel(address.streetType);
-    const cadastralName = [viaType, address.streetName].filter(Boolean).join(' ').trim();
-    const fullAddress = address.addressText || address.rawAddress || [cadastralName || match.streetName, address.number].filter(Boolean).join(', ');
-    return {
-      ...match,
-      streetName: cadastralName || match.streetName,
-      number: address.number || null,
-      postalCode: address.postalCode || match.postalCode || '',
-      municipality: address.municipality || cadastre.municipality || match.municipality || '',
-      cadastralAddressStatus: 'found',
-      cadastralAddress: fullAddress,
-      cadastralAddressReference: address.reference || cadastre.parcelReference || '',
-      streetSource: result.source === 'Consulta_RCCOOR'
-        ? 'Dirección General del Catastro · Consulta_RCCOOR por las coordenadas GPS exactas (<ldt>); eje vial: ICV Callejero.Calles'
-        : result.source === 'Consulta_CPMRC'
-          ? 'Dirección General del Catastro · Consulta_RCCOOR / Consulta_CPMRC (<ldt>, domicilio de la parcela identificada); eje vial: ICV Callejero.Calles'
-          : 'Dirección General del Catastro · GetFeatureInfo / Consulta_RCCOOR + Consulta_DNPRC con referencia de inmueble coincidente; eje vial: ICV Callejero.Calles'
-    };
-  }
-  if (result.status === 'ambiguous') {
-    return {
-      ...match, number: null, cadastralAddressStatus: 'ambiguous', cadastralAddress: '',
-      cadastralAddressOptions: result.candidates.map(item => item.addressText || item.rawAddress || [cadastralViaTypeLabel(item.streetType), item.streetName, item.number].filter(Boolean).join(' ')),
-      streetSource: 'Catastro ha devuelto varias direcciones para la parcela; no se selecciona un portal arbitrario.'
-    };
-  }
+  // Catastro sigue aportando la parcela y construcciones, pero el número de
+  // portal solicitado se obtiene del conjunto ICV Callejero.Portales.
   return {
-    ...match, number: null, cadastralAddressStatus: 'not-found',
-    streetSource: 'ICV · Callejero.Calles identifica el eje; Catastro ha identificado la parcela, pero no ha publicado un domicilio único para ella.'
+    ...match,
+    number: match.icvPortalNumber || match.number || null,
+    cadastralAddressStatus: 'not-used-for-street-number',
+    cadastralAddress: '',
+    streetSource: match.icvPortalNumber
+      ? 'Institut Cartogràfic Valencià · Callejero.Calles / Callejero.Portales (número de portal del vial identificado)'
+      : 'Institut Cartogràfic Valencià · Callejero.Calles; no se ha devuelto un portal enlazado a ese vial'
   };
 }
 
@@ -2582,12 +2584,14 @@ async function lookupLocation(position, strictAccuracy) {
   const userPoint = lonLatToUtm30(lon, lat);
   const accuracy = position.coords.accuracy;
   const roadBBox = makeBBox(userPoint, CONFIG.searchRadiusMeters);
+  const pkBBox = makeBBox(userPoint, CONFIG.pkSearchRadiusMeters);
+  const routeBBox = makeBBox(userPoint, CONFIG.roadNetworkRadiusMeters);
   const urbanBBox = makeBBox(userPoint, Math.max(450, Math.min(850, accuracy * 3)));
   setGpsStatus('Consultando cartografía del ICV: carreteras, callejero y, si existe como capa independiente, Caminos…', 'waiting');
 
   const requests = await Promise.all([
-    fetchWfs('CatalogoViarioCV.PKs', roadBBox).then(features => ({ features })).catch(error => ({ error })),
-    fetchWfs('CatalogoViarioCV.RedCarreteras', roadBBox).then(features => ({ features })).catch(error => ({ error })),
+    fetchWfs('CatalogoViarioCV.PKs', pkBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
+    fetchWfs('CatalogoViarioCV.RedCarreteras', routeBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
     fetchWfs('Callejero.Portales', urbanBBox).then(features => ({ features })).catch(error => ({ error })),
     fetchWfs('Callejero.Calles', urbanBBox).then(features => ({ features })).catch(error => ({ error })),
     queryCatalogPaths(roadBBox, userPoint).then(paths => ({ paths })).catch(pathError => ({ pathError }))
@@ -2625,7 +2629,7 @@ async function lookupLocation(position, strictAccuracy) {
   // only when the portal can be linked to that same street by an explicit vial ID
   // or by the same normalized street name; proximity alone never assigns a number
   // from a crossing or parallel street.
-  const portalLimit = Math.min(45, Math.max(12, (Number(accuracy) || 5) * 1.25 + 8));
+  const portalLimit = Math.min(CONFIG.portalSnapLimitMeters, Math.max(25, (Number(accuracy) || 5) * 1.5 + 15));
   const streetUsable = Boolean(street && streetDistance <= CONFIG.streetSnapLimitMeters);
   const portalHasStreetLink = Boolean(portal && portal.sameStreet);
   const portalUsable = Boolean(portal && portal.isPortal && portal.number
@@ -2670,14 +2674,16 @@ async function lookupLocation(position, strictAccuracy) {
   if (streetUsable || portalUsable) {
     return {
       type: 'street', streetName: streetName || 'Vía sin nombre publicado en Callejero.Calles',
-      number: null, // No se usa el portal ICV más cercano como número exacto; se completa con Consulta_RCCOOR.
+      number: portalUsable ? portal.number : null,
       municipality: (street && extractCallejeroAttributes(street, portal).municipality) || (portalUsable && portal && portal.municipality) || '',
       postalCode: (street && extractCallejeroAttributes(street, portal).postalCode) || (portalUsable && portal && portal.postalCode) || '',
       streetCode: extractCallejeroAttributes(street, portal).streetCode,
       viarioAttributes: extractCallejeroAttributes(street, portal),
       portalDistance: null,
       streetDistance: null, accuracy, strictAccuracy, position,
-      streetSource: 'ICV · Transportes / Infraestructuras / Viarias / Callejero.Calles (eje); domicilio exacto pendiente de Consulta_RCCOOR',
+      streetSource: portalUsable
+        ? 'ICV · Callejero.Calles + Callejero.Portales: portal más próximo vinculado al mismo id_vial/nombre de calle'
+        : 'ICV · Callejero.Calles identifica el eje; no se ha encontrado un portal vinculado a esta vía dentro del umbral de búsqueda',
       sourceCounts: { portals: portalFeatures.length, streets: streetFeatures.length },
       portalFeatureId: portalUsable && portal ? (portal.feature.id || portal.feature.fid || '') : ''
     };
@@ -2785,16 +2791,16 @@ function displayMatch(match) {
     $('roadName').textContent = match.roadName;
     $('roadCodeRow').hidden = !match.roadCode;
     $('roadCode').textContent = match.roadCode || '—';
-    $('pkReference').textContent = match.nearestPk && match.nearestPk.numberRaw !== undefined ? `PK ${match.nearestPk.numberRaw}` : 'No se encontró un hito PK';
+    $('pkReference').textContent = match.nearestPk && match.nearestPk.numberRaw !== undefined ? `Hito oficial de referencia: PK ${match.nearestPk.numberRaw}` : 'No se encontró un hito PK';
     renderViarioDetails('roadViarioDetails', match, 'Carretera');
     if (match.interpolated) {
       $('pkValue').textContent = formatPk(match.interpolated.km);
-      $('pkMethod').textContent = 'Estimación interpolada entre dos hitos oficiales del mismo vial';
+      $('pkMethod').textContent = 'PK calculado sobre el eje entre dos hitos oficiales del mismo vial';
       $('resultNote').textContent = 'El PK mostrado es una interpolación geométrica sobre el eje cartográfico. No es un valor emitido directamente por el ICV ni un PK certificado. El hito oficial más próximo se indica como referencia.';
     } else if (match.nearestPk && match.nearestPk.numberRaw !== undefined) {
-      $('pkValue').textContent = `PK ${match.nearestPk.numberRaw}`;
-      $('pkMethod').textContent = 'Hito kilométrico oficial más próximo';
-      $('resultNote').textContent = 'Este es el PK registrado del hito más cercano, no necesariamente el PK exacto de tu posición. No se han encontrado dos hitos válidos para interpolar en el mismo eje.';
+      $('pkValue').textContent = 'No se puede calcular';
+      $('pkMethod').textContent = 'Solo se ha localizado un hito oficial de referencia';
+      $('resultNote').textContent = `Hito oficial más próximo: PK ${match.nearestPk.numberRaw}. No se presenta como PK de tu posición. La app necesita dos hitos del mismo vial para interpolar el PK en el eje.`;
     } else {
       $('pkValue').textContent = 'No disponible';
       $('pkMethod').textContent = 'Carretera identificada sin un hito PK consultable próximo';
@@ -2806,15 +2812,11 @@ function displayMatch(match) {
     $('streetNumber').textContent = match.number || (match.cadastralAddressStatus === 'found' && match.cadastralAddress
       ? match.cadastralAddress : match.cadastralAddressStatus === 'ambiguous'
         ? 'Varias direcciones catastrales; no se elige una' : match.cadastralAddressStatus === 'pending'
-          ? 'Consultando Catastro por coordenadas GPS…' : 'No se ha obtenido un domicilio exacto para el punto GPS');
+          ? 'Consultando Catastro por coordenadas GPS…' : 'No se ha identificado un número de portal asociado a este vial en Callejero.Portales');
     $('streetMethod').textContent = match.streetSource || 'ICV · Callejero.Calles + Catastro Consulta_RCCOOR';
-    const addressNote = match.cadastralAddressStatus === 'found'
-      ? `Domicilio de la parcela identificada directamente en el punto GPS mediante Consulta_RCCOOR: ${match.cadastralAddress || match.streetName}.`
-      : match.cadastralAddressStatus === 'ambiguous'
-        ? `Catastro devuelve varias direcciones para esta parcela: ${(match.cadastralAddressOptions || []).join(' / ')}. No se selecciona un número arbitrario.`
-        : match.cadastralAddressStatus === 'pending'
-          ? 'El eje de calle procede del ICV. Se está consultando Consulta_RCCOOR con las coordenadas GPS exactas para recuperar el domicilio de la parcela que contiene el punto.'
-          : 'El eje de calle procede del ICV, pero Catastro no ha devuelto un domicilio puntual para estas coordenadas. No se sustituye por el portal más próximo del ICV.';
+    const addressNote = match.number
+      ? `Número obtenido de Callejero.Portales del ICV y vinculado al mismo vial: ${match.number}. Es el portal cartográfico asociado más próximo sobre esa calle.`
+      : 'El ICV ha identificado el eje de la calle, pero Callejero.Portales no ha devuelto un portal enlazado a ese vial dentro del radio consultado. No se inventa un número.';
     renderViarioDetails('streetViarioDetails', match, match.viarioAttributes && match.viarioAttributes.vialType ? match.viarioAttributes.vialType : 'Calle urbana');
     $('resultNote').textContent = match.catalogUrbanFallback
       ? `El Catálogo del Sistema Viario confirma una vía urbana. ${addressNote}`
@@ -2867,7 +2869,7 @@ function resultAsText() {
   if (!match) return coords;
   let details = '';
   if (match.type === 'road') {
-    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (interpolado)` : match.nearestPk ? `PK ${match.nearestPk.numberRaw} (hito más próximo)` : 'No disponible';
+    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (calculado por interpolación)` : 'No calculable con los hitos disponibles';
     details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}`;
   } else if (match.type === 'street') {
     details = `\nCalle: ${match.streetName}\nNúmero de portal catastral: ${match.number || 'No identificado por Catastro mediante coordenadas'}\nDirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}\nFuente de dirección: ${match.streetSource || 'Catastro Consulta_RCCOOR + Consulta_DNPRC'}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
@@ -2898,13 +2900,13 @@ function reportSections() {
     { type: 'row', text: altitudeText() }
   ];
   if (match.type === 'road') {
-    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} · estimación interpolada` : match.nearestPk ? `PK ${match.nearestPk.numberRaw} · hito oficial más próximo` : 'No disponible';
+    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} · calculado por interpolación` : 'No calculable con los hitos disponibles';
     sections.push(
       { type: 'heading', text: 'CARRETERA · CATÁLOGO DEL SISTEMA VIARIO' },
       { type: 'row', text: `Carretera: ${match.roadName}` },
       ...(match.roadCode ? [{ type: 'row', text: `Código / designación: ${match.roadCode}` }] : []),
       { type: 'row', text: `Punto kilométrico: ${pk}` },
-      { type: 'row', text: `Hito PK de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}` }
+      { type: 'row', text: `Hito PK oficial de referencia (no equivale al PK de la posición): ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}` }
     );
   } else if (match.type === 'street') {
     sections.push(
