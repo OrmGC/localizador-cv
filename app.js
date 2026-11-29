@@ -403,6 +403,17 @@ function lonLatToUtm30(lon, lat) {
   return [x, y];
 }
 
+function utm30ToLonLat(x, y) {
+  const a=6378137, f=1/298.257222101, k0=.9996, e2=f*(2-f), e1=(1-Math.sqrt(1-e2))/(1+Math.sqrt(1-e2));
+  const ep2=e2/(1-e2), e4=e2*e2, e6=e4*e2, m=y/k0;
+  const mu=m/(a*(1-e2/4-3*e4/64-5*e6/256));
+  const p1=mu+(3*e1/2-27*e1**3/32)*Math.sin(2*mu)+(21*e1**2/16-55*e1**4/32)*Math.sin(4*mu)+(151*e1**3/96)*Math.sin(6*mu)+(1097*e1**4/512)*Math.sin(8*mu);
+  const n1=a/Math.sqrt(1-e2*Math.sin(p1)**2), t1=Math.tan(p1)**2, c1=ep2*Math.cos(p1)**2, r1=a*(1-e2)/(1-e2*Math.sin(p1)**2)**1.5, d=(x-500000)/(n1*k0);
+  const lat=p1-(n1*Math.tan(p1)/r1)*(d*d/2-(5+3*t1+10*c1-4*c1*c1-9*ep2)*d**4/24+(61+90*t1+298*c1+45*t1*t1-252*ep2-3*c1*c1)*d**6/720);
+  const lon=-3*Math.PI/180+(d-(1+2*t1+c1)*d**3/6+(5-2*c1+28*t1-3*c1*c1+8*ep2+24*t1*t1)*d**5/120)/Math.cos(p1);
+  return [lon*180/Math.PI,lat*180/Math.PI];
+}
+
 function featureXY(coord) {
   if (!Array.isArray(coord) || coord.length < 2) return null;
   const x = Number(coord[0]);
@@ -901,32 +912,73 @@ function nearestCatalogPath(features, userPoint) {
   return best;
 }
 
-async function queryCatalogPaths(bbox, userPoint) {
-  const layer = await discoverPathsLayer();
-  const features = await fetchWfs(layer.name, bbox);
-  const candidates = features.map(feature => {
-    const props = feature.properties || {};
-    const parts = geometryLineParts(feature.geometry);
-    const paths = parts.map(part => part.map(featureXY).filter(Boolean)).filter(part => part.length >= 2);
-    const projection = nearestPath(userPoint, paths);
-    if (!projection) return null;
-    return { feature, props, paths, projection,
-      id: normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial'])),
-      name: getPathFeatureName(props) || 'Camino sin nombre publicado' };
-  }).filter(Boolean).sort((a,b) => a.projection.distance-b.projection.distance);
-  const nearest = candidates[0] || null;
-  if (!nearest) {
-    return { status: 'not-found', layerName: layer.name, layerTitle: layer.title || layer.name, featureCount: features.length, distance: null, candidates: [] };
+async function fetchWfsByVialId(typeName, vialId, maxFeatures = 10000) {
+  const safeId=String(vialId||'').replace(/[^a-zA-Z0-9_.-]/g,'');
+  if(!safeId) throw new Error('No hay id_vial para consultar todos los tramos.');
+  const errors=[];
+  for(const version of ['2.0.0','1.1.0']) for(const outputFormat of ['application/json','']) {
+    const params=new URLSearchParams({service:'WFS',version,request:'GetFeature',typename:typeName,cql_filter:`id_vial='${safeId}'`});
+    if(outputFormat) params.set('outputformat',outputFormat);
+    params.set(version==='2.0.0'?'count':'maxFeatures',String(maxFeatures));
+    try {
+      const response=await fetch(`${CONFIG.wfsUrl}?${params.toString()}`,{method:'GET',mode:'cors',credentials:'omit',cache:'no-store'});
+      const body=await response.text();
+      if(!response.ok) throw new Error(`HTTP ${response.status}${wfsExceptionText(body)?`: ${wfsExceptionText(body)}`:''}`);
+      const ct=String(response.headers&&response.headers.get('content-type')||'').toLowerCase();
+      if(ct.includes('json')||/^[\s]*[\[{]/.test(body)) { const data=JSON.parse(body); if(!Array.isArray(data.features)) throw new Error('Respuesta WFS sin entidades.'); return data.features; }
+      return parseGmlFeatureCollection(body,typeName);
+    } catch(error) { errors.push(`${version}${outputFormat?' JSON':' GML'}: ${error.message}`); }
   }
-  const withinRange = nearest.projection.distance <= CONFIG.pathSnapLimitMeters;
-  return {
-    status: withinRange ? 'found' : 'not-found',
-    layerName: layer.name, layerTitle: layer.title || layer.name,
-    featureCount: features.length, candidates,
-    name: nearest.name, attributes: extractViarioAttributes(nearest.props, 'path'),
-    distance: nearest.projection.distance, nearestName: nearest.name,
-    nearestDistance: nearest.projection.distance
-  };
+  throw new Error(errors.join(' | ')||'No se han podido recuperar todos los tramos por id_vial.');
+}
+
+function reconstructPathCandidates(features,userPoint) {
+  const groups=new Map();
+  for(const feature of features) {
+    const props=feature.properties||{}, parts=geometryLineParts(feature.geometry);
+    if(!parts.length) continue;
+    const id=normVialId(getProperty(props,['id_vial','ID_VIAL','idvial']));
+    const key=id?`id:${id}`:`feature:${feature.id||feature.fid||`anonymous-${groups.size}`}`;
+    if(!groups.has(key)) groups.set(key,{id,features:[],parts:[],props,name:getPathFeatureName(props)});
+    const g=groups.get(key); g.features.push(feature); g.parts.push(...parts); if(!g.name) g.name=getPathFeatureName(props);
+  }
+  const result=[];
+  for(const g of groups.values()) {
+    const paths=mergeConnectedLines(g.parts,3), projection=nearestPath(userPoint,paths);
+    if(!projection) continue;
+    const line=paths[projection.pathIndex], start=line[0], end=line[line.length-1];
+    result.push({feature:g.features[0],props:g.props,id:g.id,name:g.name||'Camino sin nombre publicado',paths,projection,
+      startCoordinates:utm30ToLonLat(start[0],start[1]),endCoordinates:utm30ToLonLat(end[0],end[1]),
+      distanceFromStart:projection.along,totalLength:projection.total,segmentCount:g.features.length,
+      componentCount:paths.length,reconstructed:Boolean(g.id&&g.features.length>1)});
+  }
+  return result.sort((a,b)=>a.projection.distance-b.projection.distance);
+}
+
+async function queryCatalogPaths(bbox, userPoint) {
+  const layer=await discoverPathsLayer();
+  const nearby=await fetchWfs(layer.name,bbox,3000);
+  let features=nearby, candidates=reconstructPathCandidates(features,userPoint), nearest=candidates[0]||null;
+  let fullVialRetrieved=false, fullVialError='';
+  if(nearest&&nearest.id) {
+    try {
+      const all=await fetchWfsByVialId(layer.name,nearest.id,10000);
+      const same=all.filter(f=>normVialId(getProperty(f.properties||{},['id_vial','ID_VIAL','idvial']))===nearest.id);
+      if(same.length) { features=same; candidates=reconstructPathCandidates(features,userPoint); nearest=candidates[0]||nearest; fullVialRetrieved=true; }
+      else fullVialError='El filtro por id_vial no devolvió segmentos coincidentes.';
+    } catch(error) { fullVialError=error.message; }
+  }
+  if(!nearest) return {status:'not-found',layerName:layer.name,layerTitle:layer.title||layer.name,featureCount:nearby.length,distance:null,candidates:[]};
+  const withinRange=nearest.projection.distance<=CONFIG.pathSnapLimitMeters;
+  const continuity=fullVialRetrieved
+    ? `Se han recuperado ${nearest.segmentCount} segmento(s) con el mismo id_vial y reconstruido sus tramos conectados.`
+    : `No se ha podido verificar el trazado completo por id_vial${fullVialError?`: ${fullVialError}`:''}. El inicio y la longitud corresponden al componente cartográfico recuperado, no necesariamente al extremo absoluto del camino.`;
+  return {status:withinRange?'found':'not-found',layerName:layer.name,layerTitle:layer.title||layer.name,
+    featureCount:features.length,candidates,name:nearest.name,attributes:extractViarioAttributes(nearest.props,'path'),
+    distance:nearest.projection.distance,nearestName:nearest.name,nearestDistance:nearest.projection.distance,
+    vialId:nearest.id||'',segmentCount:nearest.segmentCount,startCoordinates:nearest.startCoordinates,endCoordinates:nearest.endCoordinates,
+    distanceFromStart:nearest.distanceFromStart,totalLength:nearest.totalLength,componentCount:nearest.componentCount,
+    reconstructed:nearest.reconstructed,fullVialRetrieved,fullVialError,continuity};
 }
 
 function makeBBox(point, radius) {
@@ -2571,7 +2623,7 @@ async function lookupLocation(position, strictAccuracy) {
     fetchWfs('CatalogoViarioCV.RedCarreteras', routeBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
     fetchWfs('Callejero.Portales', portalBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
     fetchWfs('Callejero.Calles', urbanBBox).then(features => ({ features })).catch(error => ({ error })),
-    queryCatalogPaths(roadBBox, userPoint).then(paths => ({ paths })).catch(pathError => ({ pathError }))
+    queryCatalogPaths(routeBBox, userPoint).then(paths => ({ paths })).catch(pathError => ({ pathError }))
   ]);
   const [pkResult, roadResult, portalResult, streetResult, pathsResult] = requests;
   const baseResults = [pkResult, roadResult, portalResult, streetResult];
@@ -2935,7 +2987,9 @@ function resultAsText() {
   } else if (match.type === 'street') {
     details = `\nCalle: ${match.streetName}\nNúmero de portal: ${match.number || 'No identificado'}\nDirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}\nFuente de dirección: ${match.portalSource || match.streetSource || 'CartoCiudad + GVA/ICV'}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
   } else if (match.type === 'path') {
-    details = `\nCamino: ${match.pathName || (match.pathInfo && match.pathInfo.name) || 'Sin nombre publicado'}\nCapa: ${(match.pathInfo && (match.pathInfo.layerTitle || match.pathInfo.layerName)) || match.pathSource || 'Caminos'}`;
+    const pi = match.pathInfo || {};
+    const start = Array.isArray(pi.startCoordinates) ? `${pi.startCoordinates[1].toFixed(7)}, ${pi.startCoordinates[0].toFixed(7)}` : 'No disponible';
+    details = `\nCamino: ${match.pathName || pi.name || 'Sin nombre publicado'}\nUbicación actual: ${match.position ? `${match.position.coords.latitude.toFixed(7)}, ${match.position.coords.longitude.toFixed(7)}` : 'No disponible'}\nInicio cartográfico: ${start}\nDistancia desde tu posición hasta el inicio: ${Number.isFinite(pi.distanceFromStart) ? metres(pi.distanceFromStart) : 'No disponible'}\nLongitud del trazado conectado: ${Number.isFinite(pi.totalLength) ? metres(pi.totalLength) : 'No disponible'}\nTramos cartográficos agrupados: ${pi.segmentCount || 1}\nContinuidad: ${pi.continuity || 'No verificada'}\nCapa: ${(pi.layerTitle || pi.layerName) || match.pathSource || 'Caminos'}`;
   } else {
     details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
@@ -2983,6 +3037,12 @@ function reportSections() {
     sections.push(
       { type: 'heading', text: 'CAMINO · CARTOGRAFÍA ICV' },
       { type: 'row', text: `Nombre del camino: ${match.pathName || pathInfo.name || 'Sin nombre publicado'}` },
+      { type: 'row', text: `Ubicación actual: ${p.coords.latitude.toFixed(7)}, ${p.coords.longitude.toFixed(7)}` },
+      { type: 'row', text: `Inicio cartográfico: ${Array.isArray(pathInfo.startCoordinates) ? `${pathInfo.startCoordinates[1].toFixed(7)}, ${pathInfo.startCoordinates[0].toFixed(7)}` : 'No disponible'}` },
+      { type: 'row', text: `Distancia desde la posición hasta el inicio: ${Number.isFinite(pathInfo.distanceFromStart) ? metres(pathInfo.distanceFromStart) : 'No disponible'}` },
+      { type: 'row', text: `Longitud del trazado conectado: ${Number.isFinite(pathInfo.totalLength) ? metres(pathInfo.totalLength) : 'No disponible'}` },
+      { type: 'row', text: `Tramos cartográficos agrupados: ${pathInfo.segmentCount || 1}` },
+      { type: 'row', text: `Continuidad: ${pathInfo.continuity || 'No verificada'}` },
       { type: 'row', text: `Capa: ${pathInfo.layerTitle || pathInfo.layerName || match.pathSource || 'Caminos'}` }
     );
   } else {

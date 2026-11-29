@@ -17,7 +17,7 @@
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=37">
+  <link rel="stylesheet" href="./styles.css?v=38">
 </head>
 <body>
   <div class="app-shell">
@@ -132,7 +132,12 @@
           <div class="primary-result"><span class="result-icon">⌁</span><div><span class="result-kicker">CAMINOS · CARTOGRAFÍA ICV</span><strong id="pathName">Consultando capa Caminos…</strong></div></div>
           <div class="detail-list">
             <div><span>Capa / servicio</span><strong id="pathLayerName">—</strong></div>
-            <div><span>Coordenadas de la posición</span><strong id="pathCoordinates">—</strong></div>
+            <div><span>Ubicación actual</span><strong id="pathCoordinates">—</strong></div>
+            <div><span>Inicio del camino</span><strong id="pathStartCoordinates">—</strong></div>
+            <div><span>Distancia desde tu posición hasta el inicio</span><strong id="pathDistanceFromStart">—</strong></div>
+            <div><span>Longitud del trazado conectado</span><strong id="pathTotalLength">—</strong></div>
+            <div><span>Tramos cartográficos unidos</span><strong id="pathSegmentCount">—</strong></div>
+            <div><span>Estado de la reconstrucción</span><strong id="pathContinuity">—</strong></div>
             <div><span>Estado de la consulta</span><strong id="pathStatus">—</strong></div>
           </div>
           <div class="detail-list viario-details" id="pathViarioDetails"></div>
@@ -161,6 +166,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=37" defer></script>
+  <script src="./app.js?v=38" defer></script>
 </body>
 </html>
