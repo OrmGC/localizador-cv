@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, PK, parcelas, direcciones y construcciones catastrales oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=20">
+  <link rel="manifest" href="./manifest.json?v=24">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=20">
+  <link rel="stylesheet" href="./styles.css?v=24">
 </head>
 <body>
   <div class="app-shell">
@@ -61,10 +61,10 @@
           <div class="cadastre-access-copy">
             <span class="eyebrow">CARTOGRAFÍA CATASTRAL OFICIAL</span>
             <strong>Consulta la parcela donde se encuentra tu posición</strong>
-            <small id="cadastreMapStatus" aria-live="polite">El acceso al Catastro aparecerá cuando la posición se valide o aceptes una lectura de baja precisión.</small>
+            <small id="cadastreMapStatus" aria-live="polite">Abre el visor GVA centrado en el punto GPS. Mantiene disponibles las pestañas Inf. General y Catastro (WMS).</small>
           </div>
           <button type="button" class="cadastre-map-button" id="openCadastreMap" aria-describedby="cadastreMapStatus" disabled>
-            <span aria-hidden="true">▧</span> Abrir parcela en el visor del Catastro <span aria-hidden="true">↗</span>
+            <span aria-hidden="true">▧</span> Abrir visor GVA en esta ubicación <span aria-hidden="true">↗</span>
           </button>
         </div>
         <div class="accuracy-row" id="accuracyRow" hidden>
@@ -108,8 +108,8 @@
           <div class="detail-list viario-details" id="roadViarioDetails"></div>
         </div>
         <div id="streetResult" hidden>
-          <div class="primary-result"><span class="result-icon">⌖</span><div><span class="result-kicker">DIRECCIÓN MÁS PRÓXIMA</span><strong id="streetName">—</strong></div></div>
-          <div class="address-display"><span>NÚMERO DE PORTAL · ICV</span><strong id="streetNumber">—</strong><small id="streetMethod">—</small><small class="street-source-note">Nombre y portal consultados en el Callejero Digital Normalizado del ICV.</small></div>
+          <div class="primary-result"><span class="result-icon">⌖</span><div><span class="result-kicker">CALLE IDENTIFICADA</span><strong id="streetName">—</strong></div></div>
+          <div class="address-display"><span>DOMICILIO CATASTRAL DEL PUNTO · CONSULTA_RCCOOR</span><strong id="streetNumber">—</strong><small id="streetMethod">—</small><small class="street-source-note">El eje de la calle procede del ICV. El domicilio procede de la consulta oficial por coordenadas GPS, sin sustituirlo por un portal más cercano.</small></div>
           <div class="detail-list viario-details" id="streetViarioDetails"></div>
         </div>
         <div class="path-result" id="pathResult">
@@ -167,6 +167,7 @@
         <p class="cadastral-wfs-notes" id="cadastralWfsNotes" hidden></p>
         <p class="cadastral-note" id="cadastralNote">Se consultan exclusivamente datos catastrales públicos no protegidos.</p>
         <a class="cadastral-link" id="cadastralOpen" href="https://www.sedecatastro.gob.es/" target="_blank" rel="noopener noreferrer">Abrir Sede Electrónica del Catastro ↗</a>
+        <a class="cadastral-link" id="gvaViewerOpen" href="https://visor.gva.es/visor/?idioma=es" target="_blank" rel="noopener noreferrer">Abrir visor cartográfico GVA en estas coordenadas · pestañas Inf. General y Catastro ↗</a>
       </section>
 
       <section class="source-card">
@@ -187,6 +188,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=20" defer></script>
+  <script src="./app.js?v=24" defer></script>
 </body>
 </html>
