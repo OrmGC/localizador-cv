@@ -1,14 +1,9 @@
-# Localizador CV V34
+# Localizador CV V37
 
-## Novedad: visor GVA integrado
-- El visor cartográfico oficial de la Generalitat se carga automáticamente en un apartado de la pantalla cuando se obtiene la posición GPS.
-- Se utiliza la URL parametrizada `zoomXY=longitud,latitud,4326,18` para centrar el visor sobre la posición obtenida.
-- El mapa se incrusta mediante iframe y conserva los controles y herramientas del propio visor oficial: zoom, desplazamiento, capas y consultas de elementos, siempre que el servicio permita la integración en marcos.
-- Se mantiene un enlace alternativo para abrir el visor en una pestaña independiente y un botón para recargarlo.
-- La carga del mapa no altera las consultas de localización, CartoCiudad ni Catastro.
+## Corrección visible del selector de precisión
+Se ha rediseñado el selector como una lista vertical de tres opciones de ancho completo para evitar que la tercera opción quede oculta o fuera de pantalla en teléfonos. Las opciones 5, 10 y 20 metros están presentes en HTML; se conservan los mismos valores y la lógica de validación GPS. La opción predeterminada sigue siendo 5 m.
 
-## Limitación técnica importante
-La aplicación no puede controlar el interior del visor oficial ni eludir las políticas `X-Frame-Options` o `Content-Security-Policy` que establezca el servidor GVA. La documentación oficial ofrece también IDEVAPI para construir visores propios con Leaflet, WMS/WMTS y GeoJSON; si el iframe está bloqueado, la alternativa fiable es integrar un visor propio con IDEVAPI/servicios oficiales, no intentar saltarse la política del servidor. La respuesta de cabeceras no pudo verificarse desde este entorno.
+Se actualizan las referencias de recursos y la caché del service worker a V37.
 
-## Instalación
-Sube el contenido del ZIP raíz a la raíz del repositorio GitHub Pages, sustituyendo los archivos anteriores. La caché y los recursos se incrementan a V34.
+## Publicación
+Sube el contenido de este ZIP raíz directamente a la raíz del repositorio GitHub Pages, sustituyendo todos los archivos anteriores.

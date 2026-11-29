@@ -17,7 +17,7 @@
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=34">
+  <link rel="stylesheet" href="./styles.css?v=37">
 </head>
 <body>
   <div class="app-shell">
@@ -48,11 +48,12 @@
           </div>
           <span class="precision-pill" id="precisionPill">Objetivo ≤ 5 metros</span>
         </div>
-        <div class="precision-choice" role="group" aria-label="Precisión mínima para validar la posición">
-          <span class="muted-label">Precisión mínima requerida</span>
+        <fieldset class="precision-choice" aria-label="Precisión mínima para validar la posición">
+          <legend class="muted-label">Precisión mínima requerida</legend>
           <label><input type="radio" name="targetAccuracy" value="5" checked> 5 metros (más exigente)</label>
-          <label><input type="radio" name="targetAccuracy" value="10"> 10 metros (más flexible)</label>
-        </div>
+          <label><input type="radio" name="targetAccuracy" value="10"> 10 metros (intermedia)</label>
+          <label><input type="radio" name="targetAccuracy" value="20"> 20 metros (más flexible)</label>
+        </fieldset>
         <button class="locate-button" id="locateButton" type="button">
           <span class="button-icon" aria-hidden="true">◎</span>
           <span id="locateButtonText">Localizar mi posición</span>
@@ -160,6 +161,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=34" defer></script>
+  <script src="./app.js?v=37" defer></script>
 </body>
 </html>

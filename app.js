@@ -35,8 +35,41 @@ const state = {
   cadastre: null,
   altitude: null,
   elevationRequestId: 0,
-  elevationController: null
+  elevationController: null,
+  notificationPlayed: false,
+  audioContext: null
 };
+
+function unlockNotificationAudio() {
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return;
+  try {
+    if (!state.audioContext) state.audioContext = new AudioContextClass();
+    if (state.audioContext.state === 'suspended') state.audioContext.resume().catch(() => {});
+  } catch (_) { /* El sonido es opcional; no debe afectar a la localización. */ }
+}
+
+function playLocationNotification() {
+  if (state.notificationPlayed) return;
+  state.notificationPlayed = true;
+  const context = state.audioContext;
+  if (!context || context.state !== 'running') return;
+  try {
+    const now = context.currentTime;
+    [880, 1175].forEach((frequency, index) => {
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      const start = now + index * 0.13;
+      oscillator.type = 'sine';
+      oscillator.frequency.setValueAtTime(frequency, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.16, start + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.12);
+      oscillator.connect(gain); gain.connect(context.destination);
+      oscillator.start(start); oscillator.stop(start + 0.13);
+    });
+  } catch (_) { /* Fallo de audio no interrumpe el resultado GPS. */ }
+}
 
 function setGpsStatus(message, tone = 'muted') {
   const dot = $('gpsStatus').querySelector('.status-dot');
@@ -86,6 +119,8 @@ function stopWatching() {
 }
 
 function startLocation() {
+  state.notificationPlayed = false;
+  unlockNotificationAudio();
   if (!('geolocation' in navigator)) {
     setGpsStatus('Este navegador no ofrece geolocalización.', 'error');
     return;
@@ -2452,6 +2487,7 @@ async function runLookup(position, strictAccuracy) {
     }
     state.match = initialMatch;
     displayMatch(initialMatch);
+    playLocationNotification();
     setBusy(false);
     $('locateButtonText').textContent = 'Actualizar mi posición';
     if (match.type === 'not-found') {
@@ -3086,6 +3122,7 @@ async function copyText(text) {
 document.querySelectorAll('input[name="targetAccuracy"]').forEach(input => input.addEventListener('change', () => {
   state.targetAccuracyMeters = Number(input.value);
   $('precisionPill').textContent = `Objetivo ≤ ${state.targetAccuracyMeters} metros`;
+  if (state.bestPosition) updateAccuracy(state.bestPosition);
 }));
 $('locateButton').addEventListener('click', startLocation);
 $('approxButton').addEventListener('click', useApproximatePosition);
