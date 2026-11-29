@@ -1,5 +1,5 @@
 function normalizeLayerText(value){return String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();}
-const CONFIG={portalSnapLimitMeters:110,portalToStreetSnapLimitMeters:35,pkMarkerSnapLimitMeters:60};
+const CONFIG={portalSnapLimitMeters:110,portalToStreetSnapLimitMeters:22,pkMarkerSnapLimitMeters:100};
 function normalizedKey(value) {
   return String(value || '').toLocaleLowerCase('es').replace(/[^a-z0-9]/g, '');
 }
@@ -163,16 +163,20 @@ function nearestPortal(features, street, userPoint) {
     const props = feature.properties || {};
     const xy = pointFromFeature(feature);
     if (!xy) continue;
-    // Esquema oficial rtcvs_porpkvial: dtipo_porpk (1=Portal, 2=PK),
-    // id_vial, nombre, numero, extension y Portal_label.
+    // Esta consulta se realiza exclusivamente sobre Callejero.Portales.
+    // No reinterpretamos códigos enteros de dtipo_porpk como si fueran
+    // códigos de dominio documentados: el modelo publica Portal/Pk, pero no
+    // asigna aquí los valores numéricos. La capa consultada ya es Portales.
     const rawType = getProperty(props, [
       'dtipo_porpk', 'tipo_porpk', 'dtipo_porpK', 'dtipo_porpkvial',
       'tipo_portal_pk', 'tipo_portal', 'tipo_elemento', 'tipo'
     ]);
     const type = normalizeLayerText(rawType === undefined ? '' : rawType);
-    const numericType = Number(rawType);
-    const explicitlyPortal = /(^|\b)(portal|portals|portales)(\b|$)/.test(type) || numericType === 1;
-    const explicitlyPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type) || numericType === 2;
+    const portalLabel = getProperty(props, ['Portal_label', 'portal_label']);
+    const explicitlyPortal = /(^|\b)(portal|portals|portales)(\b|$)/.test(type) || portalLabel !== undefined;
+    // Solo se excluye un PK cuando el propio valor textual lo identifica.
+    // No se descartan portales por un código numérico no documentado.
+    const explicitlyPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type);
     if (explicitlyPk) continue;
     const rawNumber = getProperty(props, ['Portal_label', 'portal_label', 'numero', 'number', 'num', 'portal_numero', 'numero_portal']);
     const extension = getProperty(props, ['extension', 'ext', 'letra', 'sufijo']);
@@ -188,27 +192,30 @@ function nearestPortal(features, street, userPoint) {
     const sameId = Boolean(streetId && id && id === streetId);
     const sameName = Boolean(streetName && name && normalizeStreetForCompare(name) === streetName);
     const streetProjection = streetPaths.length ? nearestPath(xy, streetPaths) : null;
-    const liesOnStreet = Boolean(streetProjection && streetProjection.distance <= CONFIG.portalToStreetSnapLimitMeters);
-    // Preferencia estricta por el mismo id_vial; se admite el nombre idéntico
-    // como enlace secundario. Si faltan ambos, solo se acepta si el portal cae
-    // sobre el eje seleccionado y está cerca de la posición GPS.
-    const hasConflictingIds = Boolean(streetId && id && streetId !== id);
-    const linkedToStreet = sameId || sameName || (!streetId && !id && !name && liesOnStreet);
-    if (hasConflictingIds && !sameName) continue;
-    if (!linkedToStreet && !sameName) continue;
+    // Vinculación robusta: primero id_vial, después nombre exacto y, si el
+    // identificador no coincide entre las dos capas, proximidad geométrica
+    // estricta del punto de portal al eje seleccionado. La proximidad al GPS
+    // por sí sola nunca basta para asignar un portal.
+    const spatiallyLinked = Boolean(streetProjection
+      && streetProjection.distance <= CONFIG.portalToStreetSnapLimitMeters
+      && distance(userPoint, xy) <= CONFIG.portalSnapLimitMeters);
+    const linkedToStreet = sameId || sameName || spatiallyLinked;
+    if (!linkedToStreet) continue;
     portals.push({
       feature, props, xy, id, name, number,
       postalCode: getProperty(props, ['codigo_postal', 'cod_postal', 'codpostal', 'cpostal', 'postal_code', 'postcode', 'cp']) || '',
       municipality: getProperty(props, ['municipio', 'municipi', 'nombre_municipio', 'nom_municipi', 'nom_municipio', 'municipality', 'nommun']) || '',
       distance: distance(userPoint, xy),
       streetAxisDistance: streetProjection ? streetProjection.distance : null,
-      sameStreet: Boolean(sameId || sameName || linkedToStreet),
+      sameStreet: Boolean(sameId || sameName || spatiallyLinked),
+      linkMethod: sameId ? 'id_vial' : sameName ? 'nombre de vía' : 'coincidencia geométrica con el eje (≤22 m)',
       isPortal: Boolean(explicitlyPortal || (!explicitlyPk && number))
     });
   }
   portals.sort((a, b) => Number(b.sameStreet) - Number(a.sameStreet) || a.distance - b.distance);
   return portals[0] || null;
 }
+
 function findNearestPk(features, idVial, userPoint) {
   const matches = [];
   for (const feature of features) {
@@ -271,9 +278,9 @@ const interp=interpolatePk(pkFeatures,road,[501000,4300000]);
 if(!interp || Math.abs(interp.km-11)>0.001) throw new Error('PK interpolation test failed: '+JSON.stringify(interp));
 const street={id:'123.0',name:'Calle Mayor',projection:{path:roadLine}};
 const portals=[
- {properties:{id_vial:123,dtipo_porpk:2,nombre:'Calle Mayor',numero:'11'},geometry:{type:'Point',coordinates:[501001,4300000]}},
+ {properties:{id_vial:999,dtipo_porpk:2,nombre:'',numero:'22',Portal_label:'22'},geometry:{type:'Point',coordinates:[501005,4300001]}},
  {properties:{id_vial:'123.0',dtipo_porpk:1,nombre:'Calle Mayor',numero:'24',extension:'A',Portal_label:'24 A'},geometry:{type:'Point',coordinates:[501010,4300000]}}
 ];
 const portal=nearestPortal(portals,street,[501005,4300000]);
-if(!portal || portal.number!=='24 A' || !portal.sameStreet) throw new Error('Portal association test failed: '+JSON.stringify(portal));
+if(!portal || portal.number!=='22' || !portal.sameStreet || !portal.linkMethod.startsWith('coincidencia geométrica con el eje')) throw new Error('Portal association test failed: '+JSON.stringify(portal));
 console.log(JSON.stringify({interpolatedPk:interp.km,portalNumber:portal.number,portalId:portal.id}));

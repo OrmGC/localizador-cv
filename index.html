@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, PK, parcelas, direcciones y construcciones catastrales oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=25">
+  <link rel="manifest" href="./manifest.json?v=26">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=25">
+  <link rel="stylesheet" href="./styles.css?v=26">
 </head>
 <body>
   <div class="app-shell">
@@ -48,6 +48,11 @@
           </div>
           <span class="precision-pill" id="precisionPill">Objetivo ≤ 5 metros</span>
         </div>
+        <div class="precision-choice" role="group" aria-label="Precisión mínima para validar la posición">
+          <span class="muted-label">Precisión mínima requerida</span>
+          <label><input type="radio" name="targetAccuracy" value="5" checked> 5 metros (más exigente)</label>
+          <label><input type="radio" name="targetAccuracy" value="10"> 10 metros (más flexible)</label>
+        </div>
         <button class="locate-button" id="locateButton" type="button">
           <span class="button-icon" aria-hidden="true">◎</span>
           <span id="locateButtonText">Localizar mi posición</span>
@@ -61,10 +66,10 @@
           <div class="cadastre-access-copy">
             <span class="eyebrow">CARTOGRAFÍA CATASTRAL OFICIAL</span>
             <strong>Consulta la parcela donde se encuentra tu posición</strong>
-            <small id="cadastreMapStatus" aria-live="polite">Abre el visor GVA centrado en el punto GPS. Mantiene disponibles las pestañas Inf. General y Catastro (WMS).</small>
+            <small id="cadastreMapStatus" aria-live="polite">Abre directamente el visor cartográfico de Catastro en las coordenadas GPS capturadas.</small>
           </div>
           <button type="button" class="cadastre-map-button" id="openCadastreMap" aria-describedby="cadastreMapStatus" disabled>
-            <span aria-hidden="true">▧</span> Abrir visor GVA en esta ubicación <span aria-hidden="true">↗</span>
+            <span aria-hidden="true">▧</span> Abrir visor del Catastro en esta ubicación <span aria-hidden="true">↗</span>
           </button>
         </div>
         <div class="accuracy-row" id="accuracyRow" hidden>
@@ -76,7 +81,7 @@
           <span id="accuracyWarningText">La posición todavía no cumple el umbral estricto. Puedes esperar a que mejore o aceptar la lectura actual. En interiores, el umbral estricto puede bloquear la localización; para un uso práctico, puedes aceptar esta lectura sabiendo que será menos precisa.</span>
         </div>
         <button class="accept-approx-button" id="approxButton" type="button" hidden>Aceptar de todos modos</button>
-        <p class="fine-print">La posición solo se valida automáticamente cuando Android comunica una precisión de 5 metros o mejor. El botón de aceptación permite continuar bajo tu responsabilidad cuando la precisión sea peor; puede ser útil en interiores.</p>
+        <p class="fine-print">La posición se valida automáticamente cuando el dispositivo comunica una precisión igual o mejor que el umbral seleccionado. El botón de aceptación permite continuar bajo tu responsabilidad cuando la precisión sea peor; puede ser útil en interiores.</p>
       </section>
 
       <section class="coordinates-card" id="coordinatesCard" hidden>
@@ -166,7 +171,7 @@
         </div>
         <p class="cadastral-wfs-notes" id="cadastralWfsNotes" hidden></p>
         <p class="cadastral-note" id="cadastralNote">Se consultan exclusivamente datos catastrales públicos no protegidos.</p>
-        <a class="cadastral-link" id="cadastralOpen" href="https://www.sedecatastro.gob.es/" target="_blank" rel="noopener noreferrer">Abrir Sede Electrónica del Catastro ↗</a>
+        <a class="cadastral-link" id="cadastralOpen" href="https://www.sedecatastro.gob.es/" target="_blank" rel="noopener noreferrer">Abrir visor cartográfico del Catastro en estas coordenadas ↗</a>
         <a class="cadastral-link" id="gvaViewerOpen" href="https://visor.gva.es/visor/?idioma=es" target="_blank" rel="noopener noreferrer">Abrir visor cartográfico GVA en estas coordenadas · pestañas Inf. General y Catastro ↗</a>
       </section>
 
@@ -188,6 +193,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=25" defer></script>
+  <script src="./app.js?v=26" defer></script>
 </body>
 </html>

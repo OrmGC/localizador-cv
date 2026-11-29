@@ -2,14 +2,13 @@
 
 const CONFIG = {
   wfsUrl: 'https://terramapas.icv.gva.es/0901_Viarias',
-  strictAccuracyMeters: 5,
   searchRadiusMeters: 2200,
   roadSnapLimitMeters: 55,
   streetSnapLimitMeters: 125,
   portalSnapLimitMeters: 110,
-  portalToStreetSnapLimitMeters: 35,
-  pkMarkerSnapLimitMeters: 60,
-  pkSearchRadiusMeters: 12000,
+  portalToStreetSnapLimitMeters: 22,
+  pkMarkerSnapLimitMeters: 100,
+  pkSearchRadiusMeters: 20000,
   roadNetworkRadiusMeters: 12000,
   pathSnapLimitMeters: 35,
   // After manual acceptance, repeat the cartographic query only when the
@@ -22,6 +21,7 @@ const CONFIG = {
 const $ = id => document.getElementById(id);
 const state = {
   watchId: null,
+  targetAccuracyMeters: 5,
   bestPosition: null,
   currentPosition: null,
   match: null,
@@ -55,6 +55,7 @@ function toast(message) {
 function setBusy(isBusy, buttonLabel) {
   state.busy = isBusy;
   $('locateButton').disabled = isBusy;
+  document.querySelectorAll('input[name="targetAccuracy"]').forEach(input => { input.disabled = isBusy; });
   $('locateButtonText').textContent = buttonLabel || (isBusy ? 'Buscando posición…' : 'Localizar mi posición');
 }
 
@@ -63,8 +64,9 @@ function updateAccuracy(position) {
   $('accuracyRow').hidden = false;
   $('accuracyValue').textContent = Number.isFinite(accuracy) ? `± ${accuracy.toFixed(1)} metros` : 'No disponible';
   $('accuracyBar').style.width = `${Math.max(3, Math.min(100, (1 - Math.min(accuracy, 50) / 50) * 100))}%`;
-  const accurate = Number.isFinite(accuracy) && accuracy <= CONFIG.strictAccuracyMeters;
-  $('precisionPill').textContent = accurate ? 'Umbral ≤ 5 m' : 'Precisión > 5 m';
+  const accurate = Number.isFinite(accuracy) && accuracy <= state.targetAccuracyMeters;
+  $('precisionPill').textContent = `Umbral ≤ ${state.targetAccuracyMeters} m`;
+  $('accuracyWarning').querySelector('strong').textContent = `Precisión superior a ${state.targetAccuracyMeters} metros`;
   $('precisionPill').classList.toggle('warning', !accurate);
   $('accuracyBar').style.background = accurate ? '#22a47d' : '#d89a39';
   $('accuracyWarning').hidden = accurate;
@@ -94,6 +96,8 @@ function startLocation() {
     return;
   }
   stopWatching();
+  const selectedAccuracy = document.querySelector('input[name="targetAccuracy"]:checked');
+  state.targetAccuracyMeters = selectedAccuracy ? Number(selectedAccuracy.value) : 5;
   state.lookupRequestId += 1; // invalidate any older WFS request still in flight
   state.bestPosition = null;
   state.currentPosition = null;
@@ -117,7 +121,7 @@ function startLocation() {
   $('cadastralCard').hidden = true;
   $('accuracyRow').hidden = true;
   setBusy(true, 'Buscando señal GPS…');
-  setGpsStatus('Buscando ubicación con máxima precisión. La búsqueda no tiene límite de tiempo; puedes aceptar una lectura superior a 5 m y la app seguirá buscando.', 'waiting');
+  setGpsStatus(`Buscando ubicación. La posición se validará automáticamente con precisión de ${state.targetAccuracyMeters} metros o mejor. La búsqueda no tiene límite de tiempo; también puedes aceptar una lectura menos precisa.`, 'waiting');
 
   // Deliberately omit the `timeout` option: its default is Infinity. A GPS
   // timeout must not cancel the continuous watch, especially indoors.
@@ -151,13 +155,13 @@ function onPosition(position) {
     updateAccuracy(position);
     state.currentPosition = position;
     showCoordinates(position);
-    if (accuracy <= CONFIG.strictAccuracyMeters) {
+    if (accuracy <= state.targetAccuracyMeters) {
       state.acceptedLowAccuracy = false;
       state.bestPosition = position;
       state.currentPosition = position;
       showCoordinates(position);
       stopWatching();
-      setGpsStatus(`Precisión de ± ${accuracy.toFixed(1)} metros: umbral de 5 m cumplido. Consultando cartografía…`, 'good');
+      setGpsStatus(`Precisión de ± ${accuracy.toFixed(1)} metros: umbral de ${state.targetAccuracyMeters} m cumplido. Consultando cartografía…`, 'good');
       $('approxButton').hidden = true;
       setBusy(true, 'Consultando cartografía…');
       runLookup(position, true);
@@ -170,17 +174,17 @@ function onPosition(position) {
   }
 
   // Before manual acceptance, keep the most accurate reading while waiting
-  // indefinitely for the strict 5 m threshold.
+  // indefinitely for the user-selected accuracy threshold.
   const best = state.bestPosition;
   const bestAccuracy = Number(best.coords.accuracy);
   updateAccuracy(best);
 
-  if (bestAccuracy <= CONFIG.strictAccuracyMeters) {
+  if (bestAccuracy <= state.targetAccuracyMeters) {
     state.acceptedLowAccuracy = false;
     state.currentPosition = best;
     showCoordinates(best);
     stopWatching();
-    setGpsStatus(`Precisión de ± ${bestAccuracy.toFixed(1)} metros: umbral de 5 m cumplido. Consultando cartografía…`, 'good');
+    setGpsStatus(`Precisión de ± ${bestAccuracy.toFixed(1)} metros: umbral de ${state.targetAccuracyMeters} m cumplido. Consultando cartografía…`, 'good');
     $('approxButton').hidden = true;
     setBusy(true, 'Consultando cartografía…');
     runLookup(best, true);
@@ -188,7 +192,7 @@ function onPosition(position) {
   }
 
   if (isBetter) {
-    setGpsStatus(`Señal recibida: ± ${bestAccuracy.toFixed(1)} metros. Continúo buscando una precisión de 5 m o mejor, sin límite de tiempo.`, 'waiting');
+    setGpsStatus(`Señal recibida: ± ${bestAccuracy.toFixed(1)} metros. Continúo buscando una precisión de ${state.targetAccuracyMeters} m o mejor, sin límite de tiempo.`, 'waiting');
   }
   $('approxButton').hidden = false;
   setBusy(false);
@@ -214,11 +218,11 @@ function onLocationError(error) {
 function useApproximatePosition() {
   if (!state.bestPosition) return;
   const accuracy = Number(state.bestPosition.coords.accuracy);
-  if (!Number.isFinite(accuracy) || accuracy <= CONFIG.strictAccuracyMeters) return;
+  if (!Number.isFinite(accuracy) || accuracy <= state.targetAccuracyMeters) return;
   state.acceptedLowAccuracy = true;
   state.currentPosition = state.bestPosition;
   // IMPORTANT: do not stop watchPosition here. It remains active indefinitely
-  // and a later fix <= 5 m automatically replaces the manually accepted fix.
+  // and a later fix within the selected threshold replaces the accepted fix.
   updateAccuracy(state.currentPosition);
   $('accuracyWarning').hidden = false;
   showCoordinates(state.currentPosition);
@@ -358,9 +362,9 @@ function updateCadastreMapStatus(cadastre) {
   } else if (cadastre && cadastre.parcelReference && cadastre.pointMethod && cadastre.pointMethod.includes('GetFeatureInfo')) {
     node.textContent = `GetFeatureInfo ha identificado la parcela ${cadastre.parcelReference} en el píxel GPS. Se utiliza como alternativa a Consulta_RCCOOR.`;
   } else if (cadastre && cadastre.status === 'error') {
-    node.textContent = 'No se ha podido leer Consulta_RCCOOR ni GetFeatureInfo. Abre el visor GVA en estas coordenadas y comprueba la pestaña Catastro.';
+    node.textContent = 'No se ha podido leer Consulta_RCCOOR ni GetFeatureInfo. Puedes abrir el visor cartográfico del Catastro con las coordenadas GPS.';
   } else if (cadastre && cadastre.status === 'not-found') {
-    node.textContent = 'Consulta_RCCOOR no ha encontrado una parcela que contenga el punto GPS. Puedes abrir el visor GVA para comprobar manualmente el edificio.';
+    node.textContent = 'Consulta_RCCOOR no ha encontrado una parcela que contenga el punto GPS. Puedes abrir el visor cartográfico del Catastro en las coordenadas capturadas.';
   } else {
     node.textContent = 'Posición aceptada. Se está consultando la parcela que contiene las coordenadas GPS.';
   }
@@ -1041,11 +1045,13 @@ function interpolatePk(pkFeatures, road, userPoint) {
   for (const feature of pkFeatures) {
     const props = feature.properties || {};
     const id = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
-    if (road.id && id !== road.id) continue;
     const xy = pointFromFeature(feature);
     if (!xy) continue;
     const proj = projectOnLine(xy, path);
     if (!proj || proj.distance > CONFIG.pkMarkerSnapLimitMeters) continue;
+    // Prefer the same id_vial; if the service omits or serializes it differently,
+    // retain only PK markers physically snapped to this exact road geometry.
+    if (road.id && id && id !== road.id && proj.distance > 12) continue;
     const raw = getProperty(props, ['Numero_pk', 'numero_pk', 'numero', 'pk']);
     const km = numberOrNull(raw);
     if (km === null) continue;
@@ -1083,7 +1089,7 @@ function callejeroVialId(props) {
     'id_vial', 'idvial', 'id_via', 'idvia', 'id_calle', 'idcalle',
     'vial_id', 'vialid', 'id_del_vial', 'cod_via', 'codigo_via', 'codi_via',
     'codi_vial', 'cod_vial', 'codigo_calle', 'cod_calle', 'street_id', 'road_id',
-    'id_tramo', 'idtramo', 'id_callejero'
+    'id_tramo', 'idtramo', 'id_callejero', 'id_vial_origen', 'idvial_origen', 'id_via_origen', 'id_viaje', 'id_vial_ref'
   ]));
 }
 
@@ -1147,16 +1153,20 @@ function nearestPortal(features, street, userPoint) {
     const props = feature.properties || {};
     const xy = pointFromFeature(feature);
     if (!xy) continue;
-    // Esquema oficial rtcvs_porpkvial: dtipo_porpk (1=Portal, 2=PK),
-    // id_vial, nombre, numero, extension y Portal_label.
+    // Esta consulta se realiza exclusivamente sobre Callejero.Portales.
+    // No reinterpretamos códigos enteros de dtipo_porpk como si fueran
+    // códigos de dominio documentados: el modelo publica Portal/Pk, pero no
+    // asigna aquí los valores numéricos. La capa consultada ya es Portales.
     const rawType = getProperty(props, [
       'dtipo_porpk', 'tipo_porpk', 'dtipo_porpK', 'dtipo_porpkvial',
       'tipo_portal_pk', 'tipo_portal', 'tipo_elemento', 'tipo'
     ]);
     const type = normalizeLayerText(rawType === undefined ? '' : rawType);
-    const numericType = Number(rawType);
-    const explicitlyPortal = /(^|\b)(portal|portals|portales)(\b|$)/.test(type) || numericType === 1;
-    const explicitlyPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type) || numericType === 2;
+    const portalLabel = getProperty(props, ['Portal_label', 'portal_label']);
+    const explicitlyPortal = /(^|\b)(portal|portals|portales)(\b|$)/.test(type) || portalLabel !== undefined;
+    // Solo se excluye un PK cuando el propio valor textual lo identifica.
+    // No se descartan portales por un código numérico no documentado.
+    const explicitlyPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type);
     if (explicitlyPk) continue;
     const rawNumber = getProperty(props, ['Portal_label', 'portal_label', 'numero', 'number', 'num', 'portal_numero', 'numero_portal']);
     const extension = getProperty(props, ['extension', 'ext', 'letra', 'sufijo']);
@@ -1172,21 +1182,23 @@ function nearestPortal(features, street, userPoint) {
     const sameId = Boolean(streetId && id && id === streetId);
     const sameName = Boolean(streetName && name && normalizeStreetForCompare(name) === streetName);
     const streetProjection = streetPaths.length ? nearestPath(xy, streetPaths) : null;
-    const liesOnStreet = Boolean(streetProjection && streetProjection.distance <= CONFIG.portalToStreetSnapLimitMeters);
-    // Preferencia estricta por el mismo id_vial; se admite el nombre idéntico
-    // como enlace secundario. Si faltan ambos, solo se acepta si el portal cae
-    // sobre el eje seleccionado y está cerca de la posición GPS.
-    const hasConflictingIds = Boolean(streetId && id && streetId !== id);
-    const linkedToStreet = sameId || sameName || (!streetId && !id && !name && liesOnStreet);
-    if (hasConflictingIds && !sameName) continue;
-    if (!linkedToStreet && !sameName) continue;
+    // Vinculación robusta: primero id_vial, después nombre exacto y, si el
+    // identificador no coincide entre las dos capas, proximidad geométrica
+    // estricta del punto de portal al eje seleccionado. La proximidad al GPS
+    // por sí sola nunca basta para asignar un portal.
+    const spatiallyLinked = Boolean(streetProjection
+      && streetProjection.distance <= CONFIG.portalToStreetSnapLimitMeters
+      && distance(userPoint, xy) <= CONFIG.portalSnapLimitMeters);
+    const linkedToStreet = sameId || sameName || spatiallyLinked;
+    if (!linkedToStreet) continue;
     portals.push({
       feature, props, xy, id, name, number,
       postalCode: getProperty(props, ['codigo_postal', 'cod_postal', 'codpostal', 'cpostal', 'postal_code', 'postcode', 'cp']) || '',
       municipality: getProperty(props, ['municipio', 'municipi', 'nombre_municipio', 'nom_municipi', 'nom_municipio', 'municipality', 'nommun']) || '',
       distance: distance(userPoint, xy),
       streetAxisDistance: streetProjection ? streetProjection.distance : null,
-      sameStreet: Boolean(sameId || sameName || linkedToStreet),
+      sameStreet: Boolean(sameId || sameName || spatiallyLinked),
+      linkMethod: sameId ? 'id_vial' : sameName ? 'nombre de vía' : 'coincidencia geométrica con el eje (≤22 m)',
       isPortal: Boolean(explicitlyPortal || (!explicitlyPk && number))
     });
   }
@@ -1952,7 +1964,7 @@ async function queryCadastralParcel(position) {
   } else {
     return {
       status: 'error',
-      message: `Catastro no ha podido identificar una parcela en las coordenadas GPS. Consulta_RCCOOR: ${coordinateWarning}. GetFeatureInfo WMS: ${wmsWarning}. No se utilizará una parcela ni un portal por proximidad. Abre el visor GVA para comprobar el punto.`,
+      message: `Catastro no ha podido identificar una parcela en las coordenadas GPS. Consulta_RCCOOR: ${coordinateWarning}. GetFeatureInfo WMS: ${wmsWarning}. No se utilizará una parcela ni un portal por proximidad. Abre el visor cartográfico del Catastro para comprobar el punto.`,
       source: 'Dirección General del Catastro · Consulta_RCCOOR y WMS GetFeatureInfo',
       pointMethod: 'Consulta puntual no disponible', coordinateWarning, wmsWarning,
       directWmsUrl, parcelReference: '', reference: ''
@@ -2230,9 +2242,7 @@ function displayCadastral(info) {
   if (gvaLink) gvaLink.href = buildGvaViewerUrl(state.currentPosition);
   $('cadastralReference').textContent = info && info.reference ? info.reference : '—';
   const reference = info && (info.parcelReference || info.reference);
-  $('cadastralOpen').href = reference
-    ? `https://www.sedecatastro.gob.es/CYCBienInmueble/OVCListaBienes.aspx?refcat=${encodeURIComponent(reference)}`
-    : 'https://www.sedecatastro.gob.es/';
+  $('cadastralOpen').href = state.currentPosition ? buildCatastroMapUrl(state.currentPosition, info) : 'https://www1.sedecatastro.gob.es/Cartografia/mapa.aspx?buscar=S';
   if (!info || info.status === 'loading') {
     $('cadastralStatus').textContent = 'Consultando la parcela por coordenadas y recuperando cartografía INSPIRE del Catastro…';
     $('cadastralStatus').className = 'cadastral-status loading';
@@ -2782,7 +2792,7 @@ function displayMatch(match) {
     : match.type === 'street' ? 'Calle localizada'
       : match.type === 'path' ? 'Camino localizado' : 'Sin coincidencia próxima';
   const badge = $('resultBadge');
-  badge.textContent = match.strictAccuracy ? 'GPS ≤ 5 m' : 'GPS > 5 m';
+  badge.textContent = match.strictAccuracy ? `GPS ≤ ${state.targetAccuracyMeters} m` : `GPS > ${state.targetAccuracyMeters} m`; 
   badge.classList.toggle('warning', !match.strictAccuracy);
   $('resultNote').className = 'result-note';
   displayPathInfo(match.pathInfo, match.position, match.type);
@@ -2832,7 +2842,7 @@ function displayMatch(match) {
   }
 
   if (!match.strictAccuracy) {
-    $('resultNote').textContent = `BAJA PRECISIÓN ACEPTADA: Android comunicó ± ${match.accuracy.toFixed(1)} metros, por encima del umbral estricto de 5 metros. La posición se ha utilizado porque has pulsado «Aceptar de todos modos». La búsqueda GPS continúa activa hasta conseguir una lectura mejor. ${$('resultNote').textContent}`;
+    $('resultNote').textContent = `BAJA PRECISIÓN ACEPTADA: Android comunicó ± ${match.accuracy.toFixed(1)} metros, por encima del umbral seleccionado de ${state.targetAccuracyMeters} metros. La posición se ha utilizado porque has pulsado «Aceptar de todos modos». La búsqueda GPS continúa activa hasta conseguir una lectura mejor. ${$('resultNote').textContent}`;
     $('resultNote').classList.remove('good');
   } else {
     $('resultNote').classList.add('good');
@@ -2864,7 +2874,7 @@ function viarioTextLines(match) {
 function resultAsText() {
   const p = state.currentPosition;
   if (!p) return '';
-  const coords = `Fecha y hora de adquisición: ${formatAcquisitionTime(p)}\nLatitud: ${p.coords.latitude.toFixed(7)}\nLongitud: ${p.coords.longitude.toFixed(7)}\nPrecisión GPS: ± ${p.coords.accuracy.toFixed(1)} metros${p.coords.accuracy > CONFIG.strictAccuracyMeters ? ' (baja precisión aceptada manualmente)' : ' (umbral de 5 metros cumplido)'}\n${altitudeText()}`;
+  const coords = `Fecha y hora de adquisición: ${formatAcquisitionTime(p)}\nLatitud: ${p.coords.latitude.toFixed(7)}\nLongitud: ${p.coords.longitude.toFixed(7)}\nPrecisión GPS: ± ${p.coords.accuracy.toFixed(1)} metros${p.coords.accuracy > state.targetAccuracyMeters ? ' (baja precisión aceptada manualmente)' : ` (umbral de ${state.targetAccuracyMeters} metros cumplido)`}\n${altitudeText()}`;
   const match = state.match;
   if (!match) return coords;
   let details = '';
@@ -2893,7 +2903,7 @@ function reportSections() {
     { type: 'heading', text: 'ADQUISICIÓN DE LA POSICIÓN' },
     { type: 'row', text: `Fecha y hora: ${formatAcquisitionTime(p)}` },
     { type: 'row', text: `Precisión GPS: ± ${accuracy.toFixed(1)} metros` },
-    { type: 'row', text: `Validación: ${accuracy <= CONFIG.strictAccuracyMeters ? 'umbral estricto de 5 m cumplido' : 'baja precisión aceptada manualmente; GPS sigue buscando una lectura mejor'}` },
+    { type: 'row', text: `Validación: ${accuracy <= state.targetAccuracyMeters ? `umbral de ${state.targetAccuracyMeters} m cumplido` : 'baja precisión aceptada manualmente; GPS sigue buscando una lectura mejor'}` },
     { type: 'heading', text: 'COORDENADAS GEOGRÁFICAS · WGS84' },
     { type: 'row', text: `Latitud: ${p.coords.latitude.toFixed(7)}` },
     { type: 'row', text: `Longitud: ${p.coords.longitude.toFixed(7)}` },
@@ -2934,7 +2944,7 @@ function reportSections() {
     sections.push({ type: 'heading', text: 'INFORMACIÓN PARCELARIA · DIRECCIÓN GENERAL DEL CATASTRO' });
     cadastreRows.forEach(line => sections.push({ type: 'row', text: line }));
   }
-  if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a 5 m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
+  if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a ${state.targetAccuracyMeters} m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
   if (match.type === 'road' && match.interpolated) sections.push({ type: 'note', text: 'El PK interpolado es una estimación geométrica y no un dato certificado emitido directamente por el ICV.' });
   sections.push({ type: 'footer', text: 'Fuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · IGN/CNIG MDT05. Coordenadas WGS84.' });
   return sections;
@@ -3055,6 +3065,10 @@ async function copyText(text) {
   }
 }
 
+document.querySelectorAll('input[name="targetAccuracy"]').forEach(input => input.addEventListener('change', () => {
+  state.targetAccuracyMeters = Number(input.value);
+  $('precisionPill').textContent = `Objetivo ≤ ${state.targetAccuracyMeters} metros`;
+}));
 $('locateButton').addEventListener('click', startLocation);
 $('approxButton').addEventListener('click', useApproximatePosition);
 $('copyCoordinates').addEventListener('click', () => {
@@ -3065,24 +3079,22 @@ document.querySelectorAll('[data-copy]').forEach(button => button.addEventListen
   const node = $(button.dataset.copy);
   if (node) copyText(node.textContent);
 }));
-function buildCatastroMapUrl(cadastre) {
-  const reference = String(cadastre && (cadastre.parcelReference || cadastre.reference) || '').trim().toUpperCase();
-  if (!/^[A-Z0-9]{14,20}$/.test(reference)) {
-    throw new Error('Catastro todavía no ha devuelto una referencia de parcela válida para esta posición.');
-  }
-  // Official SEC parcel deep-link pattern: open cartography focused on the
-  // 14-character parcel reference returned by Consulta_RCCOOR.
-  const parcelReference = reference.slice(0, 14);
+function buildCatastroMapUrl(position, cadastre) {
+  if (!position || !position.coords) throw new Error('No hay coordenadas GPS disponibles.');
+  const lon = Number(position.coords.longitude);
+  const lat = Number(position.coords.latitude);
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) throw new Error('Las coordenadas GPS no son válidas.');
+  // The SEC viewer supports coordinate-based location through its coordinate
+  // locator. These parameters pass the captured WGS84 point to the map page;
+  // when a parcel reference is available it is included as a secondary locator.
   const url = new URL('https://www1.sedecatastro.gob.es/Cartografia/mapa.aspx');
-  url.searchParams.set('refcat', parcelReference);
-  url.searchParams.set('from', 'OVCBusqueda');
-  url.searchParams.set('pest', 'rc');
-  url.searchParams.set('final', '');
-  url.searchParams.set('RCCompleta', parcelReference);
-  if (cadastre && cadastre.provinceCode) url.searchParams.set('del', String(cadastre.provinceCode).padStart(2, '0'));
-  if (cadastre && cadastre.municipalityCode) url.searchParams.set('mun', String(cadastre.municipalityCode).padStart(3, '0'));
-  url.searchParams.set('ZV', 'NO');
-  url.searchParams.set('anyoZV', '');
+  url.searchParams.set('buscar', 'S');
+  url.searchParams.set('coordx', lon.toFixed(7));
+  url.searchParams.set('coordy', lat.toFixed(7));
+  url.searchParams.set('epsg', '4326');
+  url.searchParams.set('zoom', '18');
+  const reference = String(cadastre && (cadastre.parcelReference || cadastre.reference) || '').trim().toUpperCase();
+  if (/^[A-Z0-9]{14,20}$/.test(reference)) url.searchParams.set('refcat', reference.slice(0, 14));
   return url.toString();
 }
 
@@ -3092,15 +3104,13 @@ $('openCadastreMap').addEventListener('click', () => {
     return;
   }
   try {
-    // Abrir el visor GVA, no solo el endpoint WMS. Así el usuario ve las dos
-    // pestañas del visor ('Inf. General' y 'Catastro (WMS)') en el mismo punto.
-    // No añadir modoI=sinGC porque oculta esas pestañas.
-    const url = buildGvaViewerUrl(state.currentPosition);
+    // Abrir directamente el visor cartográfico oficial de Catastro en el punto GPS.
+    const url = buildCatastroMapUrl(state.currentPosition, state.cadastre);
     const mapWindow = window.open(url, '_blank');
     if (mapWindow) mapWindow.opener = null;
     else window.location.assign(url);
   } catch (error) {
-    toast(error.message || 'No se ha podido abrir el visor cartográfico GVA.');
+    toast(error.message || 'No se ha podido abrir el visor cartográfico del Catastro.');
   }
 });
 $('copyResult').addEventListener('click', () => copyText(resultAsText()));
