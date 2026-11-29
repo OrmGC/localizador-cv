@@ -271,3 +271,7 @@ const portals=[
 const portal=nearestPortal(portals,street,[501005,4300000]);
 if(!portal || portal.number!=='24 A' || !portal.sameStreet || portal.linkMethod!=='id_vial exacto') throw new Error('Portal association test failed: '+JSON.stringify(portal));
 console.log(JSON.stringify({interpolatedPk:interp.km,portalNumber:portal.number,portalId:portal.id}));
+
+function streetNamesCompatible(a,b){const norm=v=>String(v||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/\b(calle|carrer|avenida|avinguda|avda|av\.?|paseo|passeig|plaza|placa|ronda|travesia|travessia|callejon|camino|carretera|ctra|c\.?|cl\.?|pza)\b/g,' ').replace(/\b(de|del|la|las|los|el|d|l)\b/g,' ').replace(/[^a-z0-9]+/g,' ').trim().replace(/\s+/g,' ');const x=norm(a),y=norm(b);if(!x||!y)return false;if(x===y||x.includes(y)||y.includes(x))return true;const aa=new Set(x.split(' ').filter(z=>z.length>1)),bb=new Set(y.split(' ').filter(z=>z.length>1));return [...aa].filter(z=>bb.has(z)).length/Math.max(aa.size,bb.size)>=.67;}
+if(!streetNamesCompatible('Avenida de las Cortes Valencianas','Avda Cortes Valencianas')) throw new Error('street alias comparison failed');
+if(streetNamesCompatible('Calle Mayor','Calle San Juan')) throw new Error('different streets must not match');

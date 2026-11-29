@@ -2018,8 +2018,32 @@ async function queryCadastralParcel(position) {
 
 function normalizeStreetForCompare(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase().replace(/\b(calle|carrer|avenida|avinguda|paseo|passeig|plaza|placa|ronda|travesia|travessia)\b/g, '')
+    .toLowerCase()
+    .replace(/\b(calle|carrer|avenida|avinguda|avda|av\.?|paseo|passeig|plaza|placa|ronda|travesia|travessia|callejon|camino|carretera|ctra|c\.?|cl\.?|pza)\b/g, ' ')
+    .replace(/\b(de|del|la|las|los|el|d|l)\b/g, ' ')
     .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+}
+
+function streetNamesCompatible(a, b) {
+  const na = normalizeStreetForCompare(a), nb = normalizeStreetForCompare(b);
+  if (!na || !nb) return false;
+  if (na === nb || na.includes(nb) || nb.includes(na)) return true;
+  const aa = new Set(na.split(' ').filter(x => x.length > 1));
+  const bb = new Set(nb.split(' ').filter(x => x.length > 1));
+  const overlap = [...aa].filter(x => bb.has(x)).length;
+  return overlap / Math.max(aa.size, bb.size) >= 0.67;
+}
+
+function unpackCartoCiudadResult(data) {
+  if (Array.isArray(data)) return data[0] || null;
+  if (!data || typeof data !== 'object') return null;
+  if (data.type || data.portalNumber !== undefined || data.geom) return data;
+  for (const key of ['result', 'results', 'data', 'features', 'candidates']) {
+    const value = data[key];
+    if (Array.isArray(value) && value.length) return value[0].properties || value[0];
+    if (value && typeof value === 'object') return value.properties || value;
+  }
+  return null;
 }
 
 async function queryCartoCiudadPortal(lon, lat, streetName, accuracy) {
@@ -2029,17 +2053,25 @@ async function queryCartoCiudadPortal(lon, lat, streetName, accuracy) {
   const response = await fetch(url.toString(), { headers: { Accept: 'application/json' }, cache: 'no-store' });
   if (!response.ok) throw new Error(`CartoCiudad HTTP ${response.status}`);
   const data = await response.json();
-  const item = Array.isArray(data) ? data[0] : data;
-  if (!item || String(item.type || '').toLowerCase() !== 'portal' || item.portalNumber === null || item.portalNumber === undefined || item.noNumber) return null;
-  const portalLat = Number(item.lat);
-  const portalLon = Number(item.lng);
-  if (!Number.isFinite(portalLat) || !Number.isFinite(portalLon)) return null;
+  const item = unpackCartoCiudadResult(data);
+  if (!item) return { rejected: 'CartoCiudad no devolvió un resultado interpretable.' };
+  const type = String(item.type || item.tipo || '').toLowerCase();
+  if (type !== 'portal') return { rejected: `CartoCiudad devolvió tipo «${type || 'sin tipo'}», no un portal.` };
+  if (item.portalNumber === null || item.portalNumber === undefined || String(item.portalNumber).trim() === '' || item.noNumber === true || String(item.noNumber).toLowerCase() === 'true')
+    return { rejected: 'CartoCiudad encontró un portal, pero no publica número.' };
+  let portalLat = Number(item.lat), portalLon = Number(item.lng);
+  if ((!Number.isFinite(portalLat) || !Number.isFinite(portalLon)) && typeof item.geom === 'string') {
+    const m = item.geom.match(/POINT\s*\(?\s*(-?[\d.]+)[ ,]+(-?[\d.]+)/i);
+    if (m) { portalLon = Number(m[1]); portalLat = Number(m[2]); }
+  }
+  if (!Number.isFinite(portalLat) || !Number.isFinite(portalLon)) return { rejected: 'CartoCiudad no devolvió coordenadas válidas del portal.' };
   const d = haversineMeters(lat, lon, portalLat, portalLon);
-  // CartoCiudad puede devolver el portal más próximo dentro de 350 m. Para
-  // no confundirlo con una dirección exacta, aplicamos un límite estricto.
-  const maxDistance = Math.min(60, Math.max(30, (Number(accuracy) || 5) * 2 + 15));
-  if (d > maxDistance) return null;
-  if (streetName && normalizeStreetForCompare(item.address) !== normalizeStreetForCompare(streetName)) return null;
+  // El servicio busca hasta 350 m. Se permite un radio mayor para corregir
+  // errores de GPS, pero nunca se acepta un resultado si la calle no coincide.
+  const maxDistance = Math.min(120, Math.max(45, (Number(accuracy) || 5) * 2.5 + 25));
+  if (d > maxDistance) return { rejected: `Portal de CartoCiudad a ${d.toFixed(1)} m; supera el límite de ${maxDistance.toFixed(0)} m.`, distance: d, candidateStreet: item.address || '' };
+  if (streetName && !streetNamesCompatible(item.address, streetName))
+    return { rejected: `El portal más próximo pertenece a «${item.address || 'otra vía'}», no coincide suficientemente con «${streetName}».`, distance: d, candidateStreet: item.address || '' };
   return {
     number: `${item.portalNumber}${item.extension ? ` ${item.extension}` : ''}`.trim(),
     streetName: item.address || '', municipality: item.muni || '', postalCode: item.postalCode || '',
@@ -2324,7 +2356,9 @@ async function runLookup(position, strictAccuracy) {
       try {
         const portal = await queryCartoCiudadPortal(position.coords.longitude, position.coords.latitude, match.streetName, position.coords.accuracy);
         if (requestId !== state.lookupRequestId) return;
-        if (portal) {
+        if (portal && portal.rejected) {
+          initialMatch = { ...match, portalSource: portal.rejected, portalDiagnosticDistance: portal.distance, portalCandidateStreet: portal.candidateStreet || '' };
+        } else if (portal) {
           const cadastreCheck = await checkCatastroAddress(portal);
           if (requestId !== state.lookupRequestId) return;
           initialMatch = { ...match, number: portal.number, streetName: match.streetName || portal.streetName,
@@ -2332,7 +2366,7 @@ async function runLookup(position, strictAccuracy) {
             portalDistance: portal.distance, portalSource: portal.source, portalReference: portal.reference,
             catastroAddressCheck: cadastreCheck };
         } else {
-          initialMatch = { ...match, portalSource: 'CartoCiudad · sin portal coincidente dentro del umbral de distancia y calle' };
+          initialMatch = { ...match, portalSource: 'CartoCiudad no devolvió un portal para estas coordenadas.' };
         }
       } catch (portalError) {
         initialMatch = { ...match, portalSource: `CartoCiudad no disponible: ${portalError.message}` };
