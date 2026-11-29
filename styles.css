@@ -293,3 +293,15 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 #streetCadastreContent .detail-row span { color:var(--muted); }
 #streetCadastreContent .detail-row strong { text-align:right; overflow-wrap:anywhere; }
 #streetCadastreMap { margin-top:13px; }
+
+/* V33 · portales próximos e intersecciones */
+.intersection-card{margin-top:14px;padding:14px;border:1px solid var(--line,#dce5e2);border-radius:14px;background:var(--panel,#fff)}
+.intersection-intro{font-size:12px;color:var(--muted);line-height:1.45;margin:8px 0 12px}
+.intersection-list{display:grid;gap:9px}
+.intersection-item{padding:11px;border:1px solid var(--line,#dce5e2);border-radius:10px;background:var(--surface,#f8faf9)}
+.intersection-item-heading{display:flex;align-items:flex-start;gap:9px;flex-wrap:wrap}
+.intersection-kind{font-size:9px;font-weight:800;letter-spacing:.07em;color:var(--accent,#176b56);min-width:68px}
+.intersection-item-heading strong{font-size:13px;overflow-wrap:anywhere}
+.intersection-pk{font-size:13px;font-weight:750;margin-top:8px}
+.intersection-meta{font-size:10px;color:var(--muted);margin-top:4px}
+#streetNumber{display:block}

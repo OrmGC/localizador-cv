@@ -869,20 +869,27 @@ function nearestCatalogPath(features, userPoint) {
 async function queryCatalogPaths(bbox, userPoint) {
   const layer = await discoverPathsLayer();
   const features = await fetchWfs(layer.name, bbox);
-  const nearest = nearestCatalogPath(features, userPoint);
+  const candidates = features.map(feature => {
+    const props = feature.properties || {};
+    const parts = geometryLineParts(feature.geometry);
+    const paths = parts.map(part => part.map(featureXY).filter(Boolean)).filter(part => part.length >= 2);
+    const projection = nearestPath(userPoint, paths);
+    if (!projection) return null;
+    return { feature, props, paths, projection,
+      id: normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial'])),
+      name: getPathFeatureName(props) || 'Camino sin nombre publicado' };
+  }).filter(Boolean).sort((a,b) => a.projection.distance-b.projection.distance);
+  const nearest = candidates[0] || null;
   if (!nearest) {
-    return { status: 'not-found', layerName: layer.name, layerTitle: layer.title || layer.name, featureCount: features.length, distance: null };
+    return { status: 'not-found', layerName: layer.name, layerTitle: layer.title || layer.name, featureCount: features.length, distance: null, candidates: [] };
   }
   const withinRange = nearest.projection.distance <= CONFIG.pathSnapLimitMeters;
   return {
     status: withinRange ? 'found' : 'not-found',
-    layerName: layer.name,
-    layerTitle: layer.title || layer.name,
-    featureCount: features.length,
-    name: nearest.name || 'Camino del catálogo (sin nombre publicado)',
-    attributes: extractViarioAttributes(nearest.props, 'path'),
-    distance: nearest.projection.distance,
-    nearestName: nearest.name || '',
+    layerName: layer.name, layerTitle: layer.title || layer.name,
+    featureCount: features.length, candidates,
+    name: nearest.name, attributes: extractViarioAttributes(nearest.props, 'path'),
+    distance: nearest.projection.distance, nearestName: nearest.name,
     nearestDistance: nearest.projection.distance
   };
 }
@@ -968,15 +975,14 @@ function roadCandidates(features, userPoint) {
     if (!groups.has(key)) groups.set(key, { id, props, parts: [], classification });
     groups.get(key).parts.push(...geometryLineParts(feature.geometry));
   }
-  let bestRoad = null;
+  const roads = [];
   for (const group of groups.values()) {
     const paths = mergeConnectedLines(group.parts);
     const projection = nearestPath(userPoint, paths);
-    if (projection && (!bestRoad || projection.distance < bestRoad.projection.distance)) {
-      bestRoad = { ...group, paths, projection };
-    }
+    if (projection) roads.push({ ...group, paths, projection });
   }
-  return { road: bestRoad, urban: nearestUrban, path: nearestPathCandidate };
+  roads.sort((a,b) => a.projection.distance-b.projection.distance);
+  return { road: roads[0] || null, roads, urban: nearestUrban, path: nearestPathCandidate };
 }
 
 function findNearestPk(features, idVial, userPoint) {
@@ -2068,7 +2074,7 @@ async function queryCartoCiudadPortal(lon, lat, streetName, accuracy) {
   const d = haversineMeters(lat, lon, portalLat, portalLon);
   // El servicio busca hasta 350 m. Se permite un radio mayor para corregir
   // errores de GPS, pero nunca se acepta un resultado si la calle no coincide.
-  const maxDistance = Math.min(120, Math.max(45, (Number(accuracy) || 5) * 2.5 + 25));
+  const maxDistance = 350; // radio máximo de búsqueda del reverseGeocode de CartoCiudad
   if (d > maxDistance) return { rejected: `Portal de CartoCiudad a ${d.toFixed(1)} m; supera el límite de ${maxDistance.toFixed(0)} m.`, distance: d, candidateStreet: item.address || '' };
   if (streetName && !streetNamesCompatible(item.address, streetName))
     return { rejected: `El portal más próximo pertenece a «${item.address || 'otra vía'}», no coincide suficientemente con «${streetName}».`, distance: d, candidateStreet: item.address || '' };
@@ -2076,7 +2082,7 @@ async function queryCartoCiudadPortal(lon, lat, streetName, accuracy) {
     number: `${item.portalNumber}${item.extension ? ` ${item.extension}` : ''}`.trim(),
     streetName: item.address || '', municipality: item.muni || '', postalCode: item.postalCode || '',
     lat: portalLat, lon: portalLon, distance: d, reference: item.refCatastral || '',
-    source: 'CartoCiudad · IGN/CNIG · reverseGeocode', id: item.id || ''
+    source: 'CartoCiudad · portal más cercano de la misma calle', id: item.id || ''
   };
 }
 
@@ -2452,6 +2458,52 @@ async function runLookup(position, strictAccuracy) {
     }
 }
 
+function candidateBearing(candidate) {
+  const path = candidate && candidate.projection && candidate.projection.path;
+  const i = candidate && candidate.projection ? candidate.projection.segmentIndex : -1;
+  if (!path || i < 0 || !path[i] || !path[i+1]) return null;
+  const dx = path[i+1][0]-path[i][0], dy = path[i+1][1]-path[i][1];
+  return Math.atan2(dy,dx);
+}
+function intersectionAngleDegrees(a,b) {
+  const aa=candidateBearing(a), bb=candidateBearing(b);
+  if (aa===null || bb===null) return 90;
+  let d=Math.abs(aa-bb) * 180/Math.PI;
+  if (d>180) d=360-d;
+  return Math.min(d,180-d);
+}
+function buildIntersectionCandidates(roadCandidatesList, pathCandidatesList, pkFeatures, userPoint) {
+  const pool=[];
+  (roadCandidatesList||[]).forEach(item=>{
+    const props=item.props||{};
+    const code=getProperty(props,['designacion','designació','codigo','codi','cod_carretera','carretera','clau','id_vial']);
+    const name=fieldName([{properties:props}],['nom_actual_catvias','nombre','name','denominacion','denominació','Carretera']) || (code ? `Carretera ${code}` : 'Carretera del catálogo');
+    pool.push({kind:'road',id:item.id,name,code:code||'',props,paths:item.paths,projection:item.projection,attributes:extractViarioAttributes(props,'road')});
+  });
+  (pathCandidatesList||[]).forEach(item=>{
+    const props=item.props||{};
+    pool.push({kind:'path',id:item.id||normVialId(getProperty(props,['id_vial','ID_VIAL','idvial'])),name:item.name||getPathFeatureName(props)||'Camino sin nombre publicado',code:'',props,paths:item.paths,projection:item.projection,attributes:extractViarioAttributes(props,'path')});
+  });
+  const eligible=pool.filter(x=>x.projection && x.projection.distance<=35);
+  if (eligible.length<2) return [];
+  const linked=new Set();
+  for(let i=0;i<eligible.length;i++) for(let j=i+1;j<eligible.length;j++) {
+    const a=eligible[i], b=eligible[j];
+    if (a.id && b.id && a.id===b.id && a.kind===b.kind) continue;
+    const projectedGap=distance(a.projection.point,b.projection.point);
+    const angle=intersectionAngleDegrees(a,b);
+    // Avoid reporting parallel/nearby roads as an intersection. The GPS can
+    // be offset from the junction, so compare the two projected axis points.
+    if(projectedGap<=22 && angle>=15) { linked.add(i); linked.add(j); }
+  }
+  return [...linked].map(i=>{
+    const item=eligible[i];
+    const pk=item.id ? interpolatePk(pkFeatures,item,userPoint) : null;
+    const nearest=findNearestPk(pkFeatures,item.id,userPoint)[0]||null;
+    return {...item,interpolated:pk,nearestPk:nearest,pkText:pk?formatPk(pk.km):'No calculable con los hitos disponibles'};
+  }).sort((a,b)=>a.kind===b.kind?a.name.localeCompare(b.name):a.kind==='road'?-1:1);
+}
+
 async function lookupLocation(position, strictAccuracy) {
   const lat = position.coords.latitude;
   const lon = position.coords.longitude;
@@ -2490,6 +2542,13 @@ async function lookupLocation(position, strictAccuracy) {
   const portalFeatures = portalResult.features || [];
   const streetFeatures = streetResult.features || [];
   const catalogCandidates = roadCandidates(roadFeatures, userPoint);
+  const intersectionCandidates = buildIntersectionCandidates(
+    catalogCandidates.roads,
+    pathInfo.candidates || [],
+    pkFeatures,
+    userPoint
+  );
+  const intersections = intersectionCandidates.length >= 2 ? intersectionCandidates : [];
   const road = catalogCandidates.road;
   const catalogUrban = catalogCandidates.urban;
   const catalogPath = catalogCandidates.path;
@@ -2541,6 +2600,7 @@ async function lookupLocation(position, strictAccuracy) {
       source: 'Catálogo del Sistema Viario',
       roadPriority: Boolean(catalogPath && catalogPath.projection.distance <= CONFIG.pathSnapLimitMeters)
         || pathInfo.status === 'found',
+      intersections,
       sourceCounts: { pks: pkFeatures.length, roads: roadFeatures.length }
     };
   }
@@ -2553,8 +2613,9 @@ async function lookupLocation(position, strictAccuracy) {
       postalCode: (street && extractCallejeroAttributes(street, portal).postalCode) || (portalUsable && portal && portal.postalCode) || '',
       streetCode: extractCallejeroAttributes(street, portal).streetCode,
       viarioAttributes: extractCallejeroAttributes(street, portal),
-      portalDistance: null,
-      streetDistance: null, accuracy, strictAccuracy, position,
+      portalDistance: portalUsable ? portal.distance : null,
+      streetDistance: streetUsable ? streetDistance : null, accuracy, strictAccuracy, position,
+      intersections,
       streetSource: portalUsable
         ? 'ICV · Callejero.Calles + Callejero.Portales: portal más próximo vinculado al mismo id_vial/nombre de calle'
         : 'ICV · Callejero.Calles identifica el eje; no se ha encontrado un portal vinculado a esta vía dentro del umbral de búsqueda',
@@ -2579,6 +2640,7 @@ async function lookupLocation(position, strictAccuracy) {
       portalDistance: null,
       streetDistance: null,
       catalogUrbanFallback: true,
+      intersections,
       viarioAttributes: { municipality: '', municipalityCode: '', vialType: 'Calle urbana' },
       accuracy, strictAccuracy, position,
       streetSource: 'Callejero del ICV sin coincidencia utilizable; el Catálogo del Sistema Viario solo confirma la clasificación urbana, no se usa para nombre ni portal',
@@ -2591,7 +2653,7 @@ async function lookupLocation(position, strictAccuracy) {
   // viario catalogue is a separate, clearly identified fallback.
   if (pathInfo.status === 'found') {
     return {
-      type: 'path', pathInfo, pathName: pathInfo.name,
+      type: 'path', pathInfo, pathName: pathInfo.name, intersections,
       viarioAttributes: pathInfo.attributes || {},
       pathDistance: pathInfo.distance,
       accuracy, strictAccuracy, position,
@@ -2604,7 +2666,7 @@ async function lookupLocation(position, strictAccuracy) {
       'nombre', 'name', 'nom_actual_catvias', 'nom_cami', 'nombre_camino', 'denominacion', 'denominació'
     ]);
     return {
-      type: 'path',
+      type: 'path', intersections,
       pathInfo: {
         status: 'found',
         layerName: 'CatalogoViarioCV.RedCarreteras',
@@ -2699,6 +2761,28 @@ function displayStreetCadastre(info) {
   if (state.currentPosition) { map.href = buildCatastroMapUrl(state.currentPosition, info); map.hidden = false; }
 }
 
+function displayIntersectionInfo(items) {
+  const card=$('intersectionResult'), list=$('intersectionList'), count=$('intersectionCount');
+  if(!card||!list||!count) return;
+  list.replaceChildren();
+  card.hidden=!(items&&items.length>=2);
+  if(card.hidden) return;
+  count.textContent=`${items.length} viales`;
+  items.forEach(item=>{
+    const row=document.createElement('article'); row.className='intersection-item';
+    const heading=document.createElement('div'); heading.className='intersection-item-heading';
+    const type=document.createElement('span'); type.className='intersection-kind'; type.textContent=item.kind==='road'?'CARRETERA':'CAMINO';
+    const name=document.createElement('strong'); name.textContent=item.name;
+    heading.append(type,name); row.append(heading);
+    if(item.code){const code=document.createElement('div');code.className='intersection-meta';code.textContent=`Designación: ${item.code}`;row.append(code);}
+    const pk=document.createElement('div');pk.className='intersection-pk';
+    pk.textContent=item.interpolated?`PK ${formatPk(item.interpolated.km)} · interpolado en su propio eje`:(item.nearestPk?`PK no calculable · hito oficial próximo ${item.nearestPk.numberRaw} (solo referencia)`:'PK no disponible en la capa de hitos');
+    row.append(pk);
+    const dist=document.createElement('div');dist.className='intersection-meta';dist.textContent=`Distancia del GPS al eje: ${item.projection.distance.toFixed(1)} m`;
+    row.append(dist); list.append(row);
+  });
+}
+
 function displayMatch(match) {
   state.match = match;
   $('resultCard').hidden = false;
@@ -2715,6 +2799,7 @@ function displayMatch(match) {
   badge.classList.toggle('warning', !match.strictAccuracy);
   $('resultNote').className = 'result-note';
   displayPathInfo(match.pathInfo, match.position, match.type);
+  displayIntersectionInfo(match.intersections || []);
 
   if (match.type === 'road') {
     $('roadName').textContent = match.roadName;
@@ -2741,7 +2826,7 @@ function displayMatch(match) {
     $('streetNumber').textContent = match.number || 'No se ha identificado un portal coincidente';
     $('streetMethod').textContent = match.number ? `${match.portalSource || 'CartoCiudad'} · contraste ${match.catastroAddressCheck ? match.catastroAddressCheck.status : 'no disponible'}` : (match.portalSource || 'CartoCiudad · sin portal coincidente');
     const addressNote = match.number
-      ? `Número obtenido mediante ${match.portalSource || 'CartoCiudad'}: ${match.number}. Distancia entre GPS y portal: ${Number(match.portalDistance || 0).toFixed(1)} m. ${match.catastroAddressCheck ? match.catastroAddressCheck.note : 'Sin contraste catastral disponible.'}`
+      ? `Portal más cercano de la misma calle: ${match.number}. Distancia entre GPS y portal: ${Number(match.portalDistance || 0).toFixed(1)} m. Fuente: ${match.portalSource || 'CartoCiudad'}. ${match.catastroAddressCheck ? match.catastroAddressCheck.note : 'Sin contraste catastral disponible.'}`
       : `No se ha encontrado un portal de CartoCiudad que coincida con esta calle dentro del umbral de distancia. ${match.portalSource || ''}`;
     renderViarioDetails('streetViarioDetails', match, match.viarioAttributes && match.viarioAttributes.vialType ? match.viarioAttributes.vialType : 'Calle urbana');
     $('resultNote').textContent = match.catalogUrbanFallback
@@ -2804,9 +2889,10 @@ function resultAsText() {
   } else {
     details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
+  const intersectionText = match.intersections && match.intersections.length ? `\n\nINTERSECCIÓN VIARIA\n${match.intersections.map(item => `${item.kind === 'road' ? 'Carretera' : 'Camino'}: ${item.name}${item.code ? ` (${item.code})` : ''}\nPK: ${item.interpolated ? formatPk(item.interpolated.km) + ' (interpolado)' : 'No calculable con hitos del mismo vial'}`).join('\n')}` : '';
   const viario = viarioTextLines(match).length ? `\n${viarioTextLines(match).join('\n')}` : '';
   const cadastreText = match.type === 'street' && match.cadastralInfo ? `\n\nINFORMACIÓN CATASTRAL\n${cadastralLines(match.cadastralInfo).join('\n')}` : '';
-  return `${coords}${details}${viario}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · Institut Cartogràfic Valencià.`;
+  return `${coords}${details}${intersectionText}${viario}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · Institut Cartogràfic Valencià.`;
 }
 
 function reportSections() {
@@ -2836,7 +2922,7 @@ function reportSections() {
     sections.push(
       { type: 'heading', text: 'CALLE · EJE ICV + DOMICILIO CATASTRAL POR COORDENADAS' },
       { type: 'row', text: `Calle: ${match.streetName}` },
-      { type: 'row', text: `Número de portal: ${match.number || 'No identificado'}` },
+      { type: 'row', text: `Portal más cercano de la misma calle: ${match.number || 'No identificado'}${Number.isFinite(match.portalDistance) ? ` · a ${match.portalDistance.toFixed(1)} m` : ''}` },
       { type: 'row', text: `Dirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}` },
       { type: 'row', text: `Fuente: ${match.streetSource || 'Catastro Consulta_RCCOOR + Consulta_DNPRC exacta; eje ICV Callejero.Calles'}` },
       ...(match.postalCode ? [{ type: 'row', text: `Código postal: ${match.postalCode}` }] : []),
@@ -2859,6 +2945,10 @@ function reportSections() {
     cadastreRows.forEach(line => sections.push({ type: 'row', text: line }));
   }
   if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a ${state.targetAccuracyMeters} m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
+  if (match.intersections && match.intersections.length) {
+    sections.push({ type: 'heading', text: 'INTERSECCIÓN VIARIA' });
+    match.intersections.forEach(item => sections.push({ type: 'row', text: `${item.kind === 'road' ? 'Carretera' : 'Camino'}: ${item.name} · PK: ${item.interpolated ? formatPk(item.interpolated.km) + ' (interpolado)' : 'No calculable con hitos del mismo vial'}` }));
+  }
   if (match.type === 'road' && match.interpolated) sections.push({ type: 'note', text: 'El PK interpolado es una estimación geométrica y no un dato certificado emitido directamente por el ICV.' });
   sections.push({ type: 'footer', text: 'Fuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · IGN/CNIG MDT05. Coordenadas WGS84.' });
   return sections;

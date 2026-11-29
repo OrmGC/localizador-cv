@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=32">
+  <link rel="manifest" href="./manifest.json?v=33">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=32">
+  <link rel="stylesheet" href="./styles.css?v=33">
 </head>
 <body>
   <div class="app-shell">
@@ -127,6 +127,12 @@
           </div>
           <div class="detail-list viario-details" id="pathViarioDetails"></div>
         </div>
+        <section class="intersection-card" id="intersectionResult" hidden aria-live="polite">
+          <div class="section-heading"><div><p class="eyebrow">NODO VIARIO</p><h3>Intersección de carreteras y caminos</h3></div><span class="cadastral-tag" id="intersectionCount">—</span></div>
+          <p class="intersection-intro">Viales que coinciden geométricamente en el entorno de la posición. Cada PK se calcula sobre el eje y los hitos de su propio vial.</p>
+          <div id="intersectionList" class="intersection-list"></div>
+          <p class="cadastral-note">Los PK interpolados son estimaciones geométricas. Si no existen dos hitos utilizables del mismo vial, se indica que no se puede calcular; no se sustituye por el hito de otra carretera.</p>
+        </section>
         <div class="result-note" id="resultNote"></div>
         <div class="result-actions">
           <button type="button" class="secondary-button" id="copyResult">Copiar resultado</button>
@@ -145,6 +151,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=32" defer></script>
+  <script src="./app.js?v=33" defer></script>
 </body>
 </html>
