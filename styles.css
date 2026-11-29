@@ -286,3 +286,10 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
   .intro-card .target-art { width:56px; height:56px; }
   .intro-text { font-size:9.5px; }
 }
+
+/* V31 · panel catastral exclusivo para resultados de tipo calle */
+#streetCadastreCard { margin-top:14px; }
+#streetCadastreContent .detail-row { display:flex; justify-content:space-between; gap:14px; padding:9px 0; border-bottom:1px solid #e8efed; font-size:11px; }
+#streetCadastreContent .detail-row span { color:var(--muted); }
+#streetCadastreContent .detail-row strong { text-align:right; overflow-wrap:anywhere; }
+#streetCadastreMap { margin-top:13px; }

@@ -2371,6 +2371,16 @@ async function runLookup(position, strictAccuracy) {
       } catch (portalError) {
         initialMatch = { ...match, portalSource: `CartoCiudad no disponible: ${portalError.message}` };
       }
+      // La información catastral se consulta y se muestra exclusivamente cuando
+      // el clasificador oficial ha determinado que el resultado es una calle.
+      try {
+        setStreetCadastreStatus('Consultando Catastro por las coordenadas exactas del GPS…', 'loading');
+        const cadastralInfo = await queryCadastralParcel(position);
+        if (requestId !== state.lookupRequestId) return;
+        initialMatch = { ...initialMatch, cadastralInfo };
+      } catch (cadastreError) {
+        initialMatch = { ...initialMatch, cadastralInfo: { status: 'error', message: `No se pudo completar la consulta catastral: ${cadastreError.message}` } };
+      }
     }
     state.match = initialMatch;
     displayMatch(initialMatch);
@@ -2588,12 +2598,67 @@ function displayPathInfo(pathInfo, position, matchType) {
   }
 }
 
+function setStreetCadastreStatus(message, status = 'loading') {
+  const card = $('streetCadastreCard');
+  const label = $('streetCadastreStatus');
+  if (!card || !label) return;
+  card.hidden = false;
+  label.textContent = message;
+  label.className = `cadastral-status ${status}`;
+}
+
+function displayStreetCadastre(info) {
+  const card = $('streetCadastreCard');
+  const status = $('streetCadastreStatus');
+  const content = $('streetCadastreContent');
+  const map = $('streetCadastreMap');
+  if (!card || !status || !content || !map) return;
+  card.hidden = !info;
+  content.replaceChildren();
+  map.hidden = true;
+  if (!info) return;
+  const isFound = info.status === 'found' || info.status === 'partial';
+  status.textContent = info.message || (info.status === 'found' ? 'Parcela identificada mediante Catastro.' : info.status === 'partial' ? 'Parcela identificada parcialmente; algunos datos no están disponibles.' : 'No se ha podido identificar la parcela catastral.');
+  status.className = `cadastral-status ${info.status === 'found' ? 'good' : info.status === 'partial' ? 'partial' : 'error'}`;
+  if (!isFound) return;
+  const ref = info.parcelReference || info.reference || '';
+  if (ref) {
+    const block = document.createElement('div'); block.className = 'cadastral-reference-block';
+    const label = document.createElement('span'); label.textContent = 'REFERENCIA CATASTRAL DE LA PARCELA';
+    const value = document.createElement('strong'); value.textContent = ref;
+    block.append(label, value); content.append(block);
+  }
+  const rows = [
+    ['Municipio', info.municipality], ['Provincia', info.province],
+    ['Domicilio asociado al punto GPS', info.pointAddress && (info.pointAddress.addressText || info.pointAddress.rawAddress)],
+    ['Domicilio de la parcela', info.parcelAddress && (info.parcelAddress.addressText || info.parcelAddress.rawAddress)],
+    ['Superficie de parcela', info.parcelGeometry && info.parcelGeometry.areaValue ? `${info.parcelGeometry.areaValue} ${info.parcelGeometry.areaUnit || 'm²'}` : ''],
+    ['Método de identificación', info.pointMethod]
+  ];
+  rows.forEach(([name, value]) => { if (value) { const row = document.createElement('div'); row.className = 'detail-row'; const k = document.createElement('span'); k.textContent = name; const v = document.createElement('strong'); v.textContent = String(value); row.append(k, v); content.append(row); } });
+  (info.details || []).slice(0, 8).forEach((item, i) => {
+    const section = document.createElement('div'); section.className = 'cadastral-subsection';
+    const heading = document.createElement('strong'); heading.textContent = `Datos del inmueble ${i + 1}`; section.append(heading);
+    const list = document.createElement('ul');
+    const vals = [['Uso', item.builtUse], ['Superficie construida', item.builtSurface ? `${item.builtSurface} m²` : ''], ['Superficie de parcela', item.plotSurface ? `${item.plotSurface} m²` : ''], ['Año de construcción', item.age], ['Tipo de finca', item.estateType]];
+    vals.forEach(([k,v]) => { if (v) { const li=document.createElement('li'); li.textContent=`${k}: ${v}`; list.append(li); } });
+    (item.units || []).forEach(unit => { const li=document.createElement('li'); li.textContent=`Unidad: ${[unit.use, unit.surface ? `${unit.surface} m²` : '', unit.typology].filter(Boolean).join(' · ')}`; list.append(li); });
+    if (list.children.length) section.append(list); else { const p=document.createElement('p'); p.textContent='Sin datos descriptivos adicionales publicados.'; section.append(p); }
+    content.append(section);
+  });
+  if (info.wfsErrors && info.wfsErrors.length) { const note=document.createElement('div'); note.className='cadastral-wfs-notes'; note.textContent=`Servicios cartográficos con incidencias: ${info.wfsErrors.join(' · ')}`; content.append(note); }
+  content.hidden = false;
+  if (state.currentPosition) { map.href = buildCatastroMapUrl(state.currentPosition, info); map.hidden = false; }
+}
+
 function displayMatch(match) {
   state.match = match;
   $('resultCard').hidden = false;
   $('roadResult').hidden = match.type !== 'road';
   $('streetResult').hidden = match.type !== 'street';
   $('pathResult').hidden = match.type !== 'path';
+  if (match.type === 'street' && !match.cadastralInfo) setStreetCadastreStatus('Consultando la parcela correspondiente a las coordenadas GPS…', 'loading');
+  displayStreetCadastre(match.type === 'street' ? (match.cadastralInfo || null) : null);
   $('resultTitle').textContent = match.type === 'road' ? 'Carretera localizada'
     : match.type === 'street' ? 'Calle localizada'
       : match.type === 'path' ? 'Camino localizado' : 'Sin coincidencia próxima';
@@ -2692,7 +2757,7 @@ function resultAsText() {
     details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
   const viario = viarioTextLines(match).length ? `\n${viarioTextLines(match).join('\n')}` : '';
-  const cadastreText = '';
+  const cadastreText = match.type === 'street' && match.cadastralInfo ? `\n\nINFORMACIÓN CATASTRAL\n${cadastralLines(match.cadastralInfo).join('\n')}` : '';
   return `${coords}${details}${viario}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · Institut Cartogràfic Valencià.`;
 }
 
@@ -2740,7 +2805,7 @@ function reportSections() {
     sections.push({ type: 'heading', text: 'RESULTADO CARTOGRÁFICO' }, { type: 'row', text: match.note || 'Sin coincidencia próxima.' });
   }
   viarioTextLines(match).forEach(line => sections.push({ type: 'row', text: line }));
-  const cadastreRows = [];
+  const cadastreRows = match.type === 'street' && match.cadastralInfo ? cadastralLines(match.cadastralInfo) : [];
   if (cadastreRows.length) {
     sections.push({ type: 'heading', text: 'INFORMACIÓN PARCELARIA · DIRECCIÓN GENERAL DEL CATASTRO' });
     cadastreRows.forEach(line => sections.push({ type: 'row', text: line }));

@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=30">
+  <link rel="manifest" href="./manifest.json?v=31">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=30">
+  <link rel="stylesheet" href="./styles.css?v=31">
 </head>
 <body>
   <div class="app-shell">
@@ -108,6 +108,16 @@
           <div class="address-display"><span>NÚMERO DE PORTAL · CALLEJERO ICV</span><strong id="streetNumber">—</strong><small id="streetMethod">—</small><small class="street-source-note">El nombre y el número se obtienen de Callejero.Calles y Callejero.Portales del ICV, vinculando el portal al mismo vial.</small></div>
           <div class="detail-list viario-details" id="streetViarioDetails"></div>
         </div>
+        <section class="cadastral-card" id="streetCadastreCard" hidden aria-live="polite">
+          <div class="section-heading">
+            <div><p class="eyebrow">DIRECCIÓN GENERAL DEL CATASTRO</p><h3>Información catastral</h3></div>
+            <span class="cadastral-tag">Solo calles</span>
+          </div>
+          <div class="cadastral-status loading" id="streetCadastreStatus">Consultando la parcela correspondiente a las coordenadas GPS…</div>
+          <div id="streetCadastreContent" class="cadastral-facts" hidden></div>
+          <a class="cadastral-link" id="streetCadastreMap" href="#" target="_blank" rel="noopener noreferrer" hidden>Ver parcela en la Sede Electrónica del Catastro ↗</a>
+          <p class="cadastral-note">La parcela se identifica mediante consultas puntuales en las coordenadas GPS. Los datos pueden no estar disponibles si los servicios oficiales no responden o no identifican una parcela en ese punto. No se muestra información protegida de titulares ni valores.</p>
+        </section>
         <div class="path-result" id="pathResult">
           <div class="primary-result"><span class="result-icon">⌁</span><div><span class="result-kicker">CAMINOS · CARTOGRAFÍA ICV</span><strong id="pathName">Consultando capa Caminos…</strong></div></div>
           <div class="detail-list">
@@ -135,6 +145,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=30" defer></script>
+  <script src="./app.js?v=31" defer></script>
 </body>
 </html>
