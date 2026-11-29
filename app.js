@@ -339,7 +339,7 @@ function showCoordinates(position) {
   $('acquisitionTime').textContent = formatAcquisitionTime(position);
   displayElevation(state.altitude, position);
   $('coordinatesCard').hidden = false;
-  const gvaLink = $('gvaViewerOpen'); if (gvaLink) gvaLink.href = buildGvaViewerUrl(position);
+  setGvaEmbeddedViewer(position);
 }
 
 // The official datasets are stored in ETRS89 / UTM zone 30 (EPSG:25830).
@@ -2316,6 +2316,20 @@ function buildGvaViewerUrl(position) {
   return url.toString();
 }
 
+function setGvaEmbeddedViewer(position, forceReload = false) {
+  const frame = $('gvaMapFrame');
+  const link = $('gvaViewerOpen');
+  const panel = $('gvaEmbeddedPanel');
+  if (!frame || !position || !position.coords) return;
+  const url = buildGvaViewerUrl(position);
+  if (link) link.href = url;
+  if (panel) panel.hidden = false;
+  if (forceReload || frame.dataset.loadedUrl !== url) {
+    frame.src = url;
+    frame.dataset.loadedUrl = url;
+  }
+}
+
 function cadastralLines(info) {
   if (!info) return [];
   if (info.status === 'not-found' || info.status === 'error') return [`Estado catastral: ${info.message || 'No disponible'}`];
@@ -2396,7 +2410,7 @@ async function runLookup(position, strictAccuracy) {
   showCoordinates(position);
   state.altitude = { status: 'gva', message: 'La altitud ortométrica se consulta en la pestaña Inf. General del visor GVA.' };
   displayElevation(state.altitude, position);
-  const gvaLink = $('gvaViewerOpen'); if (gvaLink) gvaLink.href = buildGvaViewerUrl(position);
+  setGvaEmbeddedViewer(position);
   state.lastLookupPosition = position;
   state.lastLookupAccuracy = Number(position.coords.accuracy);
   try {
@@ -3104,6 +3118,10 @@ function buildCatastroMapUrl(position, cadastre) {
 
 $('copyResult').addEventListener('click', () => copyText(resultAsText()));
 $('captureScreenshot').addEventListener('click', captureScreenshot);
+$('reloadGvaMap')?.addEventListener('click', () => {
+  if (state.currentPosition) setGvaEmbeddedViewer(state.currentPosition, true);
+});
+
 $('openMaps').addEventListener('click', () => {
   if (!state.currentPosition) return;
   const lat = state.currentPosition.coords.latitude;

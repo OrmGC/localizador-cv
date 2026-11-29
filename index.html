@@ -17,7 +17,7 @@
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=33">
+  <link rel="stylesheet" href="./styles.css?v=34">
 </head>
 <body>
   <div class="app-shell">
@@ -86,7 +86,16 @@
         <div class="coordinate-footer"><span id="coordinateAccuracy">Precisión GPS: —</span><button type="button" id="copyCoordinates">Copiar coordenadas</button></div>
         <div class="acquired-row"><span>Fecha y hora de adquisición</span><strong id="acquisitionTime">—</strong></div>
         <div class="acquired-row altitude-row"><span>Altitud sobre el nivel medio del mar</span><strong id="elevationValue">Consultar en visor GVA</strong><small id="elevationSource">La pestaña «Inf. General» del visor GVA muestra la altitud ortométrica referida al NMM en Alicante.</small></div>
-        <a class="cadastral-link" id="gvaViewerOpen" href="https://visor.gva.es/visor/?idioma=es" target="_blank" rel="noopener noreferrer">Abrir visor cartográfico GVA en estas coordenadas · pestañas Inf. General y Catastro ↗</a>
+        <section class="gva-embedded-panel" id="gvaEmbeddedPanel" aria-label="Visor cartográfico de la Generalitat Valenciana">
+          <div class="section-heading gva-map-heading">
+            <div><p class="eyebrow">CARTOGRAFÍA OFICIAL · GVA</p><h3>Visor cartográfico interactivo</h3></div>
+            <button type="button" class="secondary-button" id="reloadGvaMap">Actualizar mapa</button>
+          </div>
+          <p class="gva-map-help">El mapa se abre automáticamente al obtener la posición. Puedes desplazarte, cambiar capas, acercar/alejar y consultar elementos directamente en el visor oficial.</p>
+          <div class="gva-map-frame-wrap"><iframe id="gvaMapFrame" title="Visor cartográfico interactivo de la Generalitat Valenciana" loading="lazy" allow="fullscreen" referrerpolicy="strict-origin-when-cross-origin"></iframe></div>
+          <a class="cadastral-link" id="gvaViewerOpen" href="https://visor.gva.es/visor/?idioma=es" target="_blank" rel="noopener noreferrer">Abrir el visor GVA en una pestaña independiente ↗</a>
+          <p class="gva-map-fallback" id="gvaMapFallback" hidden>Si el visor no se muestra dentro de la aplicación, utiliza el enlace para abrirlo directamente. Algunos navegadores o el propio servidor pueden impedir la visualización incrustada.</p>
+        </section>
       </section>
 
       <section class="result-card" id="resultCard" hidden>
@@ -151,6 +160,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=33" defer></script>
+  <script src="./app.js?v=34" defer></script>
 </body>
 </html>
