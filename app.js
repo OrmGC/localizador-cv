@@ -101,12 +101,7 @@ function startLocation() {
   state.lookupRequestId += 1; // invalidate any older WFS request still in flight
   state.bestPosition = null;
   state.currentPosition = null;
-  $('cadastreAccessPanel').hidden = true;
-  $('openCadastreMap').disabled = true;
-  const cadastreStatus = $('cadastreMapStatus');
-  if (cadastreStatus) cadastreStatus.textContent = 'El acceso aparecerá cuando la posición se valide o aceptes una lectura de baja precisión.';
   state.match = null;
-  state.cadastre = null;
   if (state.elevationController) state.elevationController.abort();
   state.elevationRequestId += 1;
   state.elevationController = null;
@@ -118,7 +113,6 @@ function startLocation() {
   $('accuracyWarning').hidden = true;
   $('coordinatesCard').hidden = true;
   $('resultCard').hidden = true;
-  $('cadastralCard').hidden = true;
   $('accuracyRow').hidden = true;
   setBusy(true, 'Buscando señal GPS…');
   setGpsStatus(`Buscando ubicación. La posición se validará automáticamente con precisión de ${state.targetAccuracyMeters} metros o mejor. La búsqueda no tiene límite de tiempo; también puedes aceptar una lectura menos precisa.`, 'waiting');
@@ -302,21 +296,8 @@ function displayElevation(info, position) {
   const value = $('elevationValue');
   const source = $('elevationSource');
   if (!value || !source) return;
-  if (!info || info.status === 'loading') {
-    value.textContent = 'Consultando altitud…';
-    source.textContent = 'Modelo digital del terreno MDT05 del IGN';
-    return;
-  }
-  if (info.status === 'found') {
-    value.textContent = `${info.value.toFixed(1)} m s. n. m.`;
-    source.textContent = `${info.datum}. ${info.resolution}. Fuente: IGN/CNIG.`;
-    return;
-  }
-  value.textContent = 'No disponible';
-  const gnss = position && Number.isFinite(Number(position.coords.altitude))
-    ? ` El receptor GNSS comunica ${Number(position.coords.altitude).toFixed(1)} m de altitud elipsoidal, que no equivale a altura sobre el nivel del mar.`
-    : '';
-  source.textContent = `${info.message || 'El servicio MDT05 no ha respondido.'}${gnss}`;
+  value.textContent = 'Consultar en visor GVA';
+  source.textContent = 'La pestaña «Inf. General» del visor GVA muestra la altitud ortométrica referida al NMM en Alicante. Abre el visor y selecciona el punto para leerla.';
 }
 
 function requestElevation(position) {
@@ -343,32 +324,11 @@ function requestElevation(position) {
 
 function altitudeText() {
   const info = state.altitude;
-  if (info && info.status === 'found') return `Altitud sobre el nivel medio del mar: ${info.value.toFixed(1)} m (altura ortométrica, IGN MDT05).`;
+  if (info && info.status === 'found') return `Altitud sobre el nivel medio del mar: ${info.value.toFixed(1)} m (altura ortométrica, visor cartográfico GVA).`;
   if (info && info.message) return `Altitud sobre el nivel medio del mar: no disponible (${info.message}).`;
   return 'Altitud sobre el nivel medio del mar: consulta pendiente.';
 }
 
-function updateCadastreMapStatus(cadastre) {
-  const node = $('cadastreMapStatus');
-  const button = $('openCadastreMap');
-  if (!node || !button) return;
-  const hasPosition = Boolean(state.currentPosition);
-  button.disabled = !hasPosition;
-  if (!hasPosition) {
-    node.textContent = 'El acceso se activará cuando la posición sea validada o aceptes una lectura de baja precisión.';
-  } else if (cadastre && cadastre.parcelReference && cadastre.pointMethod && cadastre.pointMethod.includes('Consulta_RCCOOR')) {
-    const address = cadastre.pointAddress && (cadastre.pointAddress.addressText || cadastre.pointAddress.rawAddress);
-    node.textContent = `Consulta_RCCOOR ha localizado la parcela ${cadastre.parcelReference} directamente bajo las coordenadas GPS${address ? ` · ${address}` : ''}.`;
-  } else if (cadastre && cadastre.parcelReference && cadastre.pointMethod && cadastre.pointMethod.includes('GetFeatureInfo')) {
-    node.textContent = `GetFeatureInfo ha identificado la parcela ${cadastre.parcelReference} en el píxel GPS. Se utiliza como alternativa a Consulta_RCCOOR.`;
-  } else if (cadastre && cadastre.status === 'error') {
-    node.textContent = 'No se ha podido leer Consulta_RCCOOR ni GetFeatureInfo. Puedes abrir el visor cartográfico del Catastro con las coordenadas GPS.';
-  } else if (cadastre && cadastre.status === 'not-found') {
-    node.textContent = 'Consulta_RCCOOR no ha encontrado una parcela que contenga el punto GPS. Puedes abrir el visor cartográfico del Catastro en las coordenadas capturadas.';
-  } else {
-    node.textContent = 'Posición aceptada. Se está consultando la parcela que contiene las coordenadas GPS.';
-  }
-}
 
 function showCoordinates(position) {
   const lat = position.coords.latitude;
@@ -379,8 +339,7 @@ function showCoordinates(position) {
   $('acquisitionTime').textContent = formatAcquisitionTime(position);
   displayElevation(state.altitude, position);
   $('coordinatesCard').hidden = false;
-  $('cadastreAccessPanel').hidden = false;
-  updateCadastreMapStatus(state.cadastre);
+  const gvaLink = $('gvaViewerOpen'); if (gvaLink) gvaLink.href = buildGvaViewerUrl(position);
 }
 
 // The official datasets are stored in ETRS89 / UTM zone 30 (EPSG:25830).
@@ -509,7 +468,7 @@ function renderViarioDetails(containerId, match, fallbackType) {
   if (!container) return;
   container.replaceChildren();
   const info = match.viarioAttributes || {};
-  const cadastralMunicipality = match.type === 'street' ? '' : (state.cadastre && state.cadastre.municipality);
+  const cadastralMunicipality = '';
   const municipality = info.municipality || match.municipality || cadastralMunicipality || '';
   const municipalityCode = info.municipalityCode || '';
   const typeLabel = info.vialType || fallbackType;
@@ -2224,233 +2183,6 @@ function buildGvaViewerUrl(position) {
   return url.toString();
 }
 
-function displayCadastral(info) {
-  const card = $('cadastralCard');
-  const facts = $('cadastralFacts');
-  const units = $('cadastralUnits');
-  const subparcels = $('cadastralSubparcels');
-  const geometryList = $('cadastralGeometry');
-  const buildingsList = $('cadastralBuildings');
-  const partsList = $('cadastralBuildingParts');
-  const otherList = $('cadastralOtherConstructions');
-  [facts, units, subparcels, geometryList, buildingsList, partsList, otherList].forEach(node => node && node.replaceChildren());
-  ['cadastralUnitsWrap','cadastralSubparcelsWrap','cadastralGeometryWrap','cadastralBuildingsWrap','cadastralBuildingPartsWrap','cadastralOtherConstructionsWrap'].forEach(id => { if ($(id)) $(id).hidden = true; });
-  $('cadastralWfsNotes').hidden = true;
-  $('cadastralWfsNotes').textContent = '';
-  card.hidden = false;
-  const gvaLink = $('gvaViewerOpen');
-  if (gvaLink) gvaLink.href = buildGvaViewerUrl(state.currentPosition);
-  $('cadastralReference').textContent = info && info.reference ? info.reference : '—';
-  const reference = info && (info.parcelReference || info.reference);
-  $('cadastralOpen').href = state.currentPosition ? buildCatastroMapUrl(state.currentPosition, info) : 'https://www1.sedecatastro.gob.es/Cartografia/mapa.aspx?buscar=S';
-  if (!info || info.status === 'loading') {
-    $('cadastralStatus').textContent = 'Consultando la parcela por coordenadas y recuperando cartografía INSPIRE del Catastro…';
-    $('cadastralStatus').className = 'cadastral-status loading';
-    $('cadastralReference').textContent = 'Buscando referencia catastral…';
-    return;
-  }
-  if (info.status === 'not-found') {
-    $('cadastralStatus').textContent = info.message || 'El Catastro no ha identificado una parcela que contenga el punto.';
-    $('cadastralStatus').className = 'cadastral-status';
-    $('cadastralReference').textContent = 'No localizada';
-    return;
-  }
-  if (info.status === 'error') {
-    $('cadastralStatus').textContent = info.message || 'No se ha podido consultar el servicio catastral.';
-    $('cadastralStatus').className = 'cadastral-status error';
-    $('cadastralReference').textContent = 'Consulta no disponible';
-    return;
-  }
-  $('cadastralStatus').textContent = info.status === 'found'
-    ? 'Parcela localizada por coordenadas. Se muestran los datos alfanuméricos y geométricos que los servicios públicos del Catastro han devuelto.'
-    : 'Referencia catastral localizada; algunos servicios complementarios no han devuelto datos.';
-  $('cadastralStatus').className = `cadastral-status ${info.status === 'found' ? 'good' : 'partial'}`;
-  $('cadastralReference').textContent = info.parcelReference || info.reference || '—';
-  const records = info.details || [];
-  const first = records[0] || {};
-  const parcel = info.parcelGeometry || null;
-  const addressCandidates = info.addressCandidates || [];
-  if (info.pointAddress && (info.pointAddress.addressText || info.pointAddress.rawAddress)) {
-    const pointAddressRow = createDetailRow('Domicilio devuelto para las coordenadas GPS · Consulta_RCCOOR', info.pointAddress.addressText || info.pointAddress.rawAddress);
-    if (pointAddressRow) facts.appendChild(pointAddressRow);
-  }
-  if (info.parcelAddress && (info.parcelAddress.addressText || info.parcelAddress.rawAddress)) {
-    const parcelAddressRow = createDetailRow('Domicilio de la parcela · Consulta_CPMRC', info.parcelAddress.addressText || info.parcelAddress.rawAddress);
-    if (parcelAddressRow) facts.appendChild(parcelAddressRow);
-  }
-  if (addressCandidates.length) {
-    const addressSummaries = addressCandidates.map(item => item.addressText || item.rawAddress || [cadastralViaTypeLabel(item.streetType), item.streetName, item.number].filter(Boolean).join(' ')).filter(Boolean);
-    const addressUnique = Array.from(new Set(addressSummaries));
-    const addressRow = createDetailRow('Domicilios devueltos por Consulta_DNPRC', addressUnique.join(' · '));
-    if (addressRow) facts.appendChild(addressRow);
-  }
-  const addRows = [
-    ['Método de identificación del punto', info.pointMethod || 'No disponible'],
-    ['Municipio de la parcela (Catastro)', info.municipality || first.municipality],
-    ['Provincia', info.province || first.province],
-    ['Naturaleza del inmueble', first.type === 'UR' ? 'Urbana' : first.type === 'RU' ? 'Rústica' : first.type],
-    ['Número / etiqueta de parcela', parcel && parcel.label],
-    ['Superficie oficial de parcela', parcel && parcel.areaValue ? `${parcel.areaValue} ${parcel.areaUnit || 'm²'}` : ''],
-    ['Alta de parcela en Catastro', parcel && parcel.beginLifespanVersion],
-    ['Fin de vigencia de parcela', parcel && parcel.endLifespanVersion],
-    ['Precisión geométrica declarada de parcela', parcel && parcel.estimatedAccuracy ? `${parcel.estimatedAccuracy} m` : ''],
-    ['Nivel catastral', parcel && (parcel.levelName || parcel.level)],
-    ['Identificador INSPIRE de parcela', parcel && [parcel.namespace, parcel.localId].filter(Boolean).join(' · ')],
-    ['Vértices de la geometría parcelaria', parcel && parcel.geometry ? parcel.geometry.vertices : ''],
-    ['Anillos / superficies GML', parcel && parcel.geometry ? `${parcel.geometry.rings} anillos / ${parcel.geometry.surfaces} superficies` : ''],
-    ['Sistema de referencia geométrico', parcel && parcel.geometry ? parcel.geometry.srs : ''],
-    ['Punto de referencia interior ETRS89 / UTM 30N', parcel && parcel.referencePoint ? `${parcel.referencePoint.x.toFixed(3)}, ${parcel.referencePoint.y.toFixed(3)}` : ''],
-    ['Centroide / punto de referencia catastral', info.centroid ? `${info.centroid.x}, ${info.centroid.y} (${info.centroid.srs})` : ''],
-    ['Manzana / polígono catastral', info.zoning && (info.zoning.levelName || info.zoning.reference || info.zoning.label)],
-    ['Identificador INSPIRE de manzana / polígono', info.zoning && [info.zoning.namespace, info.zoning.localId].filter(Boolean).join(' · ')],
-    ['Escala original de cartografía', info.zoning && info.zoning.originalMapScaleDenominator ? `1:${info.zoning.originalMapScaleDenominator}` : ''],
-    ['Antigüedad de zona catastral', info.zoning && info.zoning.beginLifespanVersion],
-    ['Precisión geométrica declarada de zona', info.zoning && info.zoning.estimatedAccuracy ? `${info.zoning.estimatedAccuracy} m` : ''],
-    ['Punto de referencia de manzana / polígono UTM', info.zoning && info.zoning.referencePoint ? `${info.zoning.referencePoint.x.toFixed(3)}, ${info.zoning.referencePoint.y.toFixed(3)}` : ''],
-    ['Uso principal', first.builtUse],
-    ['Superficie construida', first.builtSurface ? `${first.builtSurface} m²` : ''],
-    ['Superficie de finca', first.plotSurface ? `${first.plotSurface} m²` : ''],
-    ['Superficie de solar', first.solarSurface ? `${first.solarSurface} m²` : ''],
-    ['Antigüedad', first.age],
-    ['Coeficiente de participación', first.participation],
-    ['Tipo de finca', first.estateType],
-    ['Polígono', first.ruralPolygon],
-    ['Parcela rústica', first.ruralParcel],
-    ['Paraje', first.placeName]
-  ];
-  addRows.forEach(([label, value]) => {
-    const row = createDetailRow(label, value);
-    if (row) facts.appendChild(row);
-  });
-  if (records.length) {
-    $('cadastralUnitsWrap').hidden = !records.some(item => item.units && item.units.length);
-    $('cadastralSubparcelsWrap').hidden = !records.some(item => item.subparcels && item.subparcels.length);
-    records.forEach(record => {
-      (record.units || []).forEach(unit => {
-        const item = document.createElement('li');
-        item.textContent = [unit.use, unit.surface ? `${unit.surface} m²` : '', unit.typology].filter(Boolean).join(' · ');
-        units.appendChild(item);
-      });
-      (record.subparcels || []).forEach(parcelItem => {
-        const item = document.createElement('li');
-        item.textContent = [parcelItem.code ? `Subparcela ${parcelItem.code}` : '', parcelItem.crop, parcelItem.qualification, parcelItem.intensity ? `Intensidad ${parcelItem.intensity}` : '', parcelItem.surface ? `${parcelItem.surface} m²` : ''].filter(Boolean).join(' · ');
-        subparcels.appendChild(item);
-      });
-    });
-  }
-
-  if (parcel && parcel.geometry) {
-    $('cadastralGeometryWrap').hidden = false;
-    const geometryFacts = [
-      `Geometría INSPIRE: ${parcel.geometry.vertices} vértices en ${parcel.geometry.rings} anillos y ${parcel.geometry.surfaces} superficies.`,
-      parcel.geometry.bbox ? `Envolvente UTM: ${parcel.geometry.bbox.minX.toFixed(2)}, ${parcel.geometry.bbox.minY.toFixed(2)} – ${parcel.geometry.bbox.maxX.toFixed(2)}, ${parcel.geometry.bbox.maxY.toFixed(2)}.` : '',
-      parcel.geometry.calculatedArea ? `Superficie geométrica calculada (aproximada): ${parcel.geometry.calculatedArea.toFixed(2)} m².` : '',
-      parcel.estimatedAccuracy ? `Precisión geométrica declarada: ${parcel.estimatedAccuracy} m.` : '',
-      info.zoning ? `Zona catastral: ${[info.zoning.levelName, info.zoning.reference, info.zoning.label].filter(Boolean).join(' · ')}.` : '',
-      info.zoning && info.zoning.geometry ? `Geometría de zona: ${info.zoning.geometry.vertices} vértices, ${info.zoning.geometry.rings} anillos.` : '',
-      info.zoning && info.zoning.bbox ? `Envolvente UTM de zona: ${info.zoning.bbox.minX.toFixed(2)}, ${info.zoning.bbox.minY.toFixed(2)} – ${info.zoning.bbox.maxX.toFixed(2)}, ${info.zoning.bbox.maxY.toFixed(2)}.` : '',
-      parcel.zoningUrl ? 'La parcela está vinculada a una manzana urbana o polígono rústico (zoning INSPIRE).' : ''
-    ].filter(Boolean);
-    geometryFacts.forEach(text => { const li = document.createElement('li'); li.textContent = text; geometryList.appendChild(li); });
-  }
-
-  const buildingItems = info.buildings || [];
-  if (buildingItems.length) {
-    $('cadastralBuildingsWrap').hidden = false;
-    buildingItems.slice(0, CATASTRO.maxDisplayedBuildings).forEach((building, index) => {
-      const li = document.createElement('li');
-      const facts = [
-        building.currentUse ? `uso ${building.currentUse}` : '',
-        building.condition ? `estado ${building.condition}` : '',
-        building.constructionStart || building.constructionEnd ? `construcción ${building.constructionStart || '?'}–${building.constructionEnd || '?'}` : '',
-        building.beginLifespanVersion ? `alta catastral ${building.beginLifespanVersion.slice(0,10)}` : '',
-        building.officialArea ? `${building.officialArea} ${building.officialAreaUnit || 'm²'} ${building.officialAreaType || ''}` : '',
-        building.photoUrl ? `foto de fachada disponible (${building.photoFormat || 'imagen'})` : '',
-        building.geometryReference ? `geometría ${building.geometryReference}` : '',
-        building.units ? `${building.units} unidades` : '',
-        building.dwellings ? `${building.dwellings} viviendas` : '',
-        building.geometry && building.geometry.vertices ? `${building.geometry.vertices} vértices de huella` : '',
-        building.horizontalAccuracy ? `precisión geométrica ${building.horizontalAccuracy} m` : ''
-      ].filter(Boolean);
-      li.textContent = `Edificio ${index + 1}${building.reference ? ` · ${building.reference}` : ''}: ${facts.join(' · ') || 'Geometría de edificio disponible'}`;
-      if (building.informationSystem && /^https:\/\//i.test(building.informationSystem)) {
-        try {
-          const infoUrl = new URL(building.informationSystem);
-          if (['www.sedecatastro.gob.es', 'sedecatastro.gob.es'].includes(infoUrl.hostname)) {
-            const referenceLink = document.createElement('a');
-            referenceLink.href = infoUrl.toString();
-            referenceLink.target = '_blank';
-            referenceLink.rel = 'noopener noreferrer';
-            referenceLink.textContent = 'Abrir ficha catastral del edificio';
-            li.append(document.createElement('br'), referenceLink);
-          }
-        } catch (_) { /* Ignore malformed external references. */ }
-      }
-      if (building.photoUrl) {
-        try {
-          const photo = new URL(building.photoUrl);
-          if (['ovc.catastro.meh.es', 'www.catastro.hacienda.gob.es'].includes(photo.hostname)) {
-            photo.protocol = 'https:';
-            const link = document.createElement('a');
-            link.href = photo.toString();
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-            link.textContent = 'Abrir fotografía de fachada (Catastro)';
-            li.append(document.createElement('br'), link);
-          }
-        } catch (_) { /* Ignore malformed external document links. */ }
-      }
-      buildingsList.appendChild(li);
-    });
-  }
-  const partItems = info.buildingParts || [];
-  if (partItems.length) {
-    $('cadastralBuildingPartsWrap').hidden = false;
-    partItems.slice(0, CATASTRO.maxDisplayedBuildings).forEach((part, index) => {
-      const li = document.createElement('li');
-      li.textContent = `Parte ${index + 1}${part.id ? ` · ${part.id.split('.').pop()}` : ''}: ${[
-        part.floorsAbove ? `${part.floorsAbove} plantas sobre rasante` : '',
-        part.floorsBelow ? `${part.floorsBelow} plantas bajo rasante` : '',
-        part.heightBelow ? `${part.heightBelow} m bajo rasante` : '',
-        part.geometry && part.geometry.vertices ? `${part.geometry.vertices} vértices` : '',
-        part.horizontalAccuracy ? `precisión ${part.horizontalAccuracy} m` : ''
-      ].filter(Boolean).join(' · ') || 'Datos geométricos disponibles'}`;
-      partsList.appendChild(li);
-    });
-  }
-  const otherItems = info.otherConstructions || [];
-  if (otherItems.length) {
-    $('cadastralOtherConstructionsWrap').hidden = false;
-    otherItems.slice(0, CATASTRO.maxDisplayedBuildings).forEach((other, index) => {
-      const li = document.createElement('li');
-      li.textContent = `Otra construcción ${index + 1}: ${other.constructionNature || 'Construcción auxiliar'}${other.geometry && other.geometry.vertices ? ` · ${other.geometry.vertices} vértices` : ''}`;
-      otherList.appendChild(li);
-    });
-  }
-
-  if (info.candidateCount) {
-    const row = createDetailRow('Inmuebles vinculados a la parcela consultados', `${records.length} de ${info.candidateCount}`);
-    if (row) facts.appendChild(row);
-  }
-  if (info.coordinateWarning) {
-    const row = createDetailRow('Aviso de Consulta_RCCOOR', info.coordinateWarning);
-    if (row) facts.appendChild(row);
-  }
-  if (info.wmsWarning) {
-    const row = createDetailRow('Aviso de identificación WMS', info.wmsWarning);
-    if (row) facts.appendChild(row);
-  }
-  if (info.error) {
-    const row = createDetailRow('Datos alfanuméricos adicionales', info.error);
-    if (row) facts.appendChild(row);
-  }
-  if (info.wfsErrors && info.wfsErrors.length) {
-    $('cadastralWfsNotes').hidden = false;
-    $('cadastralWfsNotes').textContent = `Algunos conjuntos INSPIRE no han respondido: ${info.wfsErrors.join(' | ')}`;
-  }
-  $('cadastralNote').textContent = info.note || 'Se consultan datos públicos no protegidos. No se incluye titularidad ni valor catastral protegido.';
-}
-
 function cadastralLines(info) {
   if (!info) return [];
   if (info.status === 'not-found' || info.status === 'error') return [`Estado catastral: ${info.message || 'No disponible'}`];
@@ -2529,21 +2261,17 @@ async function runLookup(position, strictAccuracy) {
   const requestId = ++state.lookupRequestId;
   state.currentPosition = position;
   showCoordinates(position);
-  requestElevation(position);
+  state.altitude = { status: 'gva', message: 'La altitud ortométrica se consulta en la pestaña Inf. General del visor GVA.' };
+  displayElevation(state.altitude, position);
+  const gvaLink = $('gvaViewerOpen'); if (gvaLink) gvaLink.href = buildGvaViewerUrl(position);
   state.lastLookupPosition = position;
   state.lastLookupAccuracy = Number(position.coords.accuracy);
-  state.cadastre = null;
-  updateCadastreMapStatus({ status: 'loading' });
-  displayCadastral({ status: 'loading' });
-  const cadastralPromise = queryCadastralParcel(position).catch(error => ({
-    status: 'error', message: error.message || 'No se ha podido consultar el Catastro.', source: 'Dirección General del Catastro'
-  }));
   try {
     const match = await lookupLocation(position, strictAccuracy);
     if (requestId !== state.lookupRequestId) return;
     state.currentPosition = position;
     showCoordinates(position);
-    const initialMatch = prepareStreetForCadastralLookup(match);
+    const initialMatch = match;
     state.match = initialMatch;
     displayMatch(initialMatch);
     setBusy(false);
@@ -2557,35 +2285,13 @@ async function runLookup(position, strictAccuracy) {
         ? 'Consulta del ICV completada. La búsqueda GPS continúa activa; Catastro está comprobando la parcela.'
         : 'Consulta del ICV completada. Catastro está comprobando la parcela.', strictAccuracy ? 'good' : 'waiting');
     }
-    const cadastral = await cadastralPromise;
-    if (requestId !== state.lookupRequestId) return;
-    state.cadastre = cadastral;
-    updateCadastreMapStatus(cadastral);
-    state.match = enrichStreetFromCadastre(state.match, cadastral);
-    if (state.match && state.match.type !== 'street' && cadastral && cadastral.municipality) {
-      state.match.municipality = state.match.municipality || cadastral.municipality;
-    }
-    state.match.cadastre = cadastral;
-    displayCadastral(cadastral);
-    displayMatch(state.match);
-    if (cadastral.status === 'found' || cadastral.status === 'partial') {
-      setGpsStatus(state.watchId !== null
-        ? 'Consulta cartográfica del ICV y Catastro completada. El GPS sigue activo.'
-        : 'Consulta cartográfica del ICV y Catastro completada.', strictAccuracy ? 'good' : 'waiting');
-    }
-  } catch (error) {
+    } catch (error) {
     if (requestId !== state.lookupRequestId) return;
     setBusy(false);
     $('locateButtonText').textContent = 'Reintentar consulta';
     setGpsStatus(`No se ha podido completar la consulta cartográfica: ${error.message}`, 'error');
     if (!state.match) $('resultCard').hidden = true;
-    const cadastral = await cadastralPromise;
-    if (requestId === state.lookupRequestId) {
-      state.cadastre = cadastral;
-      updateCadastreMapStatus(cadastral);
-      displayCadastral(cadastral);
     }
-  }
 }
 
 async function lookupLocation(position, strictAccuracy) {
@@ -2852,7 +2558,7 @@ function displayMatch(match) {
 function viarioTextLines(match) {
   if (!match || !['road', 'path', 'street'].includes(match.type)) return [];
   const info = match.viarioAttributes || {};
-  const municipality = info.municipality || match.municipality || (match.type === 'street' ? '' : (state.cadastre && state.cadastre.municipality)) || '';
+  const municipality = info.municipality || match.municipality || '';
   const municipalityCode = info.municipalityCode || '';
   const fallbackType = match.type === 'road' ? 'Carretera' : match.type === 'path' ? 'Camino' : 'Calle urbana';
   const notPublished = 'No publicado en la capa consultada';
@@ -2889,10 +2595,8 @@ function resultAsText() {
     details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
   const viario = viarioTextLines(match).length ? `\n${viarioTextLines(match).join('\n')}` : '';
-  const cadastreText = cadastralLines(state.cadastre).length
-    ? `\n\nINFORMACIÓN PARCELARIA · DIRECCIÓN GENERAL DEL CATASTRO\n${cadastralLines(state.cadastre).join('\n')}`
-    : '';
-  return `${coords}${details}${viario}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · IGN/CNIG.`;
+  const cadastreText = '';
+  return `${coords}${details}${viario}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · Institut Cartogràfic Valencià.`;
 }
 
 function reportSections() {
@@ -2939,7 +2643,7 @@ function reportSections() {
     sections.push({ type: 'heading', text: 'RESULTADO CARTOGRÁFICO' }, { type: 'row', text: match.note || 'Sin coincidencia próxima.' });
   }
   viarioTextLines(match).forEach(line => sections.push({ type: 'row', text: line }));
-  const cadastreRows = cadastralLines(state.cadastre);
+  const cadastreRows = [];
   if (cadastreRows.length) {
     sections.push({ type: 'heading', text: 'INFORMACIÓN PARCELARIA · DIRECCIÓN GENERAL DEL CATASTRO' });
     cadastreRows.forEach(line => sections.push({ type: 'row', text: line }));
@@ -3098,21 +2802,6 @@ function buildCatastroMapUrl(position, cadastre) {
   return url.toString();
 }
 
-$('openCadastreMap').addEventListener('click', () => {
-  if (!state.currentPosition) {
-    toast('Primero espera a que la posición se valide o pulsa «Aceptar de todos modos».');
-    return;
-  }
-  try {
-    // Abrir directamente el visor cartográfico oficial de Catastro en el punto GPS.
-    const url = buildCatastroMapUrl(state.currentPosition, state.cadastre);
-    const mapWindow = window.open(url, '_blank');
-    if (mapWindow) mapWindow.opener = null;
-    else window.location.assign(url);
-  } catch (error) {
-    toast(error.message || 'No se ha podido abrir el visor cartográfico del Catastro.');
-  }
-});
 $('copyResult').addEventListener('click', () => copyText(resultAsText()));
 $('captureScreenshot').addEventListener('click', captureScreenshot);
 $('openMaps').addEventListener('click', () => {

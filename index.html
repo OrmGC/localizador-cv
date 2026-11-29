@@ -62,16 +62,6 @@
           <span class="status-dot muted"></span>
           <span id="gpsStatusText">Pulsa para activar el GPS de alta precisión.</span>
         </div>
-        <div class="cadastre-access-panel" id="cadastreAccessPanel" aria-label="Acceso al Catastro" hidden>
-          <div class="cadastre-access-copy">
-            <span class="eyebrow">CARTOGRAFÍA CATASTRAL OFICIAL</span>
-            <strong>Consulta la parcela donde se encuentra tu posición</strong>
-            <small id="cadastreMapStatus" aria-live="polite">Abre directamente el visor cartográfico de Catastro en las coordenadas GPS capturadas.</small>
-          </div>
-          <button type="button" class="cadastre-map-button" id="openCadastreMap" aria-describedby="cadastreMapStatus" disabled>
-            <span aria-hidden="true">▧</span> Abrir visor del Catastro en esta ubicación <span aria-hidden="true">↗</span>
-          </button>
-        </div>
         <div class="accuracy-row" id="accuracyRow" hidden>
           <div><span class="muted-label">Precisión comunicada por el dispositivo</span><strong id="accuracyValue">—</strong></div>
           <div class="accuracy-track"><span id="accuracyBar"></span></div>
@@ -95,7 +85,8 @@
         </div>
         <div class="coordinate-footer"><span id="coordinateAccuracy">Precisión GPS: —</span><button type="button" id="copyCoordinates">Copiar coordenadas</button></div>
         <div class="acquired-row"><span>Fecha y hora de adquisición</span><strong id="acquisitionTime">—</strong></div>
-        <div class="acquired-row altitude-row"><span>Altitud sobre el nivel medio del mar</span><strong id="elevationValue">Consultando altitud…</strong><small id="elevationSource">IGN/CNIG · Modelo digital del terreno MDT05</small></div>
+        <div class="acquired-row altitude-row"><span>Altitud sobre el nivel medio del mar</span><strong id="elevationValue">Consultar en visor GVA</strong><small id="elevationSource">La pestaña «Inf. General» del visor GVA muestra la altitud ortométrica referida al NMM en Alicante.</small></div>
+        <a class="cadastral-link" id="gvaViewerOpen" href="https://visor.gva.es/visor/?idioma=es" target="_blank" rel="noopener noreferrer">Abrir visor cartográfico GVA en estas coordenadas · pestañas Inf. General y Catastro ↗</a>
       </section>
 
       <section class="result-card" id="resultCard" hidden>
@@ -132,47 +123,6 @@
           <button type="button" class="secondary-button" id="openMaps">Abrir mapa</button>
           <button type="button" class="secondary-button capture-button" id="captureScreenshot">▣ Guardar captura PNG</button>
         </div>
-      </section>
-
-      <section class="cadastral-card" id="cadastralCard" hidden aria-live="polite">
-        <div class="section-heading">
-          <div><p class="eyebrow">INFORMACIÓN OFICIAL</p><h2>Datos del Catastro</h2></div>
-          <span class="cadastral-tag">INSPIRE · DGC</span>
-        </div>
-        <div class="cadastral-status loading" id="cadastralStatus">Esperando consulta catastral…</div>
-        <div class="cadastral-reference-block">
-          <span>REFERENCIA CATASTRAL DE LA PARCELA</span>
-          <strong id="cadastralReference">—</strong>
-        </div>
-        <div class="detail-list cadastral-facts" id="cadastralFacts"></div>
-        <div class="cadastral-subsection" id="cadastralUnitsWrap" hidden>
-          <strong>Unidades constructivas</strong>
-          <ul id="cadastralUnits"></ul>
-        </div>
-        <div class="cadastral-subsection" id="cadastralSubparcelsWrap" hidden>
-          <strong>Subparcelas y cultivos</strong>
-          <ul id="cadastralSubparcels"></ul>
-        </div>
-        <div class="cadastral-subsection" id="cadastralGeometryWrap" hidden>
-          <strong>Geometría exacta de parcela · INSPIRE CP</strong>
-          <ul id="cadastralGeometry"></ul>
-        </div>
-        <div class="cadastral-subsection" id="cadastralBuildingsWrap" hidden>
-          <strong>Edificios y huellas · INSPIRE BU</strong>
-          <ul id="cadastralBuildings"></ul>
-        </div>
-        <div class="cadastral-subsection" id="cadastralBuildingPartsWrap" hidden>
-          <strong>Partes de edificios y plantas</strong>
-          <ul id="cadastralBuildingParts"></ul>
-        </div>
-        <div class="cadastral-subsection" id="cadastralOtherConstructionsWrap" hidden>
-          <strong>Otras construcciones (por ejemplo, piscinas)</strong>
-          <ul id="cadastralOtherConstructions"></ul>
-        </div>
-        <p class="cadastral-wfs-notes" id="cadastralWfsNotes" hidden></p>
-        <p class="cadastral-note" id="cadastralNote">Se consultan exclusivamente datos catastrales públicos no protegidos.</p>
-        <a class="cadastral-link" id="cadastralOpen" href="https://www.sedecatastro.gob.es/" target="_blank" rel="noopener noreferrer">Abrir visor cartográfico del Catastro en estas coordenadas ↗</a>
-        <a class="cadastral-link" id="gvaViewerOpen" href="https://visor.gva.es/visor/?idioma=es" target="_blank" rel="noopener noreferrer">Abrir visor cartográfico GVA en estas coordenadas · pestañas Inf. General y Catastro ↗</a>
       </section>
 
       <section class="source-card">
