@@ -1104,64 +1104,50 @@ function nearestStreet(features, userPoint) {
 }
 
 function nearestPortal(features, street, userPoint) {
-  const portals = [];
+  // El modelo ICV agrupa Portales y PK en rtcvs_porpkvial. La relación oficial
+  // con el eje se establece mediante id_vial; no se asigna un número por mera
+  // cercanía ni por coincidencia del nombre de una calle.
   const streetId = street && street.id ? normVialId(street.id) : '';
-  const streetName = street && street.name ? normalizeStreetForCompare(street.name) : '';
-  const streetPaths = street && street.paths ? street.paths : (street && street.projection && street.projection.path ? [street.projection.path] : []);
+  if (!streetId) return null;
+  const portals = [];
   for (const feature of features) {
     const props = feature.properties || {};
+    const id = callejeroVialId(props);
+    if (!id || id !== streetId) continue;
     const xy = pointFromFeature(feature);
     if (!xy) continue;
-    // Esta consulta se realiza exclusivamente sobre Callejero.Portales.
-    // No reinterpretamos códigos enteros de dtipo_porpk como si fueran
-    // códigos de dominio documentados: el modelo publica Portal/Pk, pero no
-    // asigna aquí los valores numéricos. La capa consultada ya es Portales.
-    const rawType = getProperty(props, [
-      'dtipo_porpk', 'tipo_porpk', 'dtipo_porpK', 'dtipo_porpkvial',
-      'tipo_portal_pk', 'tipo_portal', 'tipo_elemento', 'tipo'
-    ]);
-    const type = normalizeLayerText(rawType === undefined ? '' : rawType);
-    const portalLabel = getProperty(props, ['Portal_label', 'portal_label']);
-    const explicitlyPortal = /(^|\b)(portal|portals|portales)(\b|$)/.test(type) || portalLabel !== undefined;
-    // Solo se excluye un PK cuando el propio valor textual lo identifica.
-    // No se descartan portales por un código numérico no documentado.
-    const explicitlyPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type);
-    if (explicitlyPk) continue;
-    const rawNumber = getProperty(props, ['Portal_label', 'portal_label', 'numero', 'number', 'num', 'portal_numero', 'numero_portal']);
-    const extension = getProperty(props, ['extension', 'ext', 'letra', 'sufijo']);
-    let number = rawNumber === undefined ? null : String(rawNumber).trim();
-    if (number === '-997' || number === '-999' || number === '-998') number = null;
-    if (number && extension && !number.includes(String(extension))) number = `${number}${String(extension).startsWith('-') ? '' : ' '}${extension}`.trim();
-    if (!number && explicitlyPortal) number = 'S/N';
-    if (!number) continue;
 
-    const id = callejeroVialId(props);
-    const nameValue = callejeroName(props);
-    const name = nameValue ? String(nameValue).trim() : '';
-    const sameId = Boolean(streetId && id && id === streetId);
-    const sameName = Boolean(streetName && name && normalizeStreetForCompare(name) === streetName);
-    const streetProjection = streetPaths.length ? nearestPath(xy, streetPaths) : null;
-    // Vinculación robusta: primero id_vial, después nombre exacto y, si el
-    // identificador no coincide entre las dos capas, proximidad geométrica
-    // estricta del punto de portal al eje seleccionado. La proximidad al GPS
-    // por sí sola nunca basta para asignar un portal.
-    const spatiallyLinked = Boolean(streetProjection
-      && streetProjection.distance <= CONFIG.portalToStreetSnapLimitMeters
-      && distance(userPoint, xy) <= CONFIG.portalSnapLimitMeters);
-    const linkedToStreet = sameId || sameName || spatiallyLinked;
-    if (!linkedToStreet) continue;
+    const rawType = getProperty(props, ['dtipo_porpk', 'tipo_porpk', 'tipo_portal_pk', 'tipo_portal', 'tipo_elemento']);
+    const type = normalizeLayerText(rawType === undefined ? '' : rawType);
+    const label = getProperty(props, ['Portal_label', 'portal_label']);
+    // En el esquema publicado dtipo_porpk distingue Portal de Pk, pero su
+    // documento no publica los códigos numéricos del dominio. Por seguridad,
+    // un valor numérico solo se acepta como portal si viene acompañado del
+    // atributo específico Portal_label. Nunca se interpreta `numero` a secas
+    // como número de portal: también puede ser el número de un PK.
+    const typeSaysPortal = /(^|\b)(portal|portals|portales)(\b|$)/.test(type);
+    const typeSaysPk = /(^|\b)(pk|punto kilometrico|punto km)(\b|$)/.test(type);
+    if (typeSaysPk || (!typeSaysPortal && label === undefined)) continue;
+
+    const rawNumber = firstNonEmptyProperty(label,
+      typeSaysPortal ? getProperty(props, ['numero', 'number', 'num', 'portal_numero', 'numero_portal']) : undefined);
+    let number = rawNumber === undefined ? null : String(rawNumber).trim();
+    if (!number || ['-997', '-998', '-999'].includes(number)) continue;
+    const extension = getProperty(props, ['extension', 'ext', 'letra', 'sufijo']);
+    if (extension && !number.includes(String(extension))) {
+      number = `${number}${String(extension).startsWith('-') ? '' : ' '}${extension}`.trim();
+    }
+    const d = distance(userPoint, xy);
+    if (d > CONFIG.portalSnapLimitMeters) continue;
     portals.push({
-      feature, props, xy, id, name, number,
+      feature, props, xy, id, name: callejeroName(props), number,
       postalCode: getProperty(props, ['codigo_postal', 'cod_postal', 'codpostal', 'cpostal', 'postal_code', 'postcode', 'cp']) || '',
       municipality: getProperty(props, ['municipio', 'municipi', 'nombre_municipio', 'nom_municipi', 'nom_municipio', 'municipality', 'nommun']) || '',
-      distance: distance(userPoint, xy),
-      streetAxisDistance: streetProjection ? streetProjection.distance : null,
-      sameStreet: Boolean(sameId || sameName || spatiallyLinked),
-      linkMethod: sameId ? 'id_vial' : sameName ? 'nombre de vía' : 'coincidencia geométrica con el eje (≤22 m)',
-      isPortal: Boolean(explicitlyPortal || (!explicitlyPk && number))
+      distance: d, streetAxisDistance: null, sameStreet: true,
+      linkMethod: 'id_vial exacto', isPortal: true
     });
   }
-  portals.sort((a, b) => Number(b.sameStreet) - Number(a.sameStreet) || a.distance - b.distance);
+  portals.sort((a, b) => a.distance - b.distance);
   return portals[0] || null;
 }
 
@@ -2303,12 +2289,13 @@ async function lookupLocation(position, strictAccuracy) {
   const pkBBox = makeBBox(userPoint, CONFIG.pkSearchRadiusMeters);
   const routeBBox = makeBBox(userPoint, CONFIG.roadNetworkRadiusMeters);
   const urbanBBox = makeBBox(userPoint, Math.max(450, Math.min(850, accuracy * 3)));
+  const portalBBox = makeBBox(userPoint, Math.max(160, Math.min(260, (Number(accuracy) || 5) * 4 + 120)));
   setGpsStatus('Consultando cartografía del ICV: carreteras, callejero y, si existe como capa independiente, Caminos…', 'waiting');
 
   const requests = await Promise.all([
     fetchWfs('CatalogoViarioCV.PKs', pkBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
     fetchWfs('CatalogoViarioCV.RedCarreteras', routeBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
-    fetchWfs('Callejero.Portales', urbanBBox).then(features => ({ features })).catch(error => ({ error })),
+    fetchWfs('Callejero.Portales', portalBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
     fetchWfs('Callejero.Calles', urbanBBox).then(features => ({ features })).catch(error => ({ error })),
     queryCatalogPaths(roadBBox, userPoint).then(paths => ({ paths })).catch(pathError => ({ pathError }))
   ]);
@@ -2343,8 +2330,7 @@ async function lookupLocation(position, strictAccuracy) {
   const streetDistance = street ? street.projection.distance : null;
   // The ICV street-axis layer owns the street name. A portal number is accepted
   // only when the portal can be linked to that same street by an explicit vial ID
-  // or by the same normalized street name; proximity alone never assigns a number
-  // from a crossing or parallel street.
+  // only by exact id_vial equality; proximity or name alone never assigns a number.
   const portalLimit = Math.min(CONFIG.portalSnapLimitMeters, Math.max(25, (Number(accuracy) || 5) * 1.5 + 15));
   const streetUsable = Boolean(street && streetDistance <= CONFIG.streetSnapLimitMeters);
   const portalHasStreetLink = Boolean(portal && portal.sameStreet);

@@ -1,13 +1,14 @@
-# Localizador CV V27
+# Localizador CV V28
 
 ## Cambios de esta versión
-- Eliminada la consulta de datos catastrales desde la aplicación (panel, extracción y datos catastrales en informes).
-- Se conserva el acceso al visor cartográfico de la Generalitat Valenciana, centrado en las coordenadas GPS mediante `zoomXY`, sin `modoI=sinGC`, por lo que mantiene las pestañas «Inf. General» y «Catastro (WMS)».
-- La altitud ya no se consulta al IGN. La interfaz indica que debe leerse en la pestaña «Inf. General» del visor GVA, que publica la altitud ortométrica referida al NMM en Alicante.
-- Se mantienen las consultas viarias del ICV, incluidos los portales; cuando el servicio no enlaza portal al vial, la aplicación no inventa un número.
+- Eliminado de la pantalla principal el bloque «Fuentes cartográficas oficiales».
+- La consulta de portales utiliza un área de búsqueda más reducida y un límite de entidades mayor para evitar que una respuesta extensa deje fuera los portales próximos.
+- El número solo se acepta cuando el registro puede identificarse como portal y su `id_vial` coincide exactamente con el `id_vial` del eje de calle detectado. No se asigna por proximidad ni por coincidencia de nombre.
+- En el modelo del ICV, `Callejero.Portales` contiene portales y puntos kilométricos en la misma estructura. Como el documento consultado no publica los códigos numéricos del dominio `dtipo_porpk`, un registro con tipo numérico solo se acepta si también incluye el atributo específico `Portal_label`. No se interpreta `numero` por sí solo como número de portal.
+- Si el servicio no ofrece un portal verificable para ese vial, se mantiene «No identificado»; no se inventa ni se toma un número de otra calle.
 
-## Nota sobre altitud
-El manual público del visor GVA documenta que la pestaña «Inf. General» muestra la altitud ortométrica referida al nivel medio del mar en Alicante. No publica una API independiente para extraer automáticamente ese campo desde una PWA externa. Por ello V27 no presenta una cifra de altitud inventada ni reutiliza la elevación del IGN; abre el visor GVA en el punto exacto para consultar el valor oficial.
+## Instalación
+Descomprime el ZIP raíz y sube todos sus archivos directamente a la raíz del repositorio GitHub Pages, sustituyendo los anteriores. El service worker cambia a V28 para renovar la caché.
 
-## Publicación
-Subir todo el contenido del ZIP a la raíz del repositorio GitHub Pages, sustituyendo los archivos anteriores. La caché del service worker cambia a V27.
+## Importante sobre la verificación
+La estructura de atributos se ha contrastado con el modelo publicado por el ICV y la descripción oficial del Callejero Digital Normalizado. No se ha podido probar desde este entorno una consulta real del WFS desde el dominio GitHub Pages ni con la ubicación física del dispositivo. Si continúa sin aparecer un número, hará falta revisar una respuesta real de `Callejero.Portales` y `Callejero.Calles` del lugar de prueba; el número solo se mostrará cuando exista vínculo inequívoco por `id_vial`.
