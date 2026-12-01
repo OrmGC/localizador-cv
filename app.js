@@ -2,6 +2,7 @@
 
 const CONFIG = {
   wfsUrl: 'https://terramapas.icv.gva.es/0901_Viarias',
+  cv05WfsUrl: 'https://terramapas.icv.gva.es/0101_BCV05',
   searchRadiusMeters: 2200,
   roadSnapLimitMeters: 55,
   streetSnapLimitMeters: 125,
@@ -33,6 +34,7 @@ const state = {
   toastTimer: null,
   pathsLayerDiscovery: null,
   pathNameFields: null,
+  cv05ComuRedLayer: null,
   roadPkSchema: null,
   cadastre: null,
   altitude: null,
@@ -698,10 +700,26 @@ function xmlChildren(node) {
 }
 
 function gmlNumberPairs(text, dimension = 2) {
+  const safeDimension = Number.isInteger(Number(dimension)) && Number(dimension) >= 2 && Number(dimension) <= 4
+    ? Number(dimension) : 2;
   const values = String(text || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
   const points = [];
-  for (let i = 0; i + 1 < values.length; i += dimension) points.push([values[i], values[i + 1]]);
+  for (let i = 0; i + 1 < values.length; i += safeDimension) points.push([values[i], values[i + 1]]);
   return points;
+}
+
+function gmlDeclaredDimension(coordinateNode, geometryNode) {
+  // GML may declare srsDimension on posList, LineStringSegment, Curve or
+  // the containing geometry. Walk upwards to preserve an explicit 3D value.
+  for (let current = coordinateNode; current; current = current.parentElement) {
+    const raw = current.getAttribute && (current.getAttribute('srsDimension') || current.getAttribute('dimension'));
+    const dimension = Number(raw);
+    if (Number.isInteger(dimension) && dimension >= 2 && dimension <= 4) return dimension;
+    if (current === geometryNode) break;
+  }
+  // WFS GML for EPSG:25830 is normally 2D when the response omits the
+  // dimension. Do not silently interpret each third XY ordinate as a Z value.
+  return 2;
 }
 
 function gmlGeometry(node) {
@@ -709,18 +727,11 @@ function gmlGeometry(node) {
   const name = xmlLocalName(node);
   const descendants = Array.from(node.getElementsByTagNameNS('*', '*'));
   const findFirst = names => descendants.find(item => names.includes(xmlLocalName(item)));
-  const nodeDimension = Number(node.getAttribute && (node.getAttribute('srsDimension') || node.getAttribute('dimension'))) || 0;
   const posList = findFirst(['posList', 'coordinates']);
-  // The ICV model specifies all geometry coordinates in X/Y/Z (3D),
-  // even when a GML response omits srsDimension on posList/LineString.
-  // Default to 3 for this service, otherwise every third ordinate (Z)
-  // can be misread as the next vertex's X coordinate and displace streets.
-  const listDimension = Number(posList && (posList.getAttribute('srsDimension') || posList.getAttribute('dimension'))) || nodeDimension || 3;
-  const positions = posList ? gmlNumberPairs(posList.textContent, listDimension) : [];
+  const positions = posList ? gmlNumberPairs(posList.textContent, gmlDeclaredDimension(posList, node)) : [];
   if (name === 'Point') {
     const pos = findFirst(['pos', 'coordinates']);
-    const pointDimension = Number(pos && (pos.getAttribute('srsDimension') || pos.getAttribute('dimension'))) || nodeDimension || 3;
-    const coords = pos ? gmlNumberPairs(pos.textContent, pointDimension) : positions;
+    const coords = pos ? gmlNumberPairs(pos.textContent, gmlDeclaredDimension(pos, node)) : positions;
     return coords.length ? { type: 'Point', coordinates: coords[0] } : null;
   }
   if (name === 'MultiPoint') {
@@ -729,8 +740,7 @@ function gmlGeometry(node) {
   }
   if (['LineString', 'Curve', 'LineStringSegment'].includes(name)) {
     const coords = positions.length ? positions : descendants.filter(item => xmlLocalName(item) === 'pos').flatMap(item => {
-      const posDimension = Number(item.getAttribute && (item.getAttribute('srsDimension') || item.getAttribute('dimension'))) || nodeDimension || 3;
-      return gmlNumberPairs(item.textContent, posDimension);
+      return gmlNumberPairs(item.textContent, gmlDeclaredDimension(item, node));
     });
     return coords.length >= 2 ? { type: 'LineString', coordinates: coords } : null;
   }
@@ -3663,7 +3673,7 @@ function polylineLength(coords) {
 
 function escapeCqlValue(value) { return String(value || '').replace(/'/g, "''").trim(); }
 
-async function requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant) {
+async function requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant, baseUrl = CONFIG.wfsUrl) {
   const params = new URLSearchParams({
     service: 'WFS', version: variant.version, request: 'GetFeature',
     typename: typeName, cql_filter: cqlFilter
@@ -3673,7 +3683,7 @@ async function requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant) {
   else params.set('maxFeatures', String(maxFeatures));
   let response;
   try {
-    response = await fetch(`${CONFIG.wfsUrl}?${params.toString()}`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+    response = await fetch(`${baseUrl}?${params.toString()}`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
   } catch (_) {
     throw new Error('No se puede conectar con el WFS del ICV. Comprueba la conexión o un posible bloqueo CORS.');
   }
@@ -3692,7 +3702,7 @@ async function requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant) {
   return parseGmlFeatureCollection(body, typeName);
 }
 
-async function fetchWfsCql(typeName, cqlFilter, maxFeatures = 5000) {
+async function fetchWfsCql(typeName, cqlFilter, maxFeatures = 5000, baseUrl = CONFIG.wfsUrl) {
   const variants = [
     { version: '2.0.0', outputFormat: 'application/json' },
     { version: '2.0.0', outputFormat: '' },
@@ -3701,7 +3711,7 @@ async function fetchWfsCql(typeName, cqlFilter, maxFeatures = 5000) {
   ];
   const errors = [];
   for (const variant of variants) {
-    try { return await requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant); }
+    try { return await requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant, baseUrl); }
     catch (error) {
       errors.push(`${variant.version}${variant.outputFormat ? ' JSON' : ' GML'}: ${error.message}`);
       if (/No se puede conectar con el WFS del ICV/.test(error.message)) break;
@@ -3748,7 +3758,7 @@ function buildWfsAndFilter(filters, version) {
   return `<${p}:Filter xmlns:${p}="${ns.uri}"><${p}:And>${children}</${p}:And></${p}:Filter>`;
 }
 
-async function requestWfsFilteredVariant(typeName, filterXml, maxFeatures, variant) {
+async function requestWfsFilteredVariant(typeName, filterXml, maxFeatures, variant, baseUrl = CONFIG.wfsUrl) {
   const params = new URLSearchParams({ service: 'WFS', version: variant.version, request: 'GetFeature' });
   // El catálogo de datos del ICV publica ejemplos WFS 2.0 usando `typename`
   // (singular). La especificación WFS 2.0 usa `typeNames`; probamos ambas
@@ -3759,7 +3769,7 @@ async function requestWfsFilteredVariant(typeName, filterXml, maxFeatures, varia
   params.set(variant.version === '2.0.0' ? 'count' : 'maxFeatures', String(maxFeatures));
   let response;
   try {
-    response = await fetch(`${CONFIG.wfsUrl}?${params.toString()}`, {
+    response = await fetch(`${baseUrl}?${params.toString()}`, {
       method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
     });
   } catch (_) {
@@ -3780,7 +3790,7 @@ async function requestWfsFilteredVariant(typeName, filterXml, maxFeatures, varia
   return parseGmlFeatureCollection(body, typeName);
 }
 
-async function fetchWfsFiltered(typeName, filterFactory, maxFeatures = 5000, cqlFallback = '', allowCqlFallback = true) {
+async function fetchWfsFiltered(typeName, filterFactory, maxFeatures = 5000, cqlFallback = '', allowCqlFallback = true, baseUrl = CONFIG.wfsUrl) {
   const variants = [
     { version: '2.0.0', typeParameter: 'typename', outputFormat: 'application/json' },
     { version: '2.0.0', typeParameter: 'typename', outputFormat: '' },
@@ -3794,7 +3804,7 @@ async function fetchWfsFiltered(typeName, filterFactory, maxFeatures = 5000, cql
   for (const variant of variants) {
     try {
       const filterXml = filterFactory(variant.version);
-      const features = await requestWfsFilteredVariant(typeName, filterXml, maxFeatures, variant);
+      const features = await requestWfsFilteredVariant(typeName, filterXml, maxFeatures, variant, baseUrl);
       if (features.length) return features;
       // A valid empty FeatureCollection means this filter was accepted but
       // found no rows. Retrying six parameter/format variants only repeats
@@ -3806,15 +3816,20 @@ async function fetchWfsFiltered(typeName, filterFactory, maxFeatures = 5000, cql
       if (/No se puede conectar con el WFS del ICV/.test(error.message)) break;
     }
   }
-  if (emptyResponse) return [];
-  // CQL is retained as a fallback only when the OGC request itself failed,
-  // not when the WFS successfully returned an empty FeatureCollection.
+  // Algunos despliegues WFS aceptan FES pero devuelven vacío para una
+  // expresión PropertyIsLike. Probamos CQL también en ese caso y en servicios
+  // alternativos como CV05; no damos por definitivo el primer FeatureCollection vacío.
   if (allowCqlFallback && cqlFallback) {
     try {
-      const features = await fetchWfsCql(typeName, cqlFallback, maxFeatures);
+      const features = await fetchWfsCql(typeName, cqlFallback, maxFeatures, baseUrl);
       if (features.length) return features;
-    } catch (error) { errors.push(`CQL alternativo: ${error.message}`); }
+      if (emptyResponse) return [];
+    } catch (error) {
+      errors.push(`CQL alternativo: ${error.message}`);
+      if (emptyResponse) return [];
+    }
   }
+  if (emptyResponse) return [];
   throw new Error(`No se pudo consultar ${typeName} con el filtro OGC. ${errors[0] || ''}`.trim());
 }
 
@@ -3919,10 +3934,10 @@ function buildRoadAxisGraph(roadFeatures, endpointTolerance = 0.5) {
 
 function addMarkerSnapCandidates(graph, marker, snapLimitMeters = 1.5, maxCandidates = 8) {
   const projections = [];
-  for (const segment of graph.segments) {
-    const projection = projectPointToSegment(marker.xy, segment.aXY, segment.bXY);
-    if (projection.distance > snapLimitMeters) continue;
-    projections.push({ ...projection, segment });
+  for (const roadEdge of graph.segments || []) {
+    const projected = projectPointToSegment(marker.xy, roadEdge.aXY, roadEdge.bXY);
+    if (projected.distance > snapLimitMeters) continue;
+    projections.push({ ...projected, sourceEdge: roadEdge });
   }
   if (!projections.length) return [];
   projections.sort((a, b) => a.distance - b.distance);
@@ -3931,9 +3946,11 @@ function addMarkerSnapCandidates(graph, marker, snapLimitMeters = 1.5, maxCandid
   for (const projection of projections) {
     if (projection.distance > Math.min(snapLimitMeters, best + 0.20)) continue;
     if (selected.some(item => distance(item.point, projection.point) <= 0.15)) continue;
+    const sourceEdge = projection.sourceEdge;
+    if (!sourceEdge) continue;
     const nodeId = graph.nodes.length;
     graph.nodes.push({ id: nodeId, xy: projection.point.slice(), edges: [] });
-    const { a, b, aXY, bXY } = projection.segment;
+    const { a, b, aXY, bXY } = sourceEdge;
     const weightA = distance(projection.point, aXY), weightB = distance(projection.point, bXY);
     if (weightA > 0.001) {
       graph.nodes[nodeId].edges.push({ to: a, weight: weightA });
@@ -3949,7 +3966,7 @@ function addMarkerSnapCandidates(graph, marker, snapLimitMeters = 1.5, maxCandid
       graph.nodes[nodeId].edges.push({ to: b, weight: 0 });
       graph.nodes[b].edges.push({ to: nodeId, weight: 0 });
     }
-    selected.push({ nodeId, point: projection.point, distance: projection.distance, segment: projection.segment, t: projection.t });
+    selected.push({ nodeId, point: projection.point, distance: projection.distance, segment: sourceEdge, t: projection.t });
     if (selected.length >= maxCandidates) break;
   }
   return selected;
@@ -4040,31 +4057,36 @@ function shortestRoadGraphPath(graph, startId, endId) {
 }
 
 function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm, pkFieldAliases = []) {
-  // El eje se reconstruye como una red de segmentos. Los cortes de línea por
-  // municipio/cambio de atributos no rompen el trazado, y las intersecciones
-  // no se recorren de forma arbitraria como ocurría al concatenar líneas.
+  // El eje se reconstruye como una red de tramos. Los cortes por municipio o
+  // cambio de atributos no rompen el trazado, y las intersecciones no se
+  // recorren de forma arbitraria. Un hito exacto conserva su coordenada oficial.
   const graph = buildRoadAxisGraph(roadFeatures, 0.50);
-  if (!graph.segments.length) return [];
   const markers = getPkPointMarkers(pkFeatures, idVial || '', pkFieldAliases);
+  if (!markers.length) return [];
   const exactMarkers = markers.filter(marker => Math.abs(marker.km - targetKm) <= 0.0005);
   const snapLimitMeters = 2.0;
   const results = [];
 
   if (exactMarkers.length) {
+    // An exact point in CatalogoViarioCV.PKs is already the official location
+    // of that kilometre marker. Do not discard it merely because RedCarreteras
+    // is fragmented, absent from the returned corridor or offset by >2 m.
+    // The line layer is retained as a contrast, not as a prerequisite.
     for (const marker of exactMarkers) {
-      const snaps = addMarkerSnapCandidates(graph, marker, snapLimitMeters, 8);
-      const bestDistance = snaps.length ? Math.min(...snaps.map(item => item.distance)) : Infinity;
-      for (const snap of snaps.filter(item => item.distance <= bestDistance + 0.05)) {
-        results.push({
-          point: utm30ToLonLat(snap.point[0], snap.point[1]),
-          xy: snap.point.slice(),
-          method: `Hito oficial ${formatPk(marker.km)} proyectado sobre el eje de RedCarreteras (ajuste ${snap.distance.toFixed(2)} m)`,
-          axisErrorMeters: snap.distance,
-          axisId: marker.id || ''
-        });
-      }
+      const snaps = graph.segments.length
+        ? addMarkerSnapCandidates(graph, marker, snapLimitMeters, 8)
+        : [];
+      const nearestSnap = snaps.sort((a, b) => a.distance - b.distance)[0] || null;
+      results.push({
+        point: utm30ToLonLat(marker.xy[0], marker.xy[1]),
+        xy: marker.xy.slice(),
+        method: `Hito oficial exacto ${formatPk(marker.km)} de CatalogoViarioCV.PKs; coordenada original del punto publicado por el ICV${nearestSnap ? ` (separación al eje ${nearestSnap.distance.toFixed(2)} m)` : ' (eje no disponible para contraste)'}`,
+        axisErrorMeters: nearestSnap ? nearestSnap.distance : null,
+        axisId: marker.id || ''
+      });
     }
   } else {
+    if (!graph.segments.length) return [];
     // Se evalúan todos los posibles hitos inferior/superior. Elegir solo el
     // PK inmediatamente anterior/siguiente antes de consultar la geometría
     // podía descartar una pareja válida de otra calzada o serie de hitos.
@@ -5024,18 +5046,29 @@ function municipalityFilterError(name, municipality) {
 
 function requireMunicipalityDisambiguation(candidates, name, municipalityFilter = '') {
   const source = candidates || [];
-  const unverified = source.some(candidate =>
-    !candidate.municipalityData || !String(candidate.municipalityData.name || candidate.municipalityData.valencianName || '').trim()
-      || /municipio no disponible/i.test(String(candidate.municipality || ''))
+  const isVerified = candidate => Boolean(
+    candidate.municipalityData
+    && String(candidate.municipalityData.name || candidate.municipalityData.valencianName || '').trim()
+    && !/municipio no disponible/i.test(String(candidate.municipality || ''))
   );
+  if (municipalityFilter) {
+    // Si el usuario fija municipio, no dejaremos que una alternativa de otro
+    // municipio sin resolver bloquee un punto que sí queda verificado en el
+    // municipio solicitado. Nunca se muestra como confirmado un punto no verificado.
+    const filtered = filterPathCandidatesByMunicipality(source.filter(isVerified), municipalityFilter);
+    if (!filtered.length) {
+      if (source.length && source.every(candidate => !isVerified(candidate))) {
+        throw new Error(`El ICV no ha podido verificar el término municipal del punto para «${name}». No se mostrarán ubicaciones sin municipio comprobado; revisa la conexión cartográfica y repite la búsqueda.`);
+      }
+      throw new Error(municipalityFilterError(name, municipalityFilter));
+    }
+    return filtered;
+  }
+  const unverified = source.some(candidate => !isVerified(candidate));
   if (unverified) {
     throw new Error(`El ICV no ha podido verificar el término municipal del punto para «${name}». No se mostrarán ubicaciones sin municipio comprobado; revisa la conexión cartográfica y repite la búsqueda.`);
   }
   const filtered = filterPathCandidatesByMunicipality(source, municipalityFilter);
-  if (municipalityFilter) {
-    if (!filtered.length) throw new Error(municipalityFilterError(name, municipalityFilter));
-    return filtered;
-  }
   const municipalities = [...new Set(filtered.map(candidate => {
     const code = String(candidate.municipalityCode || '').trim();
     const label = String(candidate.municipalityData && (candidate.municipalityData.name || candidate.municipalityData.valencianName)
@@ -5197,9 +5230,248 @@ async function mapWithConcurrency(items, limit, mapper) {
   return results;
 }
 
+// V50: la cartografía vectorial oficial CV05 (1:5.000) publica la capa
+// CV05ComuRed. Sus campos TEXTO e ID_TOPO enlazan la geometría con el NTV;
+// FICHA clasifica el elemento lineal. Es la fuente de mayor detalle para
+// caminos locales que no aparecen en las capas generalizadas del Nomenclátor.
+const CV05_PATH_FICHAS = new Set([
+  'COM03', 'COM04', 'COM12', 'COM14', 'COM60', 'COM160',
+  'COM162', 'COM163', 'COM166', 'COM80'
+]);
+
+function normalizeCv05Fichas(value) {
+  return String(value || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+async function discoverCv05ComuRedLayer() {
+  if (state.cv05ComuRedLayer) return state.cv05ComuRedLayer;
+  const serviceUrl = CONFIG.cv05WfsUrl;
+  const candidates = [];
+  const capabilityVariants = [
+    { version: '2.0.0', parameter: 'typename' },
+    { version: '2.0.0', parameter: 'typeNames' },
+    { version: '1.1.0', parameter: 'typeName' }
+  ];
+  for (const variant of capabilityVariants) {
+    try {
+      const params = new URLSearchParams({ service: 'WFS', version: variant.version, request: 'GetCapabilities' });
+      const response = await fetch(`${serviceUrl}?${params.toString()}`, {
+        method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+      });
+      if (!response.ok) continue;
+      const xmlText = await response.text();
+      const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
+      if (xml.querySelector('parsererror')) continue;
+      for (const featureType of Array.from(xml.getElementsByTagNameNS('*', 'FeatureType'))) {
+        const name = getXmlChildText(featureType, 'Name');
+        if (name && /(?:^|[.:])cv05comured$/i.test(name)) candidates.push(name);
+      }
+      if (candidates.length) break;
+    } catch (_) { /* Se prueban nombres de capa conocidos más abajo. */ }
+  }
+  candidates.push('CV05.CV05ComuRed', 'CV05ComuRed', 'cv05:CV05ComuRed', 'cv05.cv05comured');
+  const uniqueNames = [...new Set(candidates)];
+  const schemaVariants = [
+    { version: '2.0.0', parameter: 'typename' },
+    { version: '2.0.0', parameter: 'typeNames' },
+    { version: '1.1.0', parameter: 'typeName' }
+  ];
+  const normalized = value => String(value || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const errors = [];
+  for (const typeName of uniqueNames) {
+    for (const variant of schemaVariants) {
+      try {
+        const params = new URLSearchParams({ service: 'WFS', version: variant.version, request: 'DescribeFeatureType' });
+        params.set(variant.parameter, typeName);
+        const response = await fetch(`${serviceUrl}?${params.toString()}`, {
+          method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+        });
+        if (!response.ok) { errors.push(`${typeName}: HTTP ${response.status}`); continue; }
+        const xmlText = await response.text();
+        const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
+        if (xml.querySelector('parsererror')) continue;
+        const fields = Array.from(xml.getElementsByTagNameNS('*', 'element'))
+          .map(node => String(node.getAttribute('name') || '').trim()).filter(Boolean);
+        const fieldKeys = new Set(fields.map(normalized));
+        if (fieldKeys.has('texto') && fieldKeys.has('ficha') && fieldKeys.has('idtopo')) {
+          state.cv05ComuRedLayer = {
+            name: typeName,
+            fields,
+            textField: fields.find(field => normalized(field) === 'texto'),
+            fichaField: fields.find(field => normalized(field) === 'ficha'),
+            idTopoField: fields.find(field => normalized(field) === 'idtopo'),
+            claveTopField: fields.find(field => normalized(field) === 'clavetop') || ''
+          };
+          return state.cv05ComuRedLayer;
+        }
+        if (!fields.length && candidates.includes(typeName)) {
+          // Algunos endpoints publican el esquema mediante XSD importado y el
+          // navegador no recibe sus elementos en el documento principal. La
+          // definición oficial BCV05 confirma estos campos para CV05ComuRed.
+          state.cv05ComuRedLayer = {
+            name: typeName,
+            fields: ['FICHA', 'TEXTO', 'ID_TOPO', 'CLAVE_TOP'],
+            textField: 'TEXTO', fichaField: 'FICHA', idTopoField: 'ID_TOPO', claveTopField: 'CLAVE_TOP'
+          };
+          return state.cv05ComuRedLayer;
+        }
+        if (fields.length) errors.push(`${typeName}: campos publicados (${fields.slice(0, 12).join(', ')})`);
+      } catch (error) { errors.push(`${typeName}: ${error.message || error}`); }
+    }
+  }
+  throw new Error(`No se ha podido descubrir la capa CV05ComuRed del servicio 0101_BCV05. ${errors[0] || 'La capa no aparece en GetCapabilities/DescribeFeatureType.'}`);
+}
+
+function cv05FeatureNameVariants(props) {
+  const values = [];
+  for (const [key, value] of Object.entries(props || {})) {
+    if (/^(texto|texto_normalizado|textos\d+|nombre|name|toponimo|top[oò]nim)$/i.test(String(key))
+      && value !== null && value !== undefined && String(value).trim()) {
+      values.push(...ntvFieldNameVariants(value));
+    }
+  }
+  return [...new Set(values.map(value => String(value).trim()).filter(Boolean))];
+}
+
+function cv05FeatureIsPath(feature) {
+  const props = feature && feature.properties || {};
+  const ficha = normalizeCv05Fichas(getProperty(props, ['FICHA']));
+  const topCode = String(getProperty(props, ['CLAVE_TOP', 'clave_top']) || '').trim().toUpperCase();
+  const names = cv05FeatureNameVariants(props);
+  const explicitPathName = names.some(name => /^(?:camino|cami|camin|senda|sendero|sender|assagador|pista|carrerada|cabanera)\b/i.test(normalizeNtvSearchName(name)));
+  const pathToponym = NTV_PATH_CLASS_CODES.includes(topCode)
+    || /^(30507[A-Z]?|30508[A-Z]?|30511[A-Z]?|30515[A-Z]?|30516[A-Z]?)$/.test(topCode);
+  // COM02 describe la superficie física (carretera asfaltada), no el nombre
+  // del vial. Un eje asfaltado rotulado «Camino/Camí ...» sigue siendo el camino
+  // solicitado; se admite solo con topónimo explícito, nunca por ser COM02 sin más.
+  return pathToponym || CV05_PATH_FICHAS.has(ficha) || (['COM02', 'COM73'].includes(ficha) && explicitPathName);
+}
+
+async function fetchCv05NamedPathFeatures(requestedName) {
+  const layer = await discoverCv05ComuRedLayer();
+  const variants = ntvSqlSearchVariants(requestedName).slice(0, 6);
+  const found = [];
+  const errors = [];
+  for (const variant of variants) {
+    try {
+      const cqlFallback = `${layer.textField} ILIKE '%${escapeCqlValue(variant)}%'`;
+      const rows = await fetchWfsFiltered(
+        layer.name,
+        version => buildWfsLikeFilter(layer.textField, variant, version),
+        10000,
+        cqlFallback,
+        true,
+        CONFIG.cv05WfsUrl
+      );
+      found.push(...rows);
+    } catch (error) {
+      errors.push(error.message || String(error));
+      if (/No se puede conectar con el WFS del ICV/i.test(error.message || '')) break;
+    }
+  }
+  const unique = uniqueFeaturesByGeometry(found).filter(feature => {
+    const props = feature.properties || {};
+    const names = cv05FeatureNameVariants(props);
+    return names.some(actual => ntvSearchNameMatches(actual, requestedName))
+      && geometryLineParts(feature.geometry).length > 0
+      && cv05FeatureIsPath(feature);
+  });
+  if (!unique.length) {
+    const detail = errors.length ? ` Detalle del servicio CV05: ${errors[0]}` : '';
+    throw new Error(`CV05ComuRed no ha devuelto tramos lineales clasificados como camino para el topónimo exacto «${requestedName}». Se han consultado TEXTO y la clasificación FICHA/CLAVE_TOP.${detail}`);
+  }
+  return { layer, features: unique };
+}
+
+async function searchPathPkCv05(name, targetKm, municipalityFilter = '') {
+  const { layer, features } = await fetchCv05NamedPathFeatures(name);
+  const groups = new Map();
+  for (const feature of features) {
+    const props = feature.properties || {};
+    const idTopo = String(getProperty(props, ['ID_TOPO', 'id_topo']) || '').trim();
+    const nameValue = cv05FeatureNameVariants(props).find(value => ntvSearchNameMatches(value, name)) || name;
+    const key = idTopo ? `topo:${idTopo}` : `name:${normalizeNtvSearchName(nameValue)}`;
+    if (!groups.has(key)) groups.set(key, {
+      idTopo, name: nameValue, features: [], parts: [], fichas: new Set()
+    });
+    const group = groups.get(key);
+    group.features.push(feature);
+    group.parts.push(...geometryLineParts(feature.geometry));
+    const ficha = normalizeCv05Fichas(getProperty(props, ['FICHA']));
+    if (ficha) group.fichas.add(ficha);
+  }
+
+  const provisional = [];
+  const lengths = [];
+  for (const group of groups.values()) {
+    const dedupedParts = new Map();
+    for (const part of group.parts) {
+      const coords = part.map(featureXY).filter(Boolean).map(point => [Number(point[0].toFixed(2)), Number(point[1].toFixed(2))]);
+      if (coords.length < 2) continue;
+      const forward = JSON.stringify(coords);
+      const reverse = JSON.stringify(coords.slice().reverse());
+      const key = forward < reverse ? forward : reverse;
+      if (!dedupedParts.has(key)) dedupedParts.set(key, part);
+    }
+    const lines = mergeConnectedLines([...dedupedParts.values()], 2);
+    for (const line of lines) {
+      const length = polylineLength(line);
+      if (length > 0) lengths.push(length);
+      if (length + 0.01 < targetKm * 1000) continue;
+      for (const variant of pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length))) {
+        if (!variant.xy) continue;
+        provisional.push({
+          xy: variant.xy,
+          point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
+          name: group.name,
+          pk: targetKm,
+          type: 'path',
+          source: 'ICV · Cartografía oficial CV05 (1:5.000) · CV05ComuRed',
+          layerName: layer.name,
+          toponymId: group.idTopo,
+          pathLength: length,
+          segmentCount: group.features.length,
+          featureClasses: [...group.fichas],
+          chainageDirection: variant.direction,
+          method: `PK geométrico medido ${variant.direction.toLowerCase()} sobre la geometría CV05 de 1:5.000; no es un PK oficial`,
+          note: 'La geometría procede de CV05ComuRed (cartografía oficial ICV 1:5.000), agrupada por ID_TOPO y conectada por sus extremos. El Nomenclàtor no publica un origen ni un sentido oficial para este camino; la distancia desde el extremo indicado es orientativa.'
+        });
+      }
+    }
+  }
+
+  const unique = uniqueByCoordinates(provisional, 2);
+  if (!unique.length) {
+    const longest = lengths.length ? Math.max(...lengths) : 0;
+    throw new Error(`CV05ComuRed reconoce el topónimo «${name}», pero ninguna geometría conectada alcanza ${formatPk(targetKm)}. Longitud máxima recuperada: ${(longest / 1000).toFixed(2)} km.`);
+  }
+
+  const resolved = await mapWithConcurrency(unique, 6, async candidate => {
+    let municipality = null;
+    try { municipality = await municipalityAtPoint(candidate.xy); } catch (_) { /* requireMunicipalityDisambiguation rechaza el punto no verificado. */ }
+    const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
+    const { xy: _xy, ...result } = candidate;
+    return {
+      ...result,
+      municipality: label,
+      municipalityCode: municipality && municipality.code || '',
+      municipalityData: municipality || null,
+      note: `${candidate.note} Término municipal del punto PK: ${label}.`
+    };
+  });
+  const filtered = requireMunicipalityDisambiguation(resolved, name, municipalityFilter);
+  return filtered.sort((a, b) => String(a.municipality).localeCompare(String(b.municipality), 'es'));
+}
+
 async function searchPathPk(name, pkText, municipalityFilter = '') {
   const targetKm = parseSearchPkKm(pkText);
   const distanceMeters = targetKm * 1000;
+  let cv05Error = '';
+  try {
+    const cv05Results = await searchPathPkCv05(name, targetKm, municipalityFilter);
+    if (cv05Results.length) return cv05Results;
+  } catch (error) { cv05Error = error.message || String(error); }
+
   const layer = await discoverPathsLayer();
   let features = [];
   let redError = '';
@@ -5295,10 +5567,10 @@ async function searchPathPk(name, pkText, municipalityFilter = '') {
     const ntvResults = await searchPathPkNtv(name, targetKm, municipalityFilter);
     if (ntvResults.length) return ntvResults;
   } catch (ntvError) {
-    const detail = [redError, ntvError.message || String(ntvError)].filter(Boolean).join(' ');
+    const detail = [cv05Error, redError, ntvError.message || String(ntvError)].filter(Boolean).join(' ');
     throw new Error(`No se ha podido localizar «${name}» como camino en las fuentes cartográficas consultadas. ${detail}`);
   }
-  throw new Error(redError || `No se han encontrado caminos llamados «${name}» en el Catálogo Viario ni en el Nomenclátor ICV.`);
+  throw new Error([cv05Error, redError].filter(Boolean).join(' ') || `No se han encontrado caminos llamados «${name}» en CV05ComuRed, el Catálogo Viario ni en el Nomenclátor ICV.`);
 }
 
 function setManualSearchStatus(message, tone = 'muted') {

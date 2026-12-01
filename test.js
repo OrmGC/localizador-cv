@@ -489,39 +489,26 @@ function buildRoadAxisGraph(roadFeatures, endpointTolerance = 0.5) {
 }
 
 function addMarkerSnapCandidates(graph, marker, snapLimitMeters = 1.5, maxCandidates = 8) {
-  const projections = [];
-  for (const segment of graph.segments) {
-    const projection = projectPointToSegment(marker.xy, segment.aXY, segment.bXY);
-    if (projection.distance > snapLimitMeters) continue;
-    projections.push({ ...projection, segment });
+  const projections=[];
+  for(const roadEdge of graph.segments||[]){
+    const projected=projectPointToSegment(marker.xy,roadEdge.aXY,roadEdge.bXY);
+    if(projected.distance>snapLimitMeters)continue;
+    projections.push({...projected,sourceEdge:roadEdge});
   }
-  if (!projections.length) return [];
-  projections.sort((a, b) => a.distance - b.distance);
-  const best = projections[0].distance;
-  const selected = [];
-  for (const projection of projections) {
-    if (projection.distance > Math.min(snapLimitMeters, best + 0.20)) continue;
-    if (selected.some(item => distance(item.point, projection.point) <= 0.15)) continue;
-    const nodeId = graph.nodes.length;
-    graph.nodes.push({ id: nodeId, xy: projection.point.slice(), edges: [] });
-    const { a, b, aXY, bXY } = projection.segment;
-    const weightA = distance(projection.point, aXY), weightB = distance(projection.point, bXY);
-    if (weightA > 0.001) {
-      graph.nodes[nodeId].edges.push({ to: a, weight: weightA });
-      graph.nodes[a].edges.push({ to: nodeId, weight: weightA });
-    } else {
-      graph.nodes[nodeId].edges.push({ to: a, weight: 0 });
-      graph.nodes[a].edges.push({ to: nodeId, weight: 0 });
-    }
-    if (weightB > 0.001) {
-      graph.nodes[nodeId].edges.push({ to: b, weight: weightB });
-      graph.nodes[b].edges.push({ to: nodeId, weight: weightB });
-    } else {
-      graph.nodes[nodeId].edges.push({ to: b, weight: 0 });
-      graph.nodes[b].edges.push({ to: nodeId, weight: 0 });
-    }
-    selected.push({ nodeId, point: projection.point, distance: projection.distance, segment: projection.segment, t: projection.t });
-    if (selected.length >= maxCandidates) break;
+  if(!projections.length)return[];
+  projections.sort((a,b)=>a.distance-b.distance);
+  const best=projections[0].distance,selected=[];
+  for(const projection of projections){
+    if(projection.distance>Math.min(snapLimitMeters,best+.2))continue;
+    if(selected.some(item=>distance(item.point,projection.point)<=.15))continue;
+    const sourceEdge=projection.sourceEdge;if(!sourceEdge)continue;
+    const nodeId=graph.nodes.length;graph.nodes.push({id:nodeId,xy:projection.point.slice(),edges:[]});
+    const {a,b,aXY,bXY}=sourceEdge;
+    const weightA=distance(projection.point,aXY),weightB=distance(projection.point,bXY);
+    graph.nodes[nodeId].edges.push({to:a,weight:weightA},{to:b,weight:weightB});
+    graph.nodes[a].edges.push({to:nodeId,weight:weightA});graph.nodes[b].edges.push({to:nodeId,weight:weightB});
+    selected.push({nodeId,point:projection.point,distance:projection.distance,segment:sourceEdge,t:projection.t});
+    if(selected.length>=maxCandidates)break;
   }
   return selected;
 }
@@ -610,7 +597,6 @@ function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm) {
   // municipio/cambio de atributos no rompen el trazado, y las intersecciones
   // no se recorren de forma arbitraria como ocurría al concatenar líneas.
   const graph = buildRoadAxisGraph(roadFeatures, 0.50);
-  if (!graph.segments.length) return [];
   const markers = getPkPointMarkers(pkFeatures, idVial || '');
   const exactMarkers = markers.filter(marker => Math.abs(marker.km - targetKm) <= 0.0005);
   const snapLimitMeters = 2.0;
@@ -618,19 +604,18 @@ function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm) {
 
   if (exactMarkers.length) {
     for (const marker of exactMarkers) {
-      const snaps = addMarkerSnapCandidates(graph, marker, snapLimitMeters, 8);
-      const bestDistance = snaps.length ? Math.min(...snaps.map(item => item.distance)) : Infinity;
-      for (const snap of snaps.filter(item => item.distance <= bestDistance + 0.05)) {
-        results.push({
-          point: utm30ToLonLat(snap.point[0], snap.point[1]),
-          xy: snap.point.slice(),
-          method: `Hito oficial ${formatPk(marker.km)} proyectado sobre el eje de RedCarreteras (ajuste ${snap.distance.toFixed(2)} m)`,
-          axisErrorMeters: snap.distance,
-          axisId: marker.id || ''
-        });
-      }
+      const snaps = graph.segments.length ? addMarkerSnapCandidates(graph, marker, snapLimitMeters, 8) : [];
+      const nearestSnap = snaps.sort((a,b)=>a.distance-b.distance)[0] || null;
+      results.push({
+        point: utm30ToLonLat(marker.xy[0], marker.xy[1]),
+        xy: marker.xy.slice(),
+        method: `Hito oficial exacto ${formatPk(marker.km)}; coordenada original del punto publicado por el ICV`,
+        axisErrorMeters: nearestSnap ? nearestSnap.distance : null,
+        axisId: marker.id || ''
+      });
     }
   } else {
+    if (!graph.segments.length) return [];
     // Se evalúan todos los posibles hitos inferior/superior. Elegir solo el
     // PK inmediatamente anterior/siguiente antes de consultar la geometría
     // podía descartar una pareja válida de otra calzada o serie de hitos.
@@ -716,7 +701,9 @@ if(nearbyLineLocated.length!==1||distance(nearbyLineLocated[0].xy,axisLocated[0]
 const exactAxis=locateRoadPointAtPk([{geometry:{type:'LineString',coordinates:roadLineV47}}],[
  {properties:{id_vial:'123',Numero_pk:'10+000'},geometry:{type:'Point',coordinates:[500000,4300000.2]}}
 ],'123',10);
-if(exactAxis.length!==1||distance(exactAxis[0].xy,projectOnLine([500000,4300000.2],roadLineV47).point)>.01)throw new Error('V47 exact PK must be projected only to the same road axis');
+if(exactAxis.length!==1||distance(exactAxis[0].xy,[500000,4300000.2])>.01)throw new Error('V50 exact PK must preserve the official coordinate published in CatalogoViarioCV.PKs');
+const exactOfficialNoAxis=locateRoadPointAtPk([], [{properties:{Numero_pk:'12+500'},geometry:{type:'Point',coordinates:[501234,4300567]}}], '', 12.5);
+if(exactOfficialNoAxis.length!==1||distance(exactOfficialNoAxis[0].xy,[501234,4300567])>.01)throw new Error('V50 must return an exact official PK marker even if RedCarreteras has no matching line geometry');
 const noAxis=locateRoadPointAtPk([],splitMunicipalPkFeatures,'',11);
 if(noAxis.length!==0)throw new Error('V47 must not synthesize a road point if the road axis is not returned');
 const nearStreetFeatures=splitMunicipalPkFeatures.map(feature=>({...feature,geometry:{type:'Point',coordinates:[feature.geometry.coordinates[0],feature.geometry.coordinates[1]+8]}}));
@@ -801,7 +788,7 @@ if(ntvSearchNameMatches('Camí dels Pins de la Finca','Camino de los Pinos'))thr
 if(ntvSearchNameMatches('Camí dels Pins del Nord','Camino de los Pinos'))throw new Error('V49 must reject similarly named paths with a different qualifier');
 if(!ntvSearchNameMatches('Camí de les Palmeres als Carrillers','Camino de las Palmeras a los Carrilleros'))throw new Error('V49 must preserve exact Spanish/Valencian canonical equivalence');
 
-// V49: exact road-code tokens and WFS wildcard query for spaces/hyphens.
+// Road-code tokens and WFS wildcard query for spaces/hyphens (retained in V50).
 function extractRoadDesignationCodes(value){const raw=String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();const codes=[];const re=/(?:^|[^A-Z0-9])([A-Z]{1,5})[\s._/-]*0*(\d{1,5}[A-Z]?)(?=$|[^A-Z0-9])/g;let m;while((m=re.exec(raw)))codes.push(`${m[1]}${m[2]}`);if(!codes.length){const compact=raw.replace(/[^A-Z0-9]/g,'').match(/^([A-Z]{1,5})0*(\d{1,5}[A-Z]?)$/);if(compact)codes.push(`${compact[1]}${compact[2]}`);}return [...new Set(codes)];}
 function roadDesignationMatches(actual,requested){const a=normalizeRoadDesignation(actual),q=normalizeRoadDesignation(requested);if(!a||!q)return false;if(a===q)return true;const wanted=extractRoadDesignationCodes(requested);return wanted.length>0&&wanted.some(code=>extractRoadDesignationCodes(actual).includes(code));}
 function roadPkSearchPatterns(requested){const text=String(requested||'').trim(),out=[{kind:'literal',value:text}];for(const code of extractRoadDesignationCodes(text)){const m=code.match(/^([A-Z]{1,5})(\d{1,5}[A-Z]?)$/);if(m)out.push({kind:'wildcard',value:`${m[1]}%${m[2]}`});}return out;}
@@ -882,3 +869,20 @@ console.log(JSON.stringify({
   wfsFilterVersions: ['2.0.0 FES', '1.1.0 OGC'],
   municipalityLookup: 'ICV.Municipios ArcGIS REST point query'
 }));
+
+
+// V50: CV05ComuRed classifies the physical road surface separately from its
+// associated NTV name. Explicit Camino/Camí toponyms must still be found when
+// their mapped surface is paved (COM02), but ordinary roads/streets are not paths.
+const CV05_PATH_FICHAS_TEST=new Set(['COM03','COM04','COM12','COM14','COM60','COM160','COM162','COM163','COM166','COM80']);
+function cv05FeatureNameVariantsTest(props){return Object.entries(props||{}).filter(([key,value])=>/^(texto|texto_normalizado|textos\d+|nombre|name|toponimo|top[oò]nim)$/i.test(key)&&value!=null&&String(value).trim()).flatMap(([,value])=>[String(value).trim()]);}
+function cv05FeatureIsPathTest(feature){const p=feature.properties||{},f=String(p.FICHA||'').trim().toUpperCase(),c=String(p.CLAVE_TOP||'').trim().toUpperCase(),names=cv05FeatureNameVariantsTest(p);const explicit=names.some(n=>/^(?:camino|cami|camin|senda|sendero|sender|assagador|pista|carrerada|cabanera)\b/i.test(normalizeNtvSearchName(n)));const topPath=/^(30507[A-Z]?|30508[A-Z]?|30511[A-Z]?|30515[A-Z]?|30516[A-Z]?)$/.test(c);return topPath||CV05_PATH_FICHAS_TEST.has(f)||(['COM02','COM73'].includes(f)&&explicit);}
+const cv05CaminoRaso={properties:{FICHA:'COM02',TEXTO:'Camino del Raso',ID_TOPO:'NTV-RASO',CLAVE_TOP:'30507'},geometry:{type:'LineString',coordinates:[[700000,4300000],[700500,4300000]]}};
+const cv05PavedRoad={properties:{FICHA:'COM02',TEXTO:'Carretera de Rojales',ID_TOPO:'NTV-ROAD',CLAVE_TOP:'30401'},geometry:{type:'LineString',coordinates:[[700000,4300000],[700500,4300000]]}};
+const cv05Senda={properties:{FICHA:'COM04',TEXTO:'Senda del Raso',CLAVE_TOP:'30507'},geometry:{type:'LineString',coordinates:[[700000,4300000],[700500,4300000]]}};
+if(!cv05FeatureIsPathTest(cv05CaminoRaso)||!cv05FeatureIsPathTest(cv05Senda)||cv05FeatureIsPathTest(cv05PavedRoad))throw new Error('V50 CV05ComuRed must include explicitly named paved caminos and exclude ordinary paved roads');
+function gmlNumberPairsTest(text,dimension=2){const n=Number(dimension)>=2?Number(dimension):2,values=String(text||'').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite),out=[];for(let i=0;i+1<values.length;i+=n)out.push([values[i],values[i+1]]);return out;}
+const gml2d=gmlNumberPairsTest('700000 4300000 700100 4300050');
+const gml3d=gmlNumberPairsTest('700000 4300000 12 700100 4300050 13',3);
+if(gml2d.length!==2||gml2d[1][0]!==700100||gml3d.length!==2||gml3d[1][1]!==4300050)throw new Error('V50 GML parser must correctly read both declared 2D and 3D posList coordinates');
+console.log(JSON.stringify({v50Cv05PavedCamino:'accepted by explicit Camino toponym',v50Cv05NormalRoad:'excluded',v50Gml2dCoordinates:gml2d,v50Gml3dCoordinates:gml3d,v50ExactOfficialMarkerWithoutAxis:exactOfficialNoAxis[0].point}));
