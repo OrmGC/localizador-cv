@@ -3617,7 +3617,7 @@ $('openMaps').addEventListener('click', () => {
 });
 
 
-// V46: reconstrucción topológica del eje por grafo, tolerancia de ajuste al eje y consulta NTV en capas lineales del visor.
+// V47: corrección del snap segment reference y búsqueda NTV por capas detalladas/alias completos.
 function parseSearchPkKm(value) {
   const km = numberOrNull(value);
   if (!Number.isFinite(km) || km < 0) throw new Error('Introduce un punto kilométrico válido, por ejemplo 12+350.');
@@ -3935,7 +3935,7 @@ function addMarkerSnapCandidates(graph, marker, snapLimitMeters = 1.5, maxCandid
       graph.nodes[nodeId].edges.push({ to: b, weight: 0 });
       graph.nodes[b].edges.push({ to: nodeId, weight: 0 });
     }
-    selected.push({ nodeId, point: projection.point, distance: projection.distance, segment, t: projection.t });
+    selected.push({ nodeId, point: projection.point, distance: projection.distance, segment: projection.segment, t: projection.t });
     if (selected.length >= maxCandidates) break;
   }
   return selected;
@@ -4147,7 +4147,7 @@ function roadFeatureMatchesRoute(feature, requested, routeGroup, routeIds) {
   if (id && routeIds.has(id)) return true;
   const designationKeys = new Set([
     'nombre', 'nom_actual_catvias', 'nom_ant_catvias', 'carretera', 'name',
-    'car_placa', 'placa', 'codigo_carretera'
+    'car_placa', 'placa', 'codigo_carretera', 'clau', 'codi_carretera', 'cod_carretera', 'clave_carretera'
   ]);
   const actualValues = Object.entries(props)
     .filter(([key, value]) => designationKeys.has(String(key).toLowerCase())
@@ -4400,42 +4400,139 @@ async function fetchNamedPathFeatures(layer, requestedName) {
 }
 
 
-// Fuente lineal oficial del Nomenclàtor del ICV. La V43 utilizaba el WFS
-// INSPIRE GN, que en la práctica no está siendo accesible desde la PWA. El
-// servicio ArcGIS REST publica directamente las geometrías lineales y el
-// código de clase de cada topónimo.
-const NTV_ARCGIS_LINE_QUERY_URLS = [
-  'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/toponimia_mayor/FeatureServer/1/query',
-  'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/toponimia_mayor/MapServer/1/query',
-  'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/wms_toponimia_escalas/MapServer/10/query'
+// El ICV publica el Nomenclàtor Toponímic en capas lineales separadas por
+// escala. Consultar solo cv250_lineal (1:250.000) omite topónimos menores que
+// sí aparecen en las capas locales cv05/cv10/cv25 del visor. Descubrimos los
+// sublayers del MapServer y consultamos todas las capas de geometría lineal.
+const NTV_ARCGIS_SERVICE_ROOTS = [
+  {
+    url: 'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/wms_toponimia_escalas/MapServer',
+    title: 'Nomenclàtor Toponímic ICV · capas por escala',
+    dynamic: true
+  },
+  {
+    url: 'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/toponimia_mayor/MapServer',
+    title: 'Nomenclàtor Toponímic ICV · toponimia mayor',
+    dynamic: false,
+    fallbackLayerIds: [1]
+  }
 ];
+let NTV_LINE_LAYER_DESCRIPTORS = null;
 let NTV_DISCOVERED_PATH_CODES = new Set();
-let NTV_PATH_CODES_DISCOVERED = false;
+const NTV_PATH_CLASS_CODES = ['30507', '30507A', '30508', '30511', '30515', '30516'];
+const NTV_FEATURE_TYPE = 'Nomenclàtor ICV · capas lineales por escala';
+
+function ntvLayerScaleRank(name) {
+  const match = String(name || '').match(/cv\s*0*(\d+)\s*_?lineal/i);
+  return match ? Number(match[1]) : 999999;
+}
+
+function ntvLineLayerEntries(serviceMetadata) {
+  return (serviceMetadata && Array.isArray(serviceMetadata.layers) ? serviceMetadata.layers : [])
+    .filter(layer => /lineal/i.test(String(layer.name || ''))
+      && !/(puntual|point|pol[ií]gon|polygon)/i.test(String(layer.name || '')))
+    .sort((a, b) => ntvLayerScaleRank(a.name) - ntvLayerScaleRank(b.name));
+}
+
+function ntvLayerFieldNames(metadata) {
+  return new Set((metadata.fields || []).map(field => String(field.name || '').toLowerCase()).filter(Boolean));
+}
+
+function ntvLayerHasRequiredFields(metadata) {
+  const fields = ntvLayerFieldNames(metadata);
+  return fields.has('texto') || fields.has('texto_normalizado');
+}
+
+function ntvDomainCodesFromMetadata(metadata) {
+  const field = (metadata.fields || []).find(item => String(item.name || '').toLowerCase() === 'clave_top');
+  const codedValues = field && field.domain && Array.isArray(field.domain.codedValues) ? field.domain.codedValues : [];
+  const codes = [];
+  codedValues.forEach(item => {
+    if (/cam[ií]|camino|senda|sender|assagador|carrerada|cabanera|pista|gran recorregut|petit recorregut/i.test(String(item.name || ''))) {
+      const code = String(item.code || '').trim().toUpperCase();
+      if (code) codes.push(code);
+    }
+  });
+  return codes;
+}
+
+async function discoverNtvLineLayers() {
+  if (Array.isArray(NTV_LINE_LAYER_DESCRIPTORS)) return NTV_LINE_LAYER_DESCRIPTORS;
+  const discovered = [];
+  const errors = [];
+
+  for (const root of NTV_ARCGIS_SERVICE_ROOTS) {
+    try {
+      let layerRows = [];
+      if (root.dynamic) {
+        const response = await fetch(`${root.url}?f=json`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+        if (!response.ok) throw new Error(`HTTP ${response.status} al enumerar capas del Nomenclàtor`);
+        const service = await response.json();
+        if (service.error) throw new Error(service.error.message || 'error REST al enumerar capas');
+        layerRows = ntvLineLayerEntries(service);
+        // If the root metadata is incomplete, still try the known 1:250.000 line layer.
+        if (!layerRows.some(layer => Number(layer.id) === 10)) layerRows.push({ id: 10, name: 'cv250_lineal' });
+      } else {
+        layerRows = (root.fallbackLayerIds || []).map(id => ({ id, name: `toponimia_mayor_${id}` }));
+      }
+
+      const metadataRows = await Promise.all(layerRows.map(async layer => {
+        try {
+          const response = await fetch(`${root.url}/${layer.id}?f=json`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+          if (!response.ok) return null;
+          const metadata = await response.json();
+          if (metadata.error) return null;
+          if (metadata.geometryType && metadata.geometryType !== 'esriGeometryPolyline') return null;
+          if (!ntvLayerHasRequiredFields(metadata)) return null;
+          return { layer, metadata };
+        } catch (_) { return null; }
+      }));
+
+      for (const item of metadataRows.filter(Boolean)) {
+        ntvDomainCodesFromMetadata(item.metadata).forEach(code => NTV_DISCOVERED_PATH_CODES.add(code));
+        discovered.push({
+          url: `${root.url}/${item.layer.id}/query`,
+          layerId: Number(item.layer.id),
+          layerName: String(item.metadata.name || item.layer.name || `layer_${item.layer.id}`),
+          title: root.title,
+          fieldNames: [...ntvLayerFieldNames(item.metadata)],
+          maxRecordCount: Number(item.metadata.maxRecordCount) || 1000,
+          supportsPagination: Boolean(item.metadata.advancedQueryCapabilities && item.metadata.advancedQueryCapabilities.supportsPagination)
+        });
+      }
+    } catch (error) {
+      errors.push(error.message || String(error));
+    }
+  }
+
+  // Prioritize local/detail layers first (cv05, cv10, cv25, ...), because
+  // small-scale overview layers omit many minor paths and farm tracks.
+  discovered.sort((a, b) => ntvLayerScaleRank(a.layerName) - ntvLayerScaleRank(b.layerName));
+  NTV_LINE_LAYER_DESCRIPTORS = discovered;
+  if (!discovered.length) {
+    // Last-resort known layer published by the ICV: cv250_lineal (ID 10).
+    // Local-scale layers are preferred whenever the service root is reachable.
+    discovered.push({
+      url: 'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/wms_toponimia_escalas/MapServer/10/query',
+      layerId: 10, layerName: 'cv250_lineal', title: 'Nomenclàtor ICV · capa de respaldo 1:250.000',
+      fieldNames: ['texto', 'texto_normalizado', 'transcripcion', 'textos500', 'clave_top', 'toponimo_id'],
+      maxRecordCount: 1000, supportsPagination: true
+    });
+  }
+  return NTV_LINE_LAYER_DESCRIPTORS;
+}
 
 async function discoverNtvPathCodes() {
-  if (NTV_PATH_CODES_DISCOVERED) return NTV_DISCOVERED_PATH_CODES;
-  for (const endpoint of NTV_ARCGIS_LINE_QUERY_URLS) {
-    try {
-      const metadataUrl = endpoint.replace(/\/query$/, '') + '?f=json';
-      const response = await fetch(metadataUrl, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
-      if (!response.ok) continue;
-      const metadata = await response.json();
-      const field = (metadata.fields || []).find(item => String(item.name || '').toLowerCase() === 'clave_top');
-      const codedValues = field && field.domain && Array.isArray(field.domain.codedValues) ? field.domain.codedValues : [];
-      codedValues.forEach(item => {
-        if (/cam[ií]|camino|senda|sender|assagador|carrerada|cabanera|pista|gran recorregut|petit recorregut/i.test(String(item.name || ''))) {
-          NTV_DISCOVERED_PATH_CODES.add(String(item.code || '').trim().toUpperCase());
-        }
-      });
-      NTV_PATH_CODES_DISCOVERED = true;
-      break;
-    } catch (_) { /* Se aplicará la lista de códigos compatible conocida. */ }
-  }
-  NTV_PATH_CODES_DISCOVERED = true;
+  await discoverNtvLineLayers();
   return NTV_DISCOVERED_PATH_CODES;
 }
-const NTV_PATH_CLASS_CODES = ['30507', '30507A', '30508', '30511', '30515', '30516']; // Camí/senda, assagador y pista; admite código base o sufijo
-const NTV_FEATURE_TYPE = 'icv_updater.nomenclator.toponimia_lineas';
+
+function ntvFieldNameVariants(value) {
+  const raw = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return [];
+  const split = raw.split(/[\n;|]+/).map(item => item.trim()).filter(Boolean);
+  return [...new Set([raw, ...split])];
+}
 
 function arcgisLineFeatureToGeoJson(feature, index) {
   const attributes = feature && feature.attributes || {};
@@ -4447,7 +4544,13 @@ function arcgisLineFeatureToGeoJson(feature, index) {
     .filter(path => path.length >= 2);
   if (!paths.length) return null;
 
-  const topName = String(attributes.texto || attributes.texto_normalizado || '').trim();
+  const nameVariants = [...new Set([
+    ...ntvFieldNameVariants(attributes.texto),
+    ...ntvFieldNameVariants(attributes.texto_normalizado),
+    ...ntvFieldNameVariants(attributes.textos500),
+    ...ntvFieldNameVariants(attributes.transcripcion)
+  ])];
+  const topName = String(attributes.texto || attributes.texto_normalizado || nameVariants[0] || '').trim();
   if (!topName) return null;
   const code = String(attributes.clave_top || '').trim().toUpperCase();
   const classLabel = code === '30508'
@@ -4461,12 +4564,12 @@ function arcgisLineFeatureToGeoJson(feature, index) {
     id: `icv-ntv-${topId || objectId}`,
     properties: {
       name: topName,
-      nameVariants: [...new Set([topName, String(attributes.texto_normalizado || '').trim()].filter(Boolean))],
+      nameVariants,
       localType: classLabel,
       clave_top: code,
       toponimoId: topId,
       objectId: String(objectId),
-      source: 'ICV · Nomenclàtor · toponimia_lineas'
+      source: 'ICV · Nomenclàtor · toponimia lineal por escala'
     },
     geometry: paths.length === 1
       ? { type: 'LineString', coordinates: paths[0] }
@@ -4488,12 +4591,13 @@ function ntvSearchNameMatches(actual, requested) {
   const a = normalizeNtvSearchName(actual);
   const q = normalizeNtvSearchName(requested);
   if (!a || !q) return false;
-  if (a === q || a.includes(q) || q.includes(a)) return true;
-  // Ignore a leading generic path word in either language, but do not ignore
-  // distinctive words such as `del Dos`.
-  const stripGeneric = value => value.replace(/^(?:cami|senda|assagador)\s+/, '').trim();
-  const aa = stripGeneric(a), qq = stripGeneric(q);
-  return Boolean(aa && qq && (aa === qq || aa.includes(qq) || qq.includes(aa)));
+  if (a === q) return true;
+  const actualTokens = a.split(' ').filter(Boolean);
+  const requestedTokens = q.split(' ').filter(Boolean);
+  // A short label such as `Camí` must not count as a match for the more
+  // specific `Camino del Dos`. A longer stored label may match a shorter
+  // query, but every requested token must be present in the stored label.
+  return requestedTokens.length > 0 && requestedTokens.every(token => actualTokens.includes(token));
 }
 
 function ntvSqlSearchVariants(requestedName) {
@@ -4502,7 +4606,11 @@ function ntvSqlSearchVariants(requestedName) {
   const tokens = canonical.split(' ').filter(token => token.length > 1);
   const suffix = tokens.slice(-2).join(' ');
   const last = tokens[tokens.length - 1] || canonical;
-  const alternatives = [canonical.replace(/^cami\b/, 'camino'), canonical.replace(/^camino\b/, 'cami')];
+  const alternatives = [
+    canonical.replace(/^cami\b/, 'camino'),
+    canonical.replace(/^camino\b/, 'cami'),
+    canonical.replace(/^cami\b/, 'camí')
+  ];
   return [...new Set([requested, canonical, ...alternatives, suffix, last].filter(Boolean))];
 }
 
@@ -4511,12 +4619,20 @@ function escapeArcgisSqlLiteral(value) {
 }
 
 async function queryNtvArcgisWhere(where, requestedName) {
+  const layerDescriptors = await discoverNtvLineLayers();
+  if (!layerDescriptors.length) throw new Error('El servicio del Nomenclàtor no ha publicado ninguna capa lineal consultable.');
   const errors = [];
-  let nameOnlyFallback = [];
-  for (const endpoint of NTV_ARCGIS_LINE_QUERY_URLS) {
+  const matchingPaths = [];
+  const nameOnlyFallback = [];
+  const seen = new Set();
+
+  const fieldMatch = String(where || '').match(/UPPER\s*\(\s*([A-Za-z0-9_]+)\s*\)/i);
+  const requestedField = fieldMatch ? fieldMatch[1].toLowerCase() : '';
+  for (const layer of layerDescriptors) {
     try {
-      const features = [];
-      const pageSize = 1000;
+      if (requestedField && Array.isArray(layer.fieldNames)
+        && !layer.fieldNames.map(field => String(field).toLowerCase()).includes(requestedField)) continue;
+      const pageSize = Math.min(1000, layer.maxRecordCount || 1000);
       let offset = 0;
       for (let page = 0; page < 6; page++) {
         const params = new URLSearchParams({
@@ -4524,49 +4640,52 @@ async function queryNtvArcgisWhere(where, requestedName) {
           outFields: '*',
           returnGeometry: 'true',
           outSR: '25830',
-          resultOffset: String(offset),
-          resultRecordCount: String(pageSize),
-          orderByFields: 'texto ASC',
           returnZ: 'false',
           returnM: 'false',
           f: 'json'
         });
+        if (layer.supportsPagination) {
+          params.set('resultOffset', String(offset));
+          params.set('resultRecordCount', String(pageSize));
+        }
         let response;
         try {
-          response = await fetch(`${endpoint}?${params.toString()}`, {
+          response = await fetch(`${layer.url}?${params.toString()}`, {
             method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
           });
         } catch (_) {
-          throw new Error('No se ha podido conectar con el servicio ArcGIS REST del Nomenclátor (posible conexión o CORS).');
+          throw new Error(`No se ha podido conectar con ${layer.layerName} del Nomenclàtor (posible conexión o CORS).`);
         }
-        if (!response.ok) throw new Error(`El servicio lineal del Nomenclátor respondió HTTP ${response.status}.`);
+        if (!response.ok) throw new Error(`${layer.layerName} respondió HTTP ${response.status}.`);
         const data = await response.json();
-        if (data.error) {
-          const detail = data.error.message || 'error REST sin detalle';
-          throw new Error(`El servicio lineal del Nomenclátor ICV: ${detail}`);
-        }
+        if (data.error) throw new Error(`${layer.layerName}: ${data.error.message || 'error REST sin detalle'}`);
         const rows = Array.isArray(data.features) ? data.features : [];
         rows.forEach((feature, index) => {
           const converted = arcgisLineFeatureToGeoJson(feature, offset + index);
-          if (converted) features.push(converted);
+          if (!converted) return;
+          converted.properties.sourceLayer = layer.layerName;
+          converted.properties.sourceTitle = layer.title;
+          const props = converted.properties || {};
+          const names = [props.name, ...(Array.isArray(props.nameVariants) ? props.nameVariants : [])].filter(Boolean);
+          if (!names.some(candidate => ntvSearchNameMatches(candidate, requestedName))) return;
+          const key = `${props.toponimoId || converted.id}|${normalizeSearchName(props.name)}|${JSON.stringify(converted.geometry.coordinates || [])}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          if (ntvFeatureIsPath(converted)) matchingPaths.push(converted);
+          else nameOnlyFallback.push(converted);
         });
         offset += rows.length;
-        if (!data.exceededTransferLimit || rows.length < pageSize) break;
+        if (!layer.supportsPagination || !data.exceededTransferLimit || rows.length < pageSize) break;
       }
-      const matching = features.filter(feature => {
-        const props = feature.properties || {};
-        const names = [props.name, ...(Array.isArray(props.nameVariants) ? props.nameVariants : [])].filter(Boolean);
-        return names.some(candidate => ntvSearchNameMatches(candidate, requestedName));
-      });
-      const matchingPaths = matching.filter(ntvFeatureIsPath);
-      if (matchingPaths.length) return matchingPaths;
-      if (matching.length && !nameOnlyFallback.length) nameOnlyFallback = matching;
     } catch (error) {
       errors.push(error.message || String(error));
     }
   }
-  if (errors.length === NTV_ARCGIS_LINE_QUERY_URLS.length) throw new Error(errors[0]);
-  return nameOnlyFallback;
+
+  if (matchingPaths.length) return matchingPaths;
+  if (nameOnlyFallback.length) return nameOnlyFallback;
+  if (errors.length === layerDescriptors.length) throw new Error(errors[0]);
+  return [];
 }
 
 async function fetchNtvNamedPlaces(requestedName) {
@@ -4583,6 +4702,8 @@ async function fetchNtvNamedPlaces(requestedName) {
     const upper = escapeArcgisSqlLiteral(variant.toUpperCase());
     whereVariants.push(`UPPER(texto_normalizado) LIKE '%${upper}%'`);
     whereVariants.push(`UPPER(texto) LIKE '%${upper}%'`);
+    whereVariants.push(`UPPER(textos500) LIKE '%${upper}%'`);
+    whereVariants.push(`UPPER(transcripcion) LIKE '%${upper}%'`);
   }
   const errors = [];
   const all = [];
@@ -4625,9 +4746,21 @@ function ntvFeatureIsPath(feature) {
   return explicitPathName && !explicitlyNonPath;
 }
 
-function ntvNameOfFeature(feature) {
+function ntvNameOfFeature(feature, requestedName) {
   const props = feature && feature.properties || {};
-  return String(props.name || (props.nameVariants && props.nameVariants[0]) || '').trim();
+  const names = [...new Set([props.name, ...(Array.isArray(props.nameVariants) ? props.nameVariants : [])]
+    .filter(Boolean).map(value => String(value).trim()).filter(Boolean))];
+  if (!names.length) return '';
+  if (!requestedName) return names.sort((a, b) => b.length - a.length)[0];
+  const requested = normalizeNtvSearchName(requestedName);
+  const matching = names.filter(candidate => ntvSearchNameMatches(candidate, requestedName));
+  if (!matching.length) return String(props.name || names[0]).trim();
+  matching.sort((a, b) => {
+    const aExact = normalizeNtvSearchName(a) === requested ? 1 : 0;
+    const bExact = normalizeNtvSearchName(b) === requested ? 1 : 0;
+    return bExact - aExact || b.length - a.length;
+  });
+  return matching[0];
 }
 
 async function searchPathPkNtv(name, targetKm) {
@@ -4644,7 +4777,7 @@ async function searchPathPkNtv(name, targetKm) {
   for (const feature of accepted) {
     const props = feature.properties || {};
     const key = String(props.toponimoId || feature.id || `ntv-${groups.size}`);
-    if (!groups.has(key)) groups.set(key, { name: ntvNameOfFeature(feature) || name, features: [], parts: [], props });
+    if (!groups.has(key)) groups.set(key, { name: ntvNameOfFeature(feature, name) || name, features: [], parts: [], props });
     const group = groups.get(key);
     group.features.push(feature);
     group.parts.push(...geometryLineParts(feature.geometry));
@@ -4660,11 +4793,12 @@ async function searchPathPkNtv(name, targetKm) {
       if (distanceMeters > length + 0.01) continue;
       const xy = pointAlongLine(line, Math.min(distanceMeters, length));
       if (!xy) continue;
+      const sourceLayer = String(group.features[0] && group.features[0].properties && group.features[0].properties.sourceLayer || NTV_FEATURE_TYPE);
       provisional.push({
         xy, point: utm30ToLonLat(xy[0], xy[1]),
         method: 'PK calculado desde el extremo inicial de la geometría lineal del Nomenclátor ICV; no es un hito kilométrico oficial',
-        name: group.name, pk: targetKm, type: 'path', source: 'ICV · Nomenclátor Toponímic Valencià (ArcGIS REST · toponimia_lineas)',
-        layerName: NTV_FEATURE_TYPE, pathLength: length, segmentCount: group.features.length,
+        name: group.name, pk: targetKm, type: 'path', source: `ICV · Nomenclàtor Toponímic Valencià (ArcGIS REST · ${sourceLayer})`,
+        layerName: sourceLayer, pathLength: length, segmentCount: group.features.length,
         note: 'El visor representa este camino mediante la capa lineal de topónimos del Nomenclátor ICV. El PK se calcula como distancia acumulada desde el extremo inicial de la geometría publicada; no se presenta como PK oficial.'
       });
     }
@@ -4672,7 +4806,7 @@ async function searchPathPkNtv(name, targetKm) {
   const unique = uniqueByCoordinates(provisional, 2);
   if (!unique.length) {
     const longest = lengths.length ? Math.max(...lengths) : 0;
-    throw new Error(`El Nomenclátor reconoce «${name}», pero ninguna geometría lineal alcanza el PK ${formatPk(targetKm)}. Longitud máxima recuperada: ${(longest / 1000).toFixed(2)} km.`);
+    throw new Error(`El Nomenclátor reconoce «${name}» en una capa lineal, pero ninguna geometría alcanza el PK ${formatPk(targetKm)}. Longitud máxima recuperada: ${(longest / 1000).toFixed(2)} km.`);
   }
   const resolved = await mapWithConcurrency(unique, 6, async candidate => {
     const municipality = await municipalityAtPoint(candidate.xy).catch(() => null);

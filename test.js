@@ -439,7 +439,7 @@ function getPkPointMarkers(pkFeatures, idVial) {
 // the synthetic UTM coordinates so axis assertions can compare them directly.
 function utm30ToLonLat(x, y) { return [x, y]; }
 function formatPk(km) { const m=Math.round(km*1000); return `PK ${Math.floor(m/1000)}+${String(Math.abs(m%1000)).padStart(3,'0')}`; }
-// V46: el eje se reconstruye como grafo topológico, sin concatenar redes ramificadas.
+// V47: el eje se reconstruye como grafo topológico, sin concatenar redes ramificadas.
 function projectPointToSegment(point, a, b) {
   const dx = b[0] - a[0], dy = b[1] - a[1];
   const len2 = dx * dx + dy * dy;
@@ -682,7 +682,7 @@ function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm) {
   return unique;
 }
 
-const roadLineV46=[[500000,4300000],[500600,4300120],[501400,4300120],[502000,4300000]];
+const roadLineV47=[[500000,4300000],[500600,4300120],[501400,4300120],[502000,4300000]];
 // El hito de 10 km pertenece a un término y el de 12 km al siguiente.
 const splitMunicipalPkFeatures=[
  {properties:{id_vial:'123.0000001',Numero_pk:'10+000'},geometry:{type:'Point',coordinates:[500000,4300000]}},
@@ -700,33 +700,36 @@ const shuffledRoadFeatures=[
    geometry:{type:'LineString',coordinates:feature.geometry.coordinates.slice().reverse()}
  }))
 ];
+const snapRegressionGraph=buildRoadAxisGraph([{geometry:{type:'LineString',coordinates:[[490000,4300000],[490100,4300000]]}}]);
+const snapRegressionCandidates=addMarkerSnapCandidates(snapRegressionGraph,{xy:[490050,4300000],km:1,id:'segment-test'},2,8);
+if(snapRegressionCandidates.length!==1||snapRegressionCandidates[0].segment!==snapRegressionGraph.segments[0])throw new Error('V47 addMarkerSnapCandidates must retain projection.segment and never reference an out-of-scope segment variable');
 const axisLocated=locateRoadPointAtPk(shuffledRoadFeatures,splitMunicipalPkFeatures,'',11);
-if(axisLocated.length!==1)throw new Error('V46 must interpolate between official markers from different municipal id_vial values');
-const axisCheck=projectOnLine(axisLocated[0].xy,roadLineV46);
-if(!axisCheck||axisCheck.distance>.01)throw new Error('V46 interpolated PK must lie exactly on the continuous road axis');
-if(Math.abs(axisLocated[0].xy[1]-4300120)>1)throw new Error('V46 must include the intermediate id_vial segment in the corridor geometry');
+if(axisLocated.length!==1)throw new Error('V47 must interpolate between official markers from different municipal id_vial values');
+const axisCheck=projectOnLine(axisLocated[0].xy,roadLineV47);
+if(!axisCheck||axisCheck.distance>.01)throw new Error('V47 interpolated PK must lie exactly on the continuous road axis');
+if(Math.abs(axisLocated[0].xy[1]-4300120)>1)throw new Error('V47 must include the intermediate id_vial segment in the corridor geometry');
 const inOrderAxis=locateRoadPointAtPk(splitMunicipalRoadFeatures,splitMunicipalPkFeatures,'',11);
-if(inOrderAxis.length!==1||distance(inOrderAxis[0].xy,axisLocated[0].xy)>0.01)throw new Error('V46 route reconstruction must be independent of WFS feature order and line direction');
+if(inOrderAxis.length!==1||distance(inOrderAxis[0].xy,axisLocated[0].xy)>0.01)throw new Error('V47 route reconstruction must be independent of WFS feature order and line direction');
 const roadWithNearbyLine=[
  ...splitMunicipalRoadFeatures,
  {properties:{id_vial:'side-road',clase_cas:'Carretera convencional'},geometry:{type:'LineString',coordinates:[[500000,4300005],[500600,4300125],[501400,4300125],[502000,4300005]]}}
 ];
 const nearbyLineLocated=locateRoadPointAtPk(roadWithNearbyLine,splitMunicipalPkFeatures,'',11);
-if(nearbyLineLocated.length!==1||distance(nearbyLineLocated[0].xy,axisLocated[0].xy)>0.01)throw new Error('V46 must prefer the actual axis over a nearby parallel line when the official markers lie on the true axis');
-const exactAxis=locateRoadPointAtPk([{geometry:{type:'LineString',coordinates:roadLineV46}}],[
+if(nearbyLineLocated.length!==1||distance(nearbyLineLocated[0].xy,axisLocated[0].xy)>0.01)throw new Error('V47 must prefer the actual axis over a nearby parallel line when the official markers lie on the true axis');
+const exactAxis=locateRoadPointAtPk([{geometry:{type:'LineString',coordinates:roadLineV47}}],[
  {properties:{id_vial:'123',Numero_pk:'10+000'},geometry:{type:'Point',coordinates:[500000,4300000.2]}}
 ],'123',10);
-if(exactAxis.length!==1||distance(exactAxis[0].xy,projectOnLine([500000,4300000.2],roadLineV46).point)>.01)throw new Error('V46 exact PK must be projected only to the same road axis');
+if(exactAxis.length!==1||distance(exactAxis[0].xy,projectOnLine([500000,4300000.2],roadLineV47).point)>.01)throw new Error('V47 exact PK must be projected only to the same road axis');
 const noAxis=locateRoadPointAtPk([],splitMunicipalPkFeatures,'',11);
-if(noAxis.length!==0)throw new Error('V46 must not synthesize a road point if the road axis is not returned');
+if(noAxis.length!==0)throw new Error('V47 must not synthesize a road point if the road axis is not returned');
 const nearStreetFeatures=splitMunicipalPkFeatures.map(feature=>({...feature,geometry:{type:'Point',coordinates:[feature.geometry.coordinates[0],feature.geometry.coordinates[1]+8]}}));
-if(locateRoadPointAtPk(splitMunicipalRoadFeatures,nearStreetFeatures,'',11).length!==0)throw new Error('V46 must reject hitos more than 1.5m from a nearby parallel line');
+if(locateRoadPointAtPk(splitMunicipalRoadFeatures,nearStreetFeatures,'',11).length!==0)throw new Error('V47 must reject hitos more than 1.5m from a nearby parallel line');
 const gapLines=[
  {geometry:{type:'LineString',coordinates:[[500000,4300000],[501000,4300200]]}},
  {geometry:{type:'LineString',coordinates:[[501002,4300200],[502000,4300000]]}}
 ];
-if(locateRoadPointAtPk(gapLines,splitMunicipalPkFeatures,'',11).length!==0)throw new Error('V46 must not bridge non-connected line segments to fabricate an axis');
-if(normVialId('123.0000001')!==normVialId('123'))throw new Error('V46 id_vial numeric normalization failed');
+if(locateRoadPointAtPk(gapLines,splitMunicipalPkFeatures,'',11).length!==0)throw new Error('V47 must not bridge non-connected line segments to fabricate an axis');
+if(normVialId('123.0000001')!==normVialId('123'))throw new Error('V47 id_vial numeric normalization failed');
 // PK anchors inside the same source LineString must be connected directly
 // along that source segment (not via both outer endpoints).
 const oneRoadSegment={geometry:{type:'LineString',coordinates:[[600000,4300000],[603000,4300000]]}};
@@ -735,28 +738,34 @@ const sameSegmentMarkers=[
  {properties:{Numero_pk:'12+000'},geometry:{type:'Point',coordinates:[602500,4300000]}}
 ];
 const sameSegmentTarget=locateRoadPointAtPk([oneRoadSegment],sameSegmentMarkers,'',11);
-if(sameSegmentTarget.length!==1||distance(sameSegmentTarget[0].xy,[601500,4300000])>.01)throw new Error('V46 must interpolate directly between two PK markers projected on the same road segment');
+if(sameSegmentTarget.length!==1||distance(sameSegmentTarget[0].xy,[601500,4300000])>.01)throw new Error('V47 must interpolate directly between two PK markers projected on the same road segment');
 function normalizeRoadDesignation(value){return normalizeSearchName(value).replace(/\s+/g,'');}
 function roadPkFeatureMatchesName(feature,requested){const p=feature.properties||{},q=normalizeRoadDesignation(requested);return Object.entries(p).filter(([key,value])=>['carretera','nombre','name','car_placa','placa','codigo_carretera'].includes(key.toLowerCase())&&value!=null&&String(value).trim()).some(([,value])=>normalizeRoadDesignation(value)===q);}
-if(!roadPkFeatureMatchesName({properties:{Carretera:'CV-920'}},'CV 920')||roadPkFeatureMatchesName({properties:{Carretera:'CV-920A'}},'CV-920')||!roadPkFeatureMatchesName({properties:{Carretera:'CV-920A',car_placa:'CV-920'}},'CV-920'))throw new Error('V46 road marker search must match the complete road designation and reject suffix roads');
-console.log(JSON.stringify({v46MunicipalSplitInterpolation:axisLocated[0].xy,v46SameSegmentInterpolation:sameSegmentTarget[0].xy,v46ExactMarkerProjection:exactAxis[0].xy,v46NoAxisFallback:noAxis.length,v46FeatureOrderIndependent:true,v46RejectNearbyLine:true,v46RejectUnconnectedSegments:true,v46ExactRoadNameMatching:true}));
+if(!roadPkFeatureMatchesName({properties:{Carretera:'CV-920'}},'CV 920')||roadPkFeatureMatchesName({properties:{Carretera:'CV-920A'}},'CV-920')||!roadPkFeatureMatchesName({properties:{Carretera:'CV-920A',car_placa:'CV-920'}},'CV-920'))throw new Error('V47 road marker search must match the complete road designation and reject suffix roads');
+console.log(JSON.stringify({v47MunicipalSplitInterpolation:axisLocated[0].xy,v46SameSegmentInterpolation:sameSegmentTarget[0].xy,v46ExactMarkerProjection:exactAxis[0].xy,v46NoAxisFallback:noAxis.length,v46FeatureOrderIndependent:true,v46RejectNearbyLine:true,v46RejectUnconnectedSegments:true,v46ExactRoadNameMatching:true}));
 
-// V46: NTV search continues across line layers; explicit Camí names survive
+function ntvLayerScaleRank(name){const match=String(name||'').match(/cv\s*0*(\d+)\s*_?lineal/i);return match?Number(match[1]):999999;}
+function ntvLineLayerEntries(serviceMetadata){return (serviceMetadata&&Array.isArray(serviceMetadata.layers)?serviceMetadata.layers:[]).filter(layer=>/lineal/i.test(String(layer.name||''))&&!/(puntual|point|pol[ií]gon|polygon)/i.test(String(layer.name||''))).sort((a,b)=>ntvLayerScaleRank(a.name)-ntvLayerScaleRank(b.name));}
+const layerDiscoveryTest=ntvLineLayerEntries({layers:[{id:10,name:'cv250_lineal'},{id:4,name:'cv05_puntual'},{id:2,name:'cv05_lineal'},{id:3,name:'cv10_lineal'},{id:1,name:'grupo_toponimia'}]});
+if(layerDiscoveryTest.map(x=>x.id).join(',')!=='2,3,10')throw new Error('V47 must discover local-scale lineal Nomenclator layers, prioritize cv05 and exclude point layers');
+// V47: NTV search continues across line layers; explicit Camí names survive
 // the published code with or without a suffix.
+function ntvFieldNameVariants(value){const raw=String(value||'').replace(/\s+/g,' ').trim();if(!raw)return [];const split=raw.split(/[\n;|]+/).map(x=>x.trim()).filter(Boolean);return [...new Set([raw,...split])];}
 function arcgisLineFeatureToGeoJson(feature,index){
  const a=feature&&feature.attributes||{},g=feature&&feature.geometry||{};
  const paths=(g.paths||[]).map(path=>path.map(p=>[Number(p[0]),Number(p[1])]).filter(p=>p.every(Number.isFinite))).filter(path=>path.length>=2);
  if(!paths.length)return null;
- const code=String(a.clave_top||'').trim().toUpperCase(),name=String(a.texto||a.texto_normalizado||'').trim();
+ const code=String(a.clave_top||'').trim().toUpperCase(),name=String(a.texto||a.texto_normalizado||a.textos500||a.transcripcion||'').trim();
  if(!name)return null;
- return {type:'Feature',id:`icv-ntv-${a.toponimo_id||a.OBJECTID||index}`,properties:{name,nameVariants:[name,a.texto_normalizado].filter(Boolean),clave_top:code,toponimoId:String(a.toponimo_id||'')},geometry:paths.length===1?{type:'LineString',coordinates:paths[0]}:{type:'MultiLineString',coordinates:paths}};
+ const nameVariants=[...new Set([...ntvFieldNameVariants(a.texto),...ntvFieldNameVariants(a.texto_normalizado),...ntvFieldNameVariants(a.textos500),...ntvFieldNameVariants(a.transcripcion)])];
+ return {type:'Feature',id:`icv-ntv-${a.toponimo_id||a.OBJECTID||index}`,properties:{name,nameVariants,clave_top:code,toponimoId:String(a.toponimo_id||'')},geometry:paths.length===1?{type:'LineString',coordinates:paths[0]}:{type:'MultiLineString',coordinates:paths}};
 }
 function normalizeNtvSearchName(value){return normalizeSearchName(value).replace(/\bcaminos?\b/g,'cami').replace(/\bcamins?\b/g,'cami').replace(/\s+/g,' ').trim();}
 function ntvSearchNameMatches(actual,requested){
  const a=normalizeNtvSearchName(actual),q=normalizeNtvSearchName(requested);
- if(!a||!q)return false;if(a===q||a.includes(q)||q.includes(a))return true;
- const strip=value=>value.replace(/^(?:cami|senda|assagador)\s+/,'').trim();
- const aa=strip(a),qq=strip(q);return Boolean(aa&&qq&&(aa===qq||aa.includes(qq)||qq.includes(aa)));
+ if(!a||!q)return false;if(a===q)return true;
+ const actualTokens=a.split(' ').filter(Boolean),requestedTokens=q.split(' ').filter(Boolean);
+ return requestedTokens.length>0&&requestedTokens.every(token=>actualTokens.includes(token));
 }
 function ntvFeatureIsPath(feature){
  if(!geometryLineParts(feature&&feature.geometry).length)return false;
@@ -767,6 +776,8 @@ function ntvFeatureIsPath(feature){
  return explicit&&!/^(10202|30401[A-Z]?)$/.test(code);
 }
 const ntvPath=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:42,toponimo_id:'NTV-42',clave_top:'30507',texto:'Camí del Dos',texto_normalizado:'cami del dos'},geometry:{paths:[[[700000,4300000],[700100,4300010],[700200,4300020]]]}},0);
+const ntvPathTextos500=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:50,toponimo_id:'NTV-50',clave_top:'30507',texto:'Camí',texto_normalizado:'cami',textos500:'Camí; Camí del Dos'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},8);
+if(!ntvPathTextos500.properties.nameVariants.includes('Camí del Dos')||!ntvSearchNameMatches(ntvPathTextos500.properties.nameVariants[2],'Camino Del Dos'))throw new Error('V47 must search alternate NTV names stored in textos500');
 const ntvPathSuffix=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:43,clave_top:'30507A',texto:'Camí de Prova'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},1);
 const ntvAssagador=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:44,clave_top:'30508',texto:'Assagador del Dos'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},2);
 const ntvTrack=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:45,clave_top:'30511',texto:'Pista del Dos'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},3);
@@ -774,17 +785,20 @@ const ntvStreet=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:46,clave_top:'1
 const ntvExplicitPathUnknownCode=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:49,clave_top:'30503B',texto:'Camí del Dos'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},7);
 const ntvGR=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:47,clave_top:'30515',texto:'Sender de Prova'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},5);
 const ntvPR=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:48,clave_top:'30516',texto:'Sender de Prova PR'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},6);
-if(!ntvFeatureIsPath(ntvPath)||!ntvFeatureIsPath(ntvPathSuffix)||!ntvFeatureIsPath(ntvAssagador)||!ntvFeatureIsPath(ntvTrack)||!ntvFeatureIsPath(ntvGR)||!ntvFeatureIsPath(ntvPR)||!ntvFeatureIsPath(ntvExplicitPathUnknownCode)||ntvFeatureIsPath(ntvStreet))throw new Error('V46 NTV path class validation failed');
-if(!ntvSearchNameMatches('Camí del Dos','Camino Del Dos'))throw new Error('V46 must match Spanish Camino to Valencian Camí');
-const ntvWhereVariants=['CAMI DEL DOS','DEL DOS','DOS'].map(v=>`UPPER(texto_normalizado) LIKE '%${v}%'`);
+if(!ntvFeatureIsPath(ntvPath)||!ntvFeatureIsPath(ntvPathSuffix)||!ntvFeatureIsPath(ntvAssagador)||!ntvFeatureIsPath(ntvTrack)||!ntvFeatureIsPath(ntvGR)||!ntvFeatureIsPath(ntvPR)||!ntvFeatureIsPath(ntvExplicitPathUnknownCode)||ntvFeatureIsPath(ntvStreet))throw new Error('V47 NTV path class validation failed');
+if(!ntvSearchNameMatches('Camí del Dos','Camino Del Dos'))throw new Error('V47 must match Spanish Camino to Valencian Camí');
+if(ntvSearchNameMatches('Camí','Camino Del Dos'))throw new Error('V47 must not accept a generic short label as a full path-name match');
+function ntvNameOfFeatureTest(feature,requestedName){const props=feature.properties||{};const names=[props.name,...(Array.isArray(props.nameVariants)?props.nameVariants:[])].filter(Boolean);const matching=names.filter(candidate=>ntvSearchNameMatches(candidate,requestedName));matching.sort((a,b)=>(normalizeNtvSearchName(b)===normalizeNtvSearchName(requestedName)?1:0)-(normalizeNtvSearchName(a)===normalizeNtvSearchName(requestedName)?1:0)||b.length-a.length);return String(matching[0]||props.name||names[0]||'').trim();}
+if(ntvNameOfFeatureTest({properties:{name:'Camí',nameVariants:['Camí','cami','Camí del Dos']}},'Camino Del Dos')!=='Camí del Dos')throw new Error('V47 must display the most complete matching path name');
+const ntvWhereVariants=['CAMI DEL DOS','DEL DOS','DOS'].flatMap(v=>['texto_normalizado','texto','textos500','transcripcion'].map(field=>`UPPER(${field}) LIKE '%${v}%'`));
 const ntvLineEndpoints=[
  'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/toponimia_mayor/FeatureServer/1/query',
  'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/toponimia_mayor/MapServer/1/query',
  'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/wms_toponimia_escalas/MapServer/10/query'
 ];
-if(!ntvLineEndpoints.some(url=>url.includes('wms_toponimia_escalas/MapServer/10/query')))throw new Error('V46 must query the scale-rendered ICV NTV line layer as a fallback');
-if(ntvWhereVariants.some(where=>/clave_top\s+IN/i.test(where)))throw new Error('V46 NTV lookup must not filter out unknown code variants before fetching by name');
-console.log(JSON.stringify({v46NtvSynonym:'Camino Del Dos → Camí del Dos',acceptedNtvCodes:['30507','30507A','30508','30511','30515','30516'],excludedNtvCode:'10202',lineQueryFallback:'wms_toponimia_escalas/MapServer/10'}));
+if(!ntvLineEndpoints.some(url=>url.includes('wms_toponimia_escalas/MapServer/10/query')))throw new Error('V47 must query the scale-rendered ICV NTV line layer as a fallback');
+if(ntvWhereVariants.some(where=>/clave_top\s+IN/i.test(where)))throw new Error('V47 NTV lookup must not filter out unknown code variants before fetching by name');
+console.log(JSON.stringify({v47NtvSynonym:'Camino Del Dos → Camí del Dos',ntvAlternateField:'textos500',acceptedNtvCodes:['30507','30507A','30508','30511','30515','30516'],excludedNtvCode:'10202',lineQueryFallback:'wms_toponimia_escalas/MapServer/10'}));
 
 function escapeXmlText(value) {
   return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
