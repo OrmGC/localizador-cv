@@ -955,6 +955,29 @@ function reconstructPathCandidates(features,userPoint) {
   return result.sort((a,b)=>a.projection.distance-b.projection.distance);
 }
 
+// Independent OSM enrichment; deliberately excluded from intersection/classification logic.
+async function queryOsmPath(position) {
+ const lat=position.coords.latitude,lon=position.coords.longitude;
+ const q=`[out:json][timeout:18];way(around:100,${lat},${lon})["highway"~"^(track|path|unclassified|residential|service|living_street|footway|bridleway|cycleway)$"];out body geom;`;
+ const endpoints=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter']; const errors=[];
+ for(const endpoint of endpoints) try {
+  const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body:'data='+encodeURIComponent(q)});
+  if(!res.ok) throw new Error(`HTTP ${res.status}`); const data=await res.json();
+  const ways=(data.elements||[]).filter(e=>e.type==='way'&&e.geometry&&e.geometry.length>1); const user=lonLatToUtm30(lon,lat);
+  const near=ways.map(w=>({way:w,line:w.geometry.map(pt=>lonLatToUtm30(pt.lon,pt.lat)),tags:w.tags||{}})).map(x=>({...x,projection:nearestPath(user,[x.line])})).filter(x=>x.projection).sort((a,b)=>a.projection.distance-b.projection.distance);
+  if(!near.length)return {status:'not-found',error:'No se encontraron caminos OSM próximos.'};
+  const best=near[0],tag=best.tags,identity=tag.name?`name:${tag.name}`:(tag.ref?`ref:${tag.ref}`:`way:${best.way.id}`);
+  const group=ways.filter(w=>{const t=w.tags||{},k=t.name?`name:${t.name}`:(t.ref?`ref:${t.ref}`:`way:${w.id}`);return k===identity;});
+  const connected=[best.way],seen=new Set([best.way.id]); let changed=true;
+  while(changed){changed=false;for(const w of group){if(seen.has(w.id)||!w.nodes||w.nodes.length<2)continue;const ends=[w.nodes[0],w.nodes[w.nodes.length-1]];const joins=connected.some(c=>c.nodes&&c.nodes.length>1&&ends.some(n=>n===c.nodes[0]||n===c.nodes[c.nodes.length-1]));if(joins){connected.push(w);seen.add(w.id);changed=true;}}}
+  const lines=connected.map(w=>w.geometry.map(pt=>lonLatToUtm30(pt.lon,pt.lat))); const merged=mergeConnectedLines(lines,2); const projection=nearestPath(user,merged);
+  if(!projection)return {status:'not-found',error:'No se pudo reconstruir la geometría OSM.'};
+  const line=merged[projection.pathIndex],a=line[0],b=line[line.length-1];
+  return {status:'found',source:'OpenStreetMap',name:tag.name||tag.ref||'Camino sin nombre en OpenStreetMap',named:Boolean(tag.name||tag.ref),osmId:best.way.id,identity,segmentCount:connected.length,startCoordinates:utm30ToLonLat(a[0],a[1]),endCoordinates:utm30ToLonLat(b[0],b[1]),distanceFromStart:projection.along,totalLength:projection.total,snapDistance:projection.distance,geometryComplete:connected.length===group.length,directionNote:'OSM no establece necesariamente un sentido oficial; el inicio corresponde al extremo de la geometría reconstruida.'};
+ } catch(e){errors.push(e.message);}
+ return {status:'unavailable',error:errors.join(' · ')||'OpenStreetMap no disponible.'};
+}
+
 async function queryCatalogPaths(bbox, userPoint) {
   const layer=await discoverPathsLayer();
   const nearby=await fetchWfs(layer.name,bbox,3000);
@@ -2651,6 +2674,7 @@ async function lookupLocation(position, strictAccuracy) {
     userPoint
   );
   const intersections = intersectionCandidates.length >= 2 ? intersectionCandidates : [];
+
   const road = catalogCandidates.road;
   const catalogUrban = catalogCandidates.urban;
   const catalogPath = catalogCandidates.path;
@@ -2754,8 +2778,9 @@ async function lookupLocation(position, strictAccuracy) {
   // presented as the Caminos layer. An explicit service-road type from the
   // viario catalogue is a separate, clearly identified fallback.
   if (pathInfo.status === 'found') {
+    const osmPathInfo = await queryOsmPath(position).catch(error => ({ status: 'unavailable', error: error.message }));
     return {
-      type: 'path', pathInfo, pathName: pathInfo.name, intersections,
+      type: 'path', pathInfo: { ...pathInfo, osm: osmPathInfo }, pathName: pathInfo.name, intersections,
       viarioAttributes: pathInfo.attributes || {},
       pathDistance: pathInfo.distance,
       accuracy, strictAccuracy, position,
@@ -2763,6 +2788,7 @@ async function lookupLocation(position, strictAccuracy) {
     };
   }
   if (catalogPath && catalogPath.projection.distance <= CONFIG.pathSnapLimitMeters) {
+    const osmPathInfo = await queryOsmPath(position).catch(error => ({ status: 'unavailable', error: error.message }));
     const props = catalogPath.props || {};
     const pathName = getProperty(props, [
       'nombre', 'name', 'nom_actual_catvias', 'nom_cami', 'nombre_camino', 'denominacion', 'denominació'
@@ -2770,6 +2796,7 @@ async function lookupLocation(position, strictAccuracy) {
     return {
       type: 'path', intersections,
       pathInfo: {
+        osm: osmPathInfo,
         status: 'found',
         layerName: 'CatalogoViarioCV.RedCarreteras',
         layerTitle: 'Catálogo del Sistema Viario · tramo auxiliar/camino de servicio',
@@ -2798,12 +2825,23 @@ function displayPathInfo(pathInfo, position, matchType) {
   if (matchType !== 'path') return;
   const info = pathInfo || { status: 'unavailable', layerTitle: 'Caminos', error: 'Sin datos de consulta.' };
   $('pathLayerName').textContent = info.layerTitle || info.layerName || 'Caminos';
+  $('pathContinuity').textContent = info.continuity || 'GVA: continuidad no verificada';
   $('pathCoordinates').textContent = `${position.coords.latitude.toFixed(7)}, ${position.coords.longitude.toFixed(7)}`;
+  const osm=info.osm||{};
+  const fmt=c=>Array.isArray(c)?`${c[1].toFixed(7)}, ${c[0].toFixed(7)}`:'No disponible';
+  $('pathOsmName').textContent=osm.status==='found'?osm.name:'No identificado';
+  $('pathOsmId').textContent=osm.status==='found'?`way/${osm.osmId}`:'No disponible';
+  $('pathOsmStart').textContent=fmt(osm.startCoordinates);
+  $('pathOsmDistance').textContent=Number.isFinite(osm.distanceFromStart)?metres(osm.distanceFromStart):'No disponible';
+  $('pathOsmSegments').textContent=osm.status==='found'?String(osm.segmentCount):'No disponible';
+  const gva=String(info.name||'').trim().toLowerCase(), oname=String(osm.name||'').trim().toLowerCase();
+  $('pathOsmStatus').textContent=osm.status!=='found'?(osm.error||'OSM no disponible'):(!osm.named?'OSM sin nombre; geometría complementaria':(!gva||gva.includes('sin nombre')?'OSM aporta nombre y geometría':(gva===oname?'GVA y OSM coinciden':'Los nombres difieren; revisar fuentes')));
+
   $('pathResult').classList.toggle('path-found', info.status === 'found');
   $('pathResult').classList.toggle('path-unavailable', info.status === 'unavailable');
   if (info.status === 'found') {
-    $('pathName').textContent = info.name || 'Camino del catálogo';
-    $('pathStatus').textContent = 'Camino localizado en la capa cartográfica oficial.';
+    $('pathName').textContent = (info.name && !/sin nombre|sin denominaci/i.test(info.name)) ? info.name : (osm.status === 'found' && osm.named ? osm.name : (info.name || 'Camino del catálogo'));
+    $('pathStatus').textContent = osm.status === 'found' ? 'Camino localizado en GVA y contrastado con OpenStreetMap.' : 'Camino localizado en GVA; contraste OSM no disponible.';
   } else {
     $('pathName').textContent = 'No se ha podido identificar el camino';
     $('pathStatus').textContent = info.error || 'Consulta no disponible';

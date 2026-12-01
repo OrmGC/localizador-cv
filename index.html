@@ -17,7 +17,7 @@
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=38">
+  <link rel="stylesheet" href="./styles.css?v=39">
 </head>
 <body>
   <div class="app-shell">
@@ -137,10 +137,17 @@
             <div><span>Distancia desde tu posición hasta el inicio</span><strong id="pathDistanceFromStart">—</strong></div>
             <div><span>Longitud del trazado conectado</span><strong id="pathTotalLength">—</strong></div>
             <div><span>Tramos cartográficos unidos</span><strong id="pathSegmentCount">—</strong></div>
-            <div><span>Estado de la reconstrucción</span><strong id="pathContinuity">—</strong></div>
+            <div><span>Estado de la reconstrucción GVA</span><strong id="pathContinuity">—</strong></div>
+            <div><span>Nombre / referencia OSM</span><strong id="pathOsmName">—</strong></div>
+            <div><span>Identificador OSM</span><strong id="pathOsmId">—</strong></div>
+            <div><span>Inicio del trazado OSM</span><strong id="pathOsmStart">—</strong></div>
+            <div><span>Distancia desde tu posición al inicio OSM</span><strong id="pathOsmDistance">—</strong></div>
+            <div><span>Tramos OSM conectados</span><strong id="pathOsmSegments">—</strong></div>
+            <div><span>Contraste entre fuentes</span><strong id="pathOsmStatus">—</strong></div>
             <div><span>Estado de la consulta</span><strong id="pathStatus">—</strong></div>
           </div>
           <div class="detail-list viario-details" id="pathViarioDetails"></div>
+          <p class="cadastral-note">OpenStreetMap: © colaboradores de OpenStreetMap. Datos bajo licencia ODbL. El inicio indicado es un extremo geométrico, no necesariamente un inicio oficial.</p>
         </div>
         <section class="intersection-card" id="intersectionResult" hidden aria-live="polite">
           <div class="section-heading"><div><p class="eyebrow">NODO VIARIO</p><h3>Intersección de carreteras y caminos</h3></div><span class="cadastral-tag" id="intersectionCount">—</span></div>
@@ -166,6 +173,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=38" defer></script>
+  <script src="./app.js?v=39" defer></script>
 </body>
 </html>
