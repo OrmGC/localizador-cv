@@ -32,12 +32,17 @@ const state = {
   lastLookupAccuracy: Infinity,
   toastTimer: null,
   pathsLayerDiscovery: null,
+  pathNameFields: null,
   cadastre: null,
   altitude: null,
   elevationRequestId: 0,
   elevationController: null,
   notificationPlayed: false,
-  audioContext: null
+  audioContext: null,
+  searchResult: null,
+  searchCandidates: [],
+  searchBusy: false,
+  searchRequestId: 0
 };
 
 function unlockNotificationAudio() {
@@ -3521,6 +3526,471 @@ $('openMaps').addEventListener('click', () => {
   const lon = state.currentPosition.coords.longitude;
   window.open(`https://www.google.com/maps?q=${lat},${lon}`, '_blank', 'noopener,noreferrer');
 });
+
+
+// V41: búsqueda manual de puntos kilométricos del catálogo viario y de la capa Caminos.
+function parseSearchPkKm(value) {
+  const km = numberOrNull(value);
+  if (!Number.isFinite(km) || km < 0) throw new Error('Introduce un punto kilométrico válido, por ejemplo 12+350.');
+  return km;
+}
+
+function pointAlongLine(coords, distanceFromStart) {
+  if (!Array.isArray(coords) || coords.length < 2 || !Number.isFinite(distanceFromStart) || distanceFromStart < 0) return null;
+  let travelled = 0;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const a = coords[i], b = coords[i + 1];
+    const length = distance(a, b);
+    if (!Number.isFinite(length) || length <= 0) continue;
+    if (travelled + length >= distanceFromStart) {
+      const ratio = Math.max(0, Math.min(1, (distanceFromStart - travelled) / length));
+      return [a[0] + (b[0] - a[0]) * ratio, a[1] + (b[1] - a[1]) * ratio];
+    }
+    travelled += length;
+  }
+  if (Math.abs(travelled - distanceFromStart) < 0.01) return coords[coords.length - 1].slice(0, 2);
+  return null;
+}
+
+function polylineLength(coords) {
+  if (!Array.isArray(coords) || coords.length < 2) return 0;
+  let total = 0;
+  for (let i = 0; i < coords.length - 1; i++) total += distance(coords[i], coords[i + 1]);
+  return total;
+}
+
+function escapeCqlValue(value) { return String(value || '').replace(/'/g, "''").trim(); }
+
+async function requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant) {
+  const params = new URLSearchParams({
+    service: 'WFS', version: variant.version, request: 'GetFeature',
+    typename: typeName, cql_filter: cqlFilter
+  });
+  if (variant.outputFormat) params.set('outputformat', variant.outputFormat);
+  if (variant.version === '2.0.0') params.set('count', String(maxFeatures));
+  else params.set('maxFeatures', String(maxFeatures));
+  let response;
+  try {
+    response = await fetch(`${CONFIG.wfsUrl}?${params.toString()}`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+  } catch (_) {
+    throw new Error('No se puede conectar con el WFS del ICV. Comprueba la conexión o un posible bloqueo CORS.');
+  }
+  const body = await response.text();
+  if (!response.ok) {
+    const detail = wfsExceptionText(body);
+    throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+  }
+  const contentType = String(response.headers && response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('json') || /^[\s]*[\[{]/.test(body)) {
+    let data;
+    try { data = JSON.parse(body); } catch (_) { throw new Error('El WFS devolvió JSON no válido.'); }
+    if (!Array.isArray(data.features)) throw new Error('La respuesta WFS no contiene una colección de entidades.');
+    return data.features;
+  }
+  return parseGmlFeatureCollection(body, typeName);
+}
+
+async function fetchWfsCql(typeName, cqlFilter, maxFeatures = 5000) {
+  const variants = [
+    { version: '2.0.0', outputFormat: 'application/json' },
+    { version: '2.0.0', outputFormat: '' },
+    { version: '1.1.0', outputFormat: 'application/json' },
+    { version: '1.1.0', outputFormat: '' }
+  ];
+  const errors = [];
+  for (const variant of variants) {
+    try { return await requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant); }
+    catch (error) {
+      errors.push(`${variant.version}${variant.outputFormat ? ' JSON' : ' GML'}: ${error.message}`);
+      if (/No se puede conectar con el WFS del ICV/.test(error.message)) break;
+    }
+  }
+  throw new Error(`No se pudo consultar ${typeName} con el filtro indicado. ${errors.join(' | ')}`);
+}
+
+function normalizeSearchName(value) {
+  return normalizeLayerText(value).replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+}
+
+function searchNameMatches(actual, requested) {
+  const a = normalizeSearchName(actual), q = normalizeSearchName(requested);
+  return Boolean(a && q && (a === q || a.includes(q) || q.includes(a)));
+}
+
+function uniqueByCoordinates(results, toleranceMeters = 5) {
+  const unique = [];
+  for (const item of results) {
+    const xy = lonLatToUtm30(item.point[0], item.point[1]);
+    if (!unique.some(existing => distance(xy, lonLatToUtm30(existing.point[0], existing.point[1])) <= toleranceMeters)) unique.push(item);
+  }
+  return unique;
+}
+
+function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm) {
+  const parts = (roadFeatures || []).flatMap(feature => geometryLineParts(feature.geometry));
+  const lines = mergeConnectedLines(parts, 3);
+  const markers = (pkFeatures || []).map(feature => {
+    const props = feature.properties || {};
+    const id = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
+    if (idVial && id !== idVial) return null;
+    const xy = pointFromFeature(feature);
+    const km = numberOrNull(getProperty(props, ['Numero_pk', 'numero_pk', 'numero', 'pk']));
+    if (!xy || km === null) return null;
+    return { feature, props, xy, km };
+  }).filter(Boolean);
+
+  const located = [];
+  for (const line of lines) {
+    const projected = markers.map(marker => {
+      const projection = projectOnLine(marker.xy, line);
+      return projection && projection.distance <= CONFIG.pkMarkerSnapLimitMeters
+        ? { ...marker, along: projection.along, snapDistance: projection.distance } : null;
+    }).filter(Boolean).sort((a, b) => a.along - b.along);
+
+    const exact = projected.filter(marker => Math.abs(marker.km - targetKm) <= 0.0005);
+    exact.forEach(marker => located.push({ xy: marker.xy, method: `Hito kilométrico oficial ICV (${marker.km === targetKm ? 'coincidencia exacta' : 'redondeo inferior a 1 metro'})` }));
+    if (exact.length) continue;
+
+    for (let i = 0; i < projected.length - 1; i++) {
+      const before = projected[i], after = projected[i + 1];
+      const minKm = Math.min(before.km, after.km), maxKm = Math.max(before.km, after.km);
+      if (targetKm < minKm || targetKm > maxKm || Math.abs(after.km - before.km) < 0.000001) continue;
+      const ratio = (targetKm - before.km) / (after.km - before.km);
+      const along = before.along + ratio * (after.along - before.along);
+      const xy = pointAlongLine(line, along);
+      if (xy) located.push({ xy, method: `Coordenada interpolada sobre el eje entre los hitos oficiales ${formatPk(before.km)} y ${formatPk(after.km)}` });
+    }
+  }
+  return uniqueByCoordinates(located.map(item => ({ ...item, point: utm30ToLonLat(item.xy[0], item.xy[1]) })));
+}
+
+async function searchRoadPk(name, pkText) {
+  const targetKm = parseSearchPkKm(pkText);
+  const safeName = escapeCqlValue(name);
+  if (!safeName) throw new Error('Introduce el nombre de la carretera.');
+  let pkFeatures = [];
+  const nameFilters = [
+    `Carretera ILIKE '%${safeName}%'`,
+    `Carretera LIKE '%${safeName}%'`
+  ];
+  const errors = [];
+  for (const filter of nameFilters) {
+    try {
+      pkFeatures = await fetchWfsCql('CatalogoViarioCV.PKs', filter, 10000);
+      if (pkFeatures.length) break;
+    } catch (error) { errors.push(error.message); }
+  }
+  if (!pkFeatures.length) {
+    throw new Error(errors.length ? errors.join(' · ') : `No se han encontrado hitos para la carretera «${name}». Comprueba su denominación en el Catálogo Viario del ICV.`);
+  }
+
+  const named = pkFeatures.filter(feature => searchNameMatches(
+    getProperty(feature.properties || {}, ['Carretera', 'carretera', 'nombre', 'name']), name));
+  const actualNames = [...new Set(named.map(feature => String(getProperty(feature.properties || {}, ['Carretera', 'carretera', 'nombre', 'name']) || '').trim()).filter(Boolean))];
+  const exactNames = actualNames.filter(item => normalizeSearchName(item) === normalizeSearchName(name));
+  const selectedNames = exactNames.length ? exactNames : actualNames;
+  if (selectedNames.length > 1) throw new Error(`El nombre «${name}» coincide con varias carreteras (${selectedNames.join(', ')}). Introduce una denominación más específica.`);
+  const filtered = named.filter(feature => !selectedNames.length || normalizeSearchName(getProperty(feature.properties || {}, ['Carretera', 'carretera', 'nombre', 'name'])) === normalizeSearchName(selectedNames[0]));
+  if (!filtered.length) throw new Error(`No hay resultados cartográficos para «${name}».`);
+
+  const groups = new Map();
+  for (const feature of filtered) {
+    const props = feature.properties || {};
+    const id = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
+    const key = id || `no-id:${normalizeSearchName(getProperty(props, ['Carretera', 'carretera']))}`;
+    if (!groups.has(key)) groups.set(key, { id, features: [], name: String(getProperty(props, ['Carretera', 'carretera', 'nombre', 'name']) || name).trim() });
+    groups.get(key).features.push(feature);
+  }
+
+  const candidates = [];
+  for (const group of groups.values()) {
+    const exactMarkers = group.features.filter(feature => {
+      const value = numberOrNull(getProperty(feature.properties || {}, ['Numero_pk', 'numero_pk', 'numero', 'pk']));
+      return value !== null && Math.abs(value - targetKm) <= 0.0005;
+    });
+    exactMarkers.forEach(feature => {
+      const xy = pointFromFeature(feature);
+      if (!xy) return;
+      candidates.push({ point: utm30ToLonLat(xy[0], xy[1]), method: 'Hito kilométrico oficial del ICV', name: group.name, pk: targetKm, type: 'road', source: 'ICV · CatalogoViarioCV.PKs', layerName: 'CatalogoViarioCV.RedCarreteras,CatalogoViarioCV.PKs' });
+    });
+    if (exactMarkers.length || !group.id) continue;
+
+    try {
+      const roadFeatures = await fetchWfsByVialId('CatalogoViarioCV.RedCarreteras', group.id, 10000);
+      const located = locateRoadPointAtPk(roadFeatures, group.features, group.id, targetKm);
+      located.forEach(item => candidates.push({ point: item.point, method: item.method, name: group.name, pk: targetKm, type: 'road', source: 'ICV · RedCarreteras + Puntos Kilométricos', layerName: 'CatalogoViarioCV.RedCarreteras,CatalogoViarioCV.PKs' }));
+    } catch (error) { errors.push(`No se ha podido reconstruir el eje de ${group.name}: ${error.message}`); }
+  }
+
+  const unique = uniqueByCoordinates(candidates, 2);
+  if (!unique.length) {
+    const extra = errors.length ? ` ${errors[0]}` : '';
+    throw new Error(`No se ha podido localizar el PK ${formatPk(targetKm)} en «${name}». Comprueba que ese PK existe en los hitos oficiales y que la carretera está publicada en el catálogo.${extra}`);
+  }
+  return unique;
+}
+
+async function discoverPathNameFields(layer) {
+  if (state.pathNameFields && state.pathNameFields.layer === layer.name) return state.pathNameFields.fields;
+  const aliases = ['nombre_camino', 'nom_camino', 'nom_cami', 'nombre_cami', 'nom_camin', 'nombre', 'name', 'toponimo', 'topònim', 'nom_via', 'nom', 'denominacion', 'denominació', 'etiqueta', 'label'];
+  const schemaVariants = [
+    { version: '2.0.0', parameter: 'typeNames' },
+    { version: '1.1.0', parameter: 'typeName' }
+  ];
+  let schemaFields = [];
+  for (const variant of schemaVariants) {
+    try {
+      const params = new URLSearchParams({ service: 'WFS', version: variant.version, request: 'DescribeFeatureType' });
+      params.set(variant.parameter, layer.name);
+      const response = await fetch(`${CONFIG.wfsUrl}?${params.toString()}`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+      if (!response.ok) continue;
+      const xmlText = await response.text();
+      const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
+      if (xml.querySelector('parsererror')) continue;
+      schemaFields = Array.from(xml.getElementsByTagNameNS('*', 'element'))
+        .map(node => String(node.getAttribute('name') || '').trim())
+        .filter(Boolean);
+      if (schemaFields.length) break;
+    } catch (_) { /* Se utilizarán los alias conocidos si DescribeFeatureType no está accesible. */ }
+  }
+  const normalized = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  let fields = [];
+  if (schemaFields.length) {
+    const byNormalized = new Map(schemaFields.map(field => [normalized(field), field]));
+    fields = aliases.map(alias => byNormalized.get(normalized(alias))).filter(Boolean);
+    if (!fields.length) fields = schemaFields.filter(field => /(nombre|nom|name|topon|denomin|etiqueta|label)/i.test(field));
+  }
+  if (!fields.length) fields = aliases;
+  state.pathNameFields = { layer: layer.name, fields };
+  return fields;
+}
+
+async function fetchNamedPathFeatures(layer, requestedName) {
+  const safeName = escapeCqlValue(requestedName);
+  const fields = await discoverPathNameFields(layer);
+  const errors = [];
+  for (const field of fields) {
+    for (const operator of ['ILIKE', 'LIKE']) {
+      try {
+        const features = await fetchWfsCql(layer.name, `${field} ${operator} '%${safeName}%'`, 5000);
+        const matches = features.filter(feature => searchNameMatches(getPathFeatureName(feature.properties || {}), requestedName));
+        if (matches.length) return matches;
+      } catch (error) {
+        errors.push(`${field}: ${error.message}`);
+        if (/No se puede conectar con el WFS del ICV/.test(error.message)) throw error;
+      }
+    }
+  }
+  throw new Error(errors.length
+    ? `No se ha podido buscar el camino en la capa ${layer.title || layer.name}. ${errors[0]}`
+    : `No se han encontrado geometrías del camino «${requestedName}» en la capa ${layer.title || layer.name}.`);
+}
+
+async function searchPathPk(name, pkText) {
+  const targetKm = parseSearchPkKm(pkText);
+  const distanceMeters = targetKm * 1000;
+  const layer = await discoverPathsLayer();
+  const features = await fetchNamedPathFeatures(layer, name);
+  const matchingNames = [...new Set(features.map(feature => getPathFeatureName(feature.properties || {})).filter(Boolean))];
+  const exactNames = matchingNames.filter(item => normalizeSearchName(item) === normalizeSearchName(name));
+  const selectedNames = exactNames.length ? exactNames : matchingNames;
+  if (selectedNames.length > 1) throw new Error(`El nombre «${name}» coincide con varios caminos (${selectedNames.join(', ')}). Introduce una denominación más específica.`);
+  const accepted = features.filter(feature => !selectedNames.length || normalizeSearchName(getPathFeatureName(feature.properties || {})) === normalizeSearchName(selectedNames[0]));
+  const parts = accepted.flatMap(feature => geometryLineParts(feature.geometry));
+  const lines = mergeConnectedLines(parts, 3);
+  if (!lines.length) throw new Error(`La capa GVA ha devuelto el nombre «${name}», pero no una geometría lineal utilizable.`);
+
+  const candidates = [];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const length = polylineLength(line);
+    if (distanceMeters > length + 0.01) continue;
+    const xy = pointAlongLine(line, Math.min(distanceMeters, length));
+    if (!xy) continue;
+    candidates.push({
+      point: utm30ToLonLat(xy[0], xy[1]),
+      method: 'PK calculado desde el extremo inicial de la geometría publicada por GVA; no se ha identificado un hito kilométrico oficial independiente para esta capa',
+      name: selectedNames[0] || getPathFeatureName(accepted[0].properties || {}) || name,
+      pk: targetKm, type: 'path', source: `ICV · ${layer.title || layer.name}`,
+      layerName: layer.name, pathLength: length, segmentCount: accepted.length,
+      note: 'En caminos, el PK se interpreta como distancia acumulada en metros desde el primer extremo de la geometría conectada devuelta por GVA. La orientación del trazado puede no coincidir con un sentido oficial.'
+    });
+  }
+  const unique = uniqueByCoordinates(candidates, 2);
+  if (!unique.length) {
+    const available = Math.max(...lines.map(polylineLength));
+    throw new Error(`El camino «${name}» se ha encontrado, pero no alcanza el PK ${formatPk(targetKm)}. La mayor geometría recuperada mide ${(available / 1000).toFixed(2)} km.`);
+  }
+  return unique;
+}
+
+function setManualSearchStatus(message, tone = 'muted') {
+  const dot = $('manualSearchStatus').querySelector('.status-dot');
+  dot.className = `status-dot ${tone}`;
+  $('manualSearchStatusText').textContent = message;
+  $('manualSearchStatus').classList.toggle('error', tone === 'error');
+}
+
+function selectedManualSearchType() {
+  return document.querySelector('input[name="manualSearchType"]:checked')?.value || 'road';
+}
+
+function updateManualSearchFields() {
+  const type = selectedManualSearchType();
+  const road = type === 'road';
+  $('roadSearchFields').hidden = !road;
+  $('pathSearchFields').hidden = road;
+  ['searchRoadName', 'searchRoadPk'].forEach(id => { $(id).disabled = !road; $(id).required = road; });
+  ['searchPathName', 'searchPathPk'].forEach(id => { $(id).disabled = road; $(id).required = !road; });
+  $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : 'Buscar camino';
+  $('manualSearchResultCard').hidden = true;
+  $('manualSearchAlternatives').hidden = true;
+  state.searchResult = null;
+  state.searchCandidates = [];
+  setManualSearchStatus(road
+    ? 'Introduce el nombre de la carretera y su punto kilométrico.'
+    : 'Introduce el nombre del camino y su punto kilométrico.');
+}
+
+function buildManualSearchViewerUrl(result) {
+  const url = new URL('https://visor.gva.es/visor/');
+  url.searchParams.set('idioma', 'es');
+  url.searchParams.set('zoomXY', `${Number(result.point[0]).toFixed(7)},${Number(result.point[1]).toFixed(7)},4326,18`);
+  // Se utiliza el mismo parámetro zoomXY documentado y empleado por la
+  // geolocalización de la app; el visor conserva sus capas y pestañas propias.
+  return url.toString();
+}
+
+function selectManualSearchResult(result) {
+  state.searchResult = result;
+  $('manualSearchAlternatives').hidden = true;
+  $('manualSearchResultCard').hidden = false;
+  $('manualSearchResultTitle').textContent = result.type === 'road' ? 'Carretera localizada' : 'Camino localizado';
+  $('manualSearchResultBadge').textContent = result.type === 'road' ? 'CARRETERA' : 'CAMINO';
+  $('manualSearchResultType').textContent = result.type === 'road' ? 'CARRETERA · CATÁLOGO VIARIO GVA' : 'CAMINO · CAPA GVA';
+  $('manualSearchResultName').textContent = result.name;
+  $('manualSearchResultPk').textContent = formatPk(result.pk);
+  $('manualSearchResultMethod').textContent = result.method;
+  $('manualSearchResultLat').textContent = Number(result.point[1]).toFixed(7);
+  $('manualSearchResultLon').textContent = Number(result.point[0]).toFixed(7);
+  $('manualSearchResultSource').textContent = result.source;
+  $('manualSearchResultLengthRow').hidden = !Number.isFinite(result.pathLength);
+  $('manualSearchResultLength').textContent = Number.isFinite(result.pathLength) ? `${(result.pathLength / 1000).toFixed(3)} km` : '—';
+  $('manualSearchResultNote').textContent = result.note || (result.type === 'road'
+    ? 'La posición se ha obtenido de un hito oficial del ICV o se ha interpolado sobre el eje viario utilizando los hitos oficiales del mismo vial.'
+    : 'La posición se ha calculado sobre la geometría de la capa Caminos de GVA. Consulta la nota del PK para conocer el criterio de medida.');
+  const viewerUrl = buildManualSearchViewerUrl(result);
+  $('manualGvaViewerOpen').href = viewerUrl;
+  const frame = $('manualGvaMapFrame');
+  if (frame.dataset.loadedUrl !== viewerUrl) {
+    frame.src = viewerUrl;
+    frame.dataset.loadedUrl = viewerUrl;
+  }
+  $('manualSearchResultCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function showManualSearchAlternatives(candidates) {
+  const container = $('manualSearchAlternatives');
+  container.replaceChildren();
+  const heading = document.createElement('strong');
+  heading.textContent = 'Se han encontrado varios puntos posibles. Selecciona el que necesitas:';
+  container.appendChild(heading);
+  candidates.forEach((candidate, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'search-alternative-button';
+    const title = document.createElement('strong');
+    title.textContent = `${index + 1}. ${candidate.name} · ${formatPk(candidate.pk)}`;
+    const coords = document.createElement('span');
+    coords.textContent = `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.source}`;
+    button.append(title, coords);
+    button.addEventListener('click', () => selectManualSearchResult(candidate));
+    container.appendChild(button);
+  });
+  container.hidden = false;
+}
+
+async function runManualSearch(event) {
+  event.preventDefault();
+  if (state.searchBusy) return;
+  const type = selectedManualSearchType();
+  const name = $(type === 'road' ? 'searchRoadName' : 'searchPathName').value.trim();
+  const pk = $(type === 'road' ? 'searchRoadPk' : 'searchPathPk').value.trim();
+  if (!name || !pk) {
+    setManualSearchStatus('Completa los dos campos antes de iniciar la búsqueda.', 'error');
+    return;
+  }
+  const requestId = ++state.searchRequestId;
+  state.searchBusy = true;
+  $('manualSearchButton').disabled = true;
+  document.querySelectorAll('input[name="manualSearchType"]').forEach(input => { input.disabled = true; });
+  $('manualSearchButtonText').textContent = 'Buscando punto…';
+  $('manualSearchResultCard').hidden = true;
+  $('manualSearchAlternatives').hidden = true;
+  setManualSearchStatus(`Buscando ${type === 'road' ? 'el punto kilométrico en el catálogo de carreteras' : 'el camino en la cartografía GVA'}…`, 'waiting');
+  try {
+    const candidates = type === 'road' ? await searchRoadPk(name, pk) : await searchPathPk(name, pk);
+    if (requestId !== state.searchRequestId) return;
+    state.searchCandidates = candidates;
+    if (candidates.length === 1) {
+      selectManualSearchResult(candidates[0]);
+      setManualSearchStatus('Punto localizado. El visor GVA muestra su posición.', 'good');
+    } else {
+      showManualSearchAlternatives(candidates);
+      setManualSearchStatus(`Se han encontrado ${candidates.length} ubicaciones posibles; selecciona una para abrirla en el visor.`, 'waiting');
+    }
+  } catch (error) {
+    if (requestId !== state.searchRequestId) return;
+    setManualSearchStatus(error.message || 'No se ha podido completar la búsqueda.', 'error');
+  } finally {
+    if (requestId === state.searchRequestId) {
+      state.searchBusy = false;
+      $('manualSearchButton').disabled = false;
+      document.querySelectorAll('input[name="manualSearchType"]').forEach(input => { input.disabled = false; });
+      $('manualSearchButtonText').textContent = type === 'road' ? 'Buscar carretera' : 'Buscar camino';
+    }
+  }
+}
+
+function buildGoogleMapsGuidanceUrl(result) {
+  if (!result || !Array.isArray(result.point) || result.point.length < 2) throw new Error('No hay un punto de destino válido.');
+  const latitude = Number(result.point[1]);
+  const longitude = Number(result.point[0]);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+    throw new Error('Las coordenadas del destino no son válidas.');
+  }
+  const url = new URL('https://www.google.com/maps/dir/');
+  url.searchParams.set('api', '1');
+  url.searchParams.set('destination', `${latitude.toFixed(7)},${longitude.toFixed(7)}`);
+  url.searchParams.set('travelmode', 'driving');
+  url.searchParams.set('dir_action', 'navigate');
+  // No se fija origin: Google Maps utiliza la ubicación actual del dispositivo.
+  return url.toString();
+}
+
+function openGoogleMapsGuidance() {
+  const result = state.searchResult;
+  if (!result) {
+    toast('Primero localiza un punto mediante la búsqueda.');
+    return;
+  }
+  try { window.location.assign(buildGoogleMapsGuidanceUrl(result)); }
+  catch (error) { toast(error.message || 'No se ha podido abrir Google Maps.'); }
+}
+
+
+
+document.querySelectorAll('input[name="manualSearchType"]').forEach(input => input.addEventListener('change', updateManualSearchFields));
+$('manualSearchForm').addEventListener('submit', runManualSearch);
+$('googleMapsGuidance').addEventListener('click', openGoogleMapsGuidance);
+$('reloadManualGvaMap')?.addEventListener('click', () => {
+  if (!state.searchResult) return;
+  const url = buildManualSearchViewerUrl(state.searchResult);
+  const frame = $('manualGvaMapFrame');
+  frame.src = url;
+  frame.dataset.loadedUrl = url;
+});
+updateManualSearchFields();
 
 function updateNetworkStatus() {
   const online = navigator.onLine;

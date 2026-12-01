@@ -1,28 +1,32 @@
-# Localizador CV V40
+# Localizador CV · V41
 
-## Cambios sobre V39
+## Novedades de V41
 
-1. **Información GVA de caminos visible:** se rellenan en pantalla el inicio cartográfico, la distancia acumulada desde el inicio hasta la posición, la longitud del trazado conectado, el número de tramos y la continuidad de la reconstrucción.
-2. **Contraste OpenStreetMap más selectivo:** OSM solo complementa un resultado que GVA/ICV ya ha clasificado como camino. Se excluyen `residential`, `unclassified`, `service` y otras clases de calles/carreteras; se filtran aceras (`footway=sidewalk`) y carriles ciclistas pintados. La geometría debe quedar dentro de un umbral de proximidad calculado a partir de la precisión Android y limitado a 10–25 m. OSM nunca decide la clase de vía ni las intersecciones.
-3. **Copiar e informe PNG completos:** se incluyen los datos GVA y los datos OSM que aparecen en la ficha, diferenciando ambas fuentes. También se aclara que la distancia es acumulada sobre el trazado desde su extremo geométrico inicial, no distancia recta GPS-extremo.
-4. **Caché/versiones coherentes:** `index.html`, `manifest.json`, `manifest.webmanifest`, `sw.js`, CSS, JavaScript y caché del service worker están versionados como V40.
-5. **Número de portal y procedencia correctos:** si ICV devuelve un portal asociado mediante `id_vial` exacto, su número permanece como resultado principal. CartoCiudad se conserva como contraste secundario y solo proporciona el número mostrado cuando ICV no tiene un portal asociado. La interfaz, el texto copiado y el PNG identifican la fuente del número.
+- Se mantiene la geolocalización y la selección de precisión de 5, 10 y 20 metros sin cambios.
+- Se añade búsqueda manual desde la pantalla de inicio con dos modalidades: **Carreteras** y **Caminos**.
+- En ambas modalidades se solicitan nombre y punto kilométrico. Se admite el formato `km+metros` (por ejemplo, `12+350`) o kilómetros decimales.
+- **Carreteras:** la búsqueda utiliza los hitos de `CatalogoViarioCV.PKs` del ICV (atributos `Carretera`, `Numero_pk` e `id_vial`). Si el PK no coincide con un hito puntual, se obtiene el eje de `CatalogoViarioCV.RedCarreteras` por `id_vial` y se interpola la posición entre hitos oficiales del mismo vial.
+- **Caminos:** se localiza el trazado por nombre en la capa específica Caminos descubierta mediante WFS GetCapabilities. El PK se interpreta como distancia acumulada sobre la geometría conectada recuperada desde su primer extremo. La interfaz advierte que este PK es una referencia geométrica y no un hito oficial si la capa no publica hitos propios.
+- Cuando existen varias geometrías válidas para el mismo nombre y PK, se muestran opciones para que la persona elija el punto. No se escoge silenciosamente una ubicación ambigua.
+- El resultado muestra coordenadas y centra el visor cartográfico GVA mediante `zoomXY`, manteniendo las capas y pestañas propias del visor.
+- Se añade el botón **Guiado en Google Maps**. Abre Google Maps con destino en el punto encontrado y modo de conducción; no fija un origen para que Maps utilice la ubicación actual del dispositivo.
+- Recursos, `start_url` del manifiesto y caché del service worker actualizados a V41.
 
-## Conservado de V39
+## Fuentes cartográficas
 
-- Se mantiene la selección de precisión de 5, 10 y 20 metros sin cambios.
-- Se mantiene la consulta y visualización de información catastral.
-- Se mantienen los visores cartográficos, los resultados de carreteras/PK, calles, caminos e intersecciones, y la captura PNG.
-- GVA/ICV sigue siendo la fuente que clasifica carreteras, caminos y calles.
+- Catálogo del Sistema Viario del ICV: `https://terramapas.icv.gva.es/0901_Viarias`
+- Capas de carretera y PK: `CatalogoViarioCV.RedCarreteras` y `CatalogoViarioCV.PKs`.
+- Capa Caminos: se detecta por nombre/título exacto en WFS GetCapabilities del servicio viario.
+- Visor GVA: `https://visor.gva.es/visor/`.
 
-## Pruebas
+## Consideraciones
 
-- `node --check app.js`: sintaxis JavaScript correcta.
-- `node --check test.js` y `node test.js`: pruebas automatizadas incluidas superadas.
-- Las pruebas locales no sustituyen la comprobación en línea de los servicios WFS del ICV, CartoCiudad, Catastro y Overpass/OSM ni una prueba real en Android. Esas consultas dependen de conectividad, disponibilidad del proveedor y políticas CORS.
+- La búsqueda requiere conexión a Internet y que los servicios WFS permitan las solicitudes desde el navegador (CORS).
+- Los nombres y atributos de la capa Caminos pueden variar según el servicio publicado. Si la capa no expone un campo reconocible de denominación o bloquea filtros CQL, la búsqueda mostrará el error del servicio en lugar de inventar una ubicación.
+- El PK de carretera se apoya en los hitos oficiales del ICV; si se interpola, se identifica expresamente como cálculo sobre el eje.
+- Para Caminos, el PK es una distancia calculada desde un extremo geométrico de la geometría que el servicio devuelve. No debe interpretarse como orientación o kilometraje oficial salvo confirmación en los propios datos de la capa.
+- Google Maps puede abrir la aplicación nativa o el navegador según el dispositivo y la configuración. La navegación paso a paso requiere que Google Maps disponga de la ubicación actual; de lo contrario puede mostrar una vista previa de la ruta o solicitar el origen.
 
-## Publicación
+## Instalación
 
-Sube **todo el contenido** de este ZIP a la raíz del repositorio GitHub Pages, sustituyendo los archivos anteriores. Tras publicar, cierra la PWA y vuelve a abrirla para que el navegador descargue el service worker V40. Si conserva recursos antiguos, elimina los datos de sitio/caché de la PWA y vuelve a cargar la página.
-
-Atribución OSM: © OpenStreetMap contributors. Datos bajo licencia ODbL.
+Descomprime el ZIP y sube todos los archivos a la raíz del repositorio GitHub Pages, sustituyendo los anteriores. La primera carga debe realizarse mediante HTTPS. Si la PWA conserva archivos antiguos, cierra la aplicación y limpia la caché/datos del sitio para instalar la caché V41.

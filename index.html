@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=40">
+  <link rel="manifest" href="./manifest.json?v=41">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=40">
+  <link rel="stylesheet" href="./styles.css?v=41">
 </head>
 <body>
   <div class="app-shell">
@@ -35,7 +35,7 @@
         <div class="intro-copy">
           <p class="eyebrow">POSICIÓN SOBRE EL TERRITORIO</p>
           <h2>¿Dónde estoy<br><em>exactamente?</em></h2>
-          <p class="intro-text"><span class="intro-text-desktop">Obtén tus coordenadas y clasifica la posición como carretera, camino o calle, mostrando únicamente los datos de la categoría identificada.</span><span class="intro-text-mobile">GPS y cartografía oficial para localizar carreteras, caminos y calles.</span></p>
+          <p class="intro-text"><span class="intro-text-desktop">Obtén tu ubicación por geolocalización o busca una carretera o camino por su punto kilométrico.</span><span class="intro-text-mobile">GPS y cartografía oficial para localizar carreteras, caminos y calles.</span></p>
         </div>
         <div class="target-art" aria-hidden="true"><img class="hero-emblem" src="./localizador-cv-icon-512-v10.png" alt="Escudo de Localizador CV" width="512" height="512"></div>
       </section>
@@ -73,6 +73,37 @@
         </div>
         <button class="accept-approx-button" id="approxButton" type="button" hidden>Aceptar de todos modos</button>
         <p class="fine-print">La posición se valida automáticamente cuando el dispositivo comunica una precisión igual o mejor que el umbral seleccionado. El botón de aceptación permite continuar bajo tu responsabilidad cuando la precisión sea peor; puede ser útil en interiores.</p>
+      </section>
+
+
+      <section class="search-panel" aria-labelledby="manualSearchTitle">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">BÚSQUEDA MANUAL</p>
+            <h2 id="manualSearchTitle">Buscar un punto por PK</h2>
+          </div>
+          <span class="search-panel-icon" aria-hidden="true">⌕</span>
+        </div>
+        <p class="search-intro">Localiza directamente un punto de una carretera o un camino sin necesidad de activar la geolocalización.</p>
+        <fieldset class="search-kind-choice" aria-label="Tipo de vía que se desea buscar">
+          <legend class="muted-label">¿Qué quieres buscar?</legend>
+          <label><input type="radio" name="manualSearchType" value="road" checked> Carreteras</label>
+          <label><input type="radio" name="manualSearchType" value="path"> Caminos</label>
+        </fieldset>
+        <form id="manualSearchForm" novalidate>
+          <div class="manual-search-fields" id="roadSearchFields">
+            <label class="search-field" for="searchRoadName"><span>Nombre de la carretera</span><input id="searchRoadName" name="roadName" type="text" autocomplete="off" placeholder="Ej. CV-70" required></label>
+            <label class="search-field" for="searchRoadPk"><span>Punto kilométrico</span><input id="searchRoadPk" name="roadPk" type="text" inputmode="decimal" autocomplete="off" placeholder="Ej. 12+350" required></label>
+          </div>
+          <div class="manual-search-fields" id="pathSearchFields" hidden>
+            <label class="search-field" for="searchPathName"><span>Nombre del camino</span><input id="searchPathName" name="pathName" type="text" autocomplete="off" placeholder="Nombre del camino" disabled></label>
+            <label class="search-field" for="searchPathPk"><span>Punto kilométrico</span><input id="searchPathPk" name="pathPk" type="text" inputmode="decimal" autocomplete="off" placeholder="Ej. 2+750" disabled></label>
+          </div>
+          <p class="search-format-note">Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros.</p>
+          <button class="locate-button search-submit-button" id="manualSearchButton" type="submit"><span class="button-icon" aria-hidden="true">⌖</span><span id="manualSearchButtonText">Buscar carretera</span><span class="button-arrow" aria-hidden="true">→</span></button>
+        </form>
+        <div class="gps-status search-status" id="manualSearchStatus" role="status" aria-live="polite"><span class="status-dot muted"></span><span id="manualSearchStatusText">Selecciona carretera o camino e introduce el nombre y el PK.</span></div>
+        <div class="search-alternatives" id="manualSearchAlternatives" hidden></div>
       </section>
 
       <section class="coordinates-card" id="coordinatesCard" hidden>
@@ -167,6 +198,34 @@
       </section>
 
 
+
+      <section class="manual-result-card" id="manualSearchResultCard" hidden>
+        <div class="section-heading result-heading">
+          <div><p class="eyebrow">PUNTO ENCONTRADO POR BÚSQUEDA</p><h2 id="manualSearchResultTitle">Punto localizado</h2></div>
+          <span class="result-badge" id="manualSearchResultBadge">—</span>
+        </div>
+        <div class="primary-result"><span class="result-icon">⌖</span><div><span class="result-kicker" id="manualSearchResultType">—</span><strong id="manualSearchResultName">—</strong></div></div>
+        <div class="pk-display"><span>PUNTO KILOMÉTRICO BUSCADO</span><strong id="manualSearchResultPk">—</strong><small id="manualSearchResultMethod">—</small></div>
+        <div class="detail-list manual-result-details">
+          <div><span>Latitud</span><strong id="manualSearchResultLat">—</strong></div>
+          <div><span>Longitud</span><strong id="manualSearchResultLon">—</strong></div>
+          <div><span>Fuente cartográfica</span><strong id="manualSearchResultSource">—</strong></div>
+          <div id="manualSearchResultLengthRow" hidden><span>Longitud del trazado recuperado</span><strong id="manualSearchResultLength">—</strong></div>
+        </div>
+        <p class="result-note good" id="manualSearchResultNote"></p>
+        <section class="gva-embedded-panel manual-map-panel" aria-label="Punto buscado en el visor cartográfico GVA">
+          <div class="section-heading gva-map-heading">
+            <div><p class="eyebrow">CARTOGRAFÍA OFICIAL · GVA</p><h3>Situación del punto buscado</h3></div>
+            <button type="button" class="secondary-button" id="reloadManualGvaMap">Actualizar mapa</button>
+          </div>
+          <p class="gva-map-help">El visor se centra en las coordenadas del PK obtenido y activa las capas cartográficas correspondientes cuando están disponibles.</p>
+          <div class="gva-map-frame-wrap"><iframe id="manualGvaMapFrame" title="Punto buscado en el visor cartográfico de la Generalitat Valenciana" loading="lazy" allow="fullscreen" referrerpolicy="strict-origin-when-cross-origin"></iframe></div>
+          <a class="cadastral-link" id="manualGvaViewerOpen" href="https://visor.gva.es/visor/?idioma=es" target="_blank" rel="noopener noreferrer">Abrir el visor GVA en una pestaña independiente ↗</a>
+        </section>
+        <button type="button" class="google-guide-button" id="googleMapsGuidance">Guiado en Google Maps</button>
+        <p class="google-guide-note">Google Maps utilizará tu ubicación actual como punto de partida y el punto buscado como destino, con ruta en vehículo.</p>
+      </section>
+
       <section class="notice-card">
         <strong>Sobre la precisión del PK</strong>
         <p>La capa oficial contiene hitos kilométricos puntuales. Cuando la posición cae entre dos hitos de la misma carretera, la app puede calcular una interpolación sobre el eje viario disponible; se identifica como estimación y no como un PK certificado por la Generalitat.</p>
@@ -176,6 +235,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=40" defer></script>
+  <script src="./app.js?v=41" defer></script>
 </body>
 </html>

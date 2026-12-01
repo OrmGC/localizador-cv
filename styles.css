@@ -317,3 +317,37 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 .gva-map-frame-wrap { position:relative; width:100%; height: min(68vh, 680px); min-height:390px; overflow:hidden; border:1px solid #dce7e4; border-radius:14px; background:#e9efed; }
 .gva-map-frame-wrap iframe { display:block; width:100%; height:100%; border:0; background:#e9efed; }
 @media (max-width:480px) { .gva-map-frame-wrap { height:65vh; min-height:360px; border-radius:11px; } }
+
+
+/* V41 · búsqueda manual por carretera/camino y navegación al PK */
+.search-panel,.manual-result-card { margin-top:14px; padding:19px; background:var(--white); border:1px solid rgba(220,231,228,.8); border-radius:20px; box-shadow:var(--shadow); }
+.search-panel-icon { display:grid; place-items:center; width:38px; height:38px; flex:none; border-radius:12px; background:var(--teal-pale); color:var(--teal); font-size:26px; }
+.search-intro { margin:0 0 14px; color:var(--ink-soft); font-size:11px; line-height:1.5; }
+.search-kind-choice { display:grid; grid-template-columns:1fr 1fr; gap:8px; padding:0; margin:0 0 14px; border:0; }
+.search-kind-choice legend { grid-column:1/-1; margin-bottom:6px; }
+.search-kind-choice label { display:flex; align-items:center; gap:8px; min-height:42px; padding:9px 10px; border:1px solid #e1eae6; border-radius:10px; background:#fff; color:var(--ink-soft); font-size:11px; font-weight:750; cursor:pointer; }
+.search-kind-choice label:has(input:checked) { border-color:var(--teal); background:var(--teal-pale); color:var(--teal-dark); }
+.search-kind-choice input { width:16px; height:16px; margin:0; accent-color:var(--teal); }
+.manual-search-fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.search-field { display:flex; flex-direction:column; gap:7px; min-width:0; }
+.search-field span { color:var(--ink-soft); font-size:10px; font-weight:750; }
+.search-field input { width:100%; min-width:0; min-height:46px; border:1px solid #dce7e3; border-radius:10px; padding:0 11px; background:#fff; color:var(--ink); font:inherit; font-size:12px; outline:none; }
+.search-field input:focus { border-color:var(--teal); box-shadow:0 0 0 3px rgba(8,124,120,.1); }
+.search-field input::placeholder { color:#9aa9a8; }
+.search-format-note { margin:10px 0 0; color:var(--muted); font-size:9px; line-height:1.45; }
+.search-submit-button { margin-top:13px; }
+.search-status { margin-top:12px; }
+.search-status.error { color:var(--red); }
+.search-alternatives { margin-top:13px; padding-top:12px; border-top:1px solid #edf1ef; }
+.search-alternatives>strong { display:block; margin-bottom:8px; font-size:11px; }
+.search-alternative-button { display:flex; flex-direction:column; align-items:flex-start; width:100%; gap:4px; padding:11px 12px; margin-top:7px; border:1px solid #dce7e3; border-radius:10px; background:#f8fbfa; color:var(--ink); text-align:left; cursor:pointer; }
+.search-alternative-button strong { font-size:11px; }
+.search-alternative-button span { color:var(--muted); font-size:9px; overflow-wrap:anywhere; }
+.manual-result-card .primary-result { margin-top:4px; }
+.manual-result-details { margin-top:8px; }
+.manual-result-details>div { display:flex; }
+.manual-map-panel { margin-top:14px; }
+.google-guide-button { display:block; width:100%; min-height:52px; margin-top:14px; padding:11px 15px; border:0; border-radius:12px; background:#087c78; color:#fff; font-size:13px; font-weight:800; cursor:pointer; box-shadow:0 7px 16px rgba(8,124,120,.17); }
+.google-guide-button:active { background:var(--teal-dark); transform:scale(.99); }
+.google-guide-note { margin:8px 0 0; color:var(--muted); font-size:9px; line-height:1.45; }
+@media (max-width:380px) { .manual-search-fields { grid-template-columns:1fr; } }

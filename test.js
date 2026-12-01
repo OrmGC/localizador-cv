@@ -317,3 +317,52 @@ const portalFallback = chooseStreetPortalNumber(null, { number: '26', distance: 
 if (portalFallback.number !== '26' || portalFallback.isIcvPrimary || portalFallback.cartociudadNumber !== null) {
   throw new Error('CartoCiudad fallback must not be mislabeled as an alternative number');
 }
+
+
+// V41 manual search helpers.
+function parseSearchPkKm(value) {
+  const km = numberOrNull(value);
+  if (!Number.isFinite(km) || km < 0) throw new Error('Invalid PK');
+  return km;
+}
+function pointAlongLine(coords, distanceFromStart) {
+  if (!Array.isArray(coords) || coords.length < 2 || !Number.isFinite(distanceFromStart) || distanceFromStart < 0) return null;
+  let travelled = 0;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const a = coords[i], b = coords[i + 1], length = distance(a, b);
+    if (!length) continue;
+    if (travelled + length >= distanceFromStart) {
+      const ratio = Math.max(0, Math.min(1, (distanceFromStart - travelled) / length));
+      return [a[0] + (b[0] - a[0]) * ratio, a[1] + (b[1] - a[1]) * ratio];
+    }
+    travelled += length;
+  }
+  if (Math.abs(travelled - distanceFromStart) < 0.01) return coords[coords.length - 1].slice(0, 2);
+  return null;
+}
+if (Math.abs(parseSearchPkKm('12+350') - 12.35) > 1e-9) throw new Error('Manual PK parser failed for km+meters');
+if (Math.abs(parseSearchPkKm('2,75') - 2.75) > 1e-9) throw new Error('Manual PK parser failed for decimal comma');
+const manualPoint = pointAlongLine([[0, 0], [1000, 0], [1000, 1000]], 1500);
+if (!manualPoint || Math.abs(manualPoint[0] - 1000) > 0.001 || Math.abs(manualPoint[1] - 500) > 0.001) throw new Error('Manual PK chainage calculation failed');
+if (pointAlongLine([[0, 0], [100, 0]], 101) !== null) throw new Error('Manual PK should fail when beyond the path length');
+console.log(JSON.stringify({ manualPkKm: parseSearchPkKm('12+350'), chainagePoint: manualPoint }));
+
+// V41: Google Maps receives the selected coordinates as a driving destination,
+// without a fixed origin so it can use the device's current location.
+function buildGoogleMapsGuidanceUrl(result) {
+  if (!result || !Array.isArray(result.point) || result.point.length < 2) throw new Error('No destination');
+  const latitude = Number(result.point[1]);
+  const longitude = Number(result.point[0]);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) throw new Error('Invalid coordinate');
+  const url = new URL('https://www.google.com/maps/dir/');
+  url.searchParams.set('api', '1');
+  url.searchParams.set('destination', `${latitude.toFixed(7)},${longitude.toFixed(7)}`);
+  url.searchParams.set('travelmode', 'driving');
+  url.searchParams.set('dir_action', 'navigate');
+  return url.toString();
+}
+const maps = new URL(buildGoogleMapsGuidanceUrl({ point: [-0.1234567, 39.7654321] }));
+if (maps.searchParams.get('destination') !== '39.7654321,-0.1234567' || maps.searchParams.get('travelmode') !== 'driving' || maps.searchParams.has('origin')) {
+  throw new Error('Google Maps must route in driving mode from current location to the selected destination');
+}
+console.log(JSON.stringify({ googleMapsDestination: maps.searchParams.get('destination'), travelMode: maps.searchParams.get('travelmode'), origin: 'current device location' }));
