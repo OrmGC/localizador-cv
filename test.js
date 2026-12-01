@@ -138,6 +138,33 @@ function numberOrNull(value) {
   const num = Number(cleaned);
   return Number.isFinite(num) ? num : null;
 }
+
+function parseOfficialPkKm(value) {
+  if (value === undefined || value === null) return null;
+  const raw = String(value).trim().replace(/^PK\s*/i, '');
+  if (!raw) return null;
+  const plus = raw.match(/^(-?\d+)\s*\+\s*(\d{1,3})(?:[,.]\d+)?$/i);
+  if (plus) return Number(plus[1]) + Number(plus[2].padStart(3, '0')) / 1000;
+  const metres = raw.match(/^(-?\d+(?:[,.]\d+)?)\s*(?:m|metros|metres)$/i);
+  if (metres) {
+    const parsed = Number(metres[1].replace(',', '.'));
+    return Number.isFinite(parsed) ? parsed / 1000 : null;
+  }
+  const cleaned = raw.replace(/\s/g, '').replace(',', '.').replace(/[^0-9.+-]/g, '');
+  const parsed = Number(cleaned);
+  if (!Number.isFinite(parsed)) return null;
+  if (/^-?\d+$/.test(cleaned) && Math.abs(parsed) >= 1000) return parsed / 1000;
+  return parsed;
+}
+const pkFormats = [
+  ['12+350', 12.35], ['PK 12+350', 12.35], ['12.350', 12.35],
+  ['12,350', 12.35], ['12350', 12.35], ['12350 m', 12.35], ['12.8', 12.8]
+];
+for (const [raw, expected] of pkFormats) {
+  const actual = parseOfficialPkKm(raw);
+  if (Math.abs(actual - expected) > 0.000001) throw new Error(`Numero_pk parsing failed for ${raw}: ${actual}`);
+}
+
 function callejeroName(props) {
   return getProperty(props, [
     'nombre', 'name', 'nom_via', 'nom_calle', 'via', 'nombre_via', 'nom',
@@ -319,7 +346,7 @@ if (portalFallback.number !== '26' || portalFallback.isIcvPrimary || portalFallb
 }
 
 
-// V42 manual search and municipality helpers.
+// V43 manual search, road PK interpolation and path naming helpers.
 function parseSearchPkKm(value) {
   const km = numberOrNull(value);
   if (!Number.isFinite(km) || km < 0) throw new Error('Invalid PK');
@@ -367,24 +394,73 @@ if (maps.searchParams.get('destination') !== '39.7654321,-0.1234567' || maps.sea
 }
 console.log(JSON.stringify({ googleMapsDestination: maps.searchParams.get('destination'), travelMode: maps.searchParams.get('travelmode'), origin: 'current device location' }));
 
-// V42: The ICV publishes paths as Camino/Camí class in RedCarreteras,
-// not as a separate Caminos feature type. Urban roads remain excluded.
+// V43: the ICV model documents `nombre`, `clase_cas/clase_val` and `id_vial`.
 function normalizeSearchName(value) {
   return normalizeLayerText(value).replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
 }
 function isOfficialPathFeature(feature) {
   const props = feature && feature.properties ? feature.properties : {};
-  const rawClass = getProperty(props, ['clase_cas', 'clase_val', 'clase', 'clase_vial']);
-  const physicalClass = normalizeSearchName(rawClass || '');
-  const hierarchy = normalizeSearchName(getProperty(props, ['jerarquia_cas', 'jerarquia_val', 'jerarquia']) || '');
-  const isCaminoClass = /^(camino|cami)(\s+(camino|cami))?$/.test(physicalClass);
-  return isCaminoClass && !/camino vial urbano|cami vial urba/.test(hierarchy);
+  const classValues = Object.entries(props)
+    .filter(([key, value]) => /^clase(?:_|$)/i.test(String(key)) && value !== null && value !== undefined && String(value).trim())
+    .map(([, value]) => normalizeSearchName(value));
+  const isCaminoClass = classValues.some(value => /^(camino|cami)(?:\s+(?:camino|cami))?$/.test(value));
+  const hierarchyValues = Object.entries(props)
+    .filter(([key, value]) => /jerarquia/i.test(String(key)) && value !== null && value !== undefined)
+    .map(([, value]) => normalizeSearchName(value));
+  return isCaminoClass && !hierarchyValues.some(value => /camino vial urbano|cami vial urba/.test(value));
+}
+function getPathFeatureName(props) {
+  for (const alias of ['nombre','nom_actual_catvias','nom_ant_catvias','nombre_camino','nom_camino','nom_cami','name']) {
+    const value = getProperty(props, [alias]);
+    if (value !== undefined) return String(value).trim();
+  }
+  return '';
 }
 if (!isOfficialPathFeature({ properties: { clase_cas: 'Camino' } })) throw new Error('ICV Camino classification not recognized');
 if (!isOfficialPathFeature({ properties: { clase_val: 'Camí' } })) throw new Error('ICV Camí classification not recognized');
 if (!isOfficialPathFeature({ properties: { clase_cas: 'Camino / Camí' } })) throw new Error('Bilingual Camino/Camí classification not recognized');
+if (!isOfficialPathFeature({ properties: { clase_cas: 'Urbano', clase_val: 'Camí' } })) throw new Error('A valid Camino/Camí field must not be hidden by the other language field');
 if (isOfficialPathFeature({ properties: { clase_cas: 'Urbano' } })) throw new Error('Urban streets must not be classified as paths');
-if (isOfficialPathFeature({ properties: { clase_cas: 'Camino', jerarquia_cas: 'Camino-Vial urbano' } })) throw new Error('Urban path/way hierarchy must be excluded from independent paths');
+if (isOfficialPathFeature({ properties: { clase_cas: 'Camino', jerarquia_cas: 'Camino-Vial urbano' } })) throw new Error('Urban path/way hierarchy must be excluded');
+if (getPathFeatureName({ nombre: 'Camí del Pla', nom_actual_catvias: 'Otra denominación' }) !== 'Camí del Pla') throw new Error('Generic ICV `nombre` field must be preferred for path names');
+
+function getPkPointMarkers(pkFeatures, idVial) {
+  return (pkFeatures || []).map(feature => {
+    const props = feature.properties || {};
+    const id = normVialId(getProperty(props, ['id_vial','ID_VIAL','idvial']));
+    if (idVial && id !== idVial) return null;
+    const xy = pointFromFeature(feature);
+    const km = parseOfficialPkKm(getProperty(props, ['Numero_pk','numero_pk','numero','pk']));
+    if (!xy || km === null) return null;
+    return { feature, props, xy, km };
+  }).filter(Boolean);
+}
+function interpolateBetweenOfficialPkPoints(markers, targetKm) {
+  const ordered = [...markers].sort((a,b) => a.km-b.km);
+  const exact = ordered.filter(marker => Math.abs(marker.km-targetKm)<=0.0005);
+  if (exact.length) return exact.map(marker => ({xy:marker.xy,method:'Hito kilométrico oficial'}));
+  const pairs=[];
+  for (let i=0;i<ordered.length-1;i++) {
+    const a=ordered[i],b=ordered[i+1];
+    if (a.km<=targetKm && targetKm<=b.km && b.km-a.km>0.000001) pairs.push({a,b,span:b.km-a.km});
+  }
+  pairs.sort((a,b)=>a.span-b.span);
+  return pairs.slice(0,4).map(({a,b})=>{
+    const ratio=(targetKm-a.km)/(b.km-a.km);
+    return {xy:[a.xy[0]+(b.xy[0]-a.xy[0])*ratio,a.xy[1]+(b.xy[1]-a.xy[1])*ratio],method:'fallback between official consecutive markers'};
+  });
+}
+const roadMarkerFeatures = [
+  {type:'Feature',properties:{id_vial:'123.0',Numero_pk:'10+000'},geometry:{type:'Point',coordinates:[500000,4300000]}},
+  {type:'Feature',properties:{id_vial:'123',Numero_pk:'12+000'},geometry:{type:'Point',coordinates:[502000,4300000]}},
+  {type:'Feature',properties:{id_vial:'999',Numero_pk:'12+000'},geometry:{type:'Point',coordinates:[900000,4300000]}}
+];
+const targetMarkers = getPkPointMarkers(roadMarkerFeatures,'123');
+const interpolatedFallback = interpolateBetweenOfficialPkPoints(targetMarkers,11);
+if (interpolatedFallback.length !== 1 || Math.abs(interpolatedFallback[0].xy[0]-501000)>0.01 || Math.abs(interpolatedFallback[0].xy[1]-4300000)>0.01) {
+  throw new Error('Road PK fallback must interpolate between official consecutive ICV marker points for the same id_vial');
+}
+if (getPkPointMarkers(roadMarkerFeatures,'123').some(marker => marker.props.id_vial === '999')) throw new Error('Road PK marker selection must keep the same id_vial');
 
 function escapeXmlText(value) {
   return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
@@ -420,6 +496,7 @@ if (!likeV2.includes('fes:ValueReference>Carretera') || !likeV2.includes('fes:Li
 if (!likeV11.includes('ogc:PropertyName>nombre')) throw new Error('WFS 1.1 OGC PropertyIsLike filter invalid');
 if (!combinedV2.includes('<fes:And>') || !combinedV2.includes('clase_cas')) throw new Error('WFS combined name+class filter invalid');
 console.log(JSON.stringify({
+  officialPkStringFormats: pkFormats.map(([raw]) => raw),
   officialPathClasses: ['Camino', 'Camí', 'Camino / Camí'],
   excludedClasses: ['Urbano', 'Camino-Vial urbano'],
   wfsFilterVersions: ['2.0.0 FES', '1.1.0 OGC'],
