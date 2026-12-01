@@ -275,3 +275,45 @@ console.log(JSON.stringify({interpolatedPk:interp.km,portalNumber:portal.number,
 function streetNamesCompatible(a,b){const norm=v=>String(v||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/\b(calle|carrer|avenida|avinguda|avda|av\.?|paseo|passeig|plaza|placa|ronda|travesia|travessia|callejon|camino|carretera|ctra|c\.?|cl\.?|pza)\b/g,' ').replace(/\b(de|del|la|las|los|el|d|l)\b/g,' ').replace(/[^a-z0-9]+/g,' ').trim().replace(/\s+/g,' ');const x=norm(a),y=norm(b);if(!x||!y)return false;if(x===y||x.includes(y)||y.includes(x))return true;const aa=new Set(x.split(' ').filter(z=>z.length>1)),bb=new Set(y.split(' ').filter(z=>z.length>1));return [...aa].filter(z=>bb.has(z)).length/Math.max(aa.size,bb.size)>=.67;}
 if(!streetNamesCompatible('Avenida de las Cortes Valencianas','Avda Cortes Valencianas')) throw new Error('street alias comparison failed');
 if(streetNamesCompatible('Calle Mayor','Calle San Juan')) throw new Error('different streets must not match');
+
+
+// V40: OSM must not feed urban roads/streets into the Camino enrichment.
+function isEligibleOsmPathWay(way) {
+  const tags = way && way.tags ? way.tags : {};
+  const highway = String(tags.highway || '').toLowerCase();
+  if (!['track', 'path', 'bridleway', 'footway', 'cycleway'].includes(highway)) return false;
+  if (highway === 'footway' && ['sidewalk', 'crossing'].includes(String(tags.footway || '').toLowerCase())) return false;
+  if (highway === 'cycleway' && ['lane', 'opposite_lane', 'shared_lane'].includes(String(tags.cycleway || '').toLowerCase())) return false;
+  return true;
+}
+for (const highway of ['residential', 'unclassified', 'service', 'living_street', 'primary', 'secondary']) {
+  if (isEligibleOsmPathWay({ tags: { highway } })) throw new Error(`OSM street/road class must be excluded: ${highway}`);
+}
+for (const highway of ['track', 'path', 'bridleway', 'footway', 'cycleway']) {
+  if (!isEligibleOsmPathWay({ tags: { highway } })) throw new Error(`OSM path class should be accepted: ${highway}`);
+}
+if (isEligibleOsmPathWay({ tags: { highway: 'footway', footway: 'sidewalk' } })) throw new Error('OSM sidewalks must be excluded');
+if (isEligibleOsmPathWay({ tags: { highway: 'cycleway', cycleway: 'lane' } })) throw new Error('OSM painted cycle lanes must be excluded');
+
+// V40: same pure portal-source selection rule used by runLookup() in app.js.
+function chooseStreetPortalNumber(icvNumber, cartociudadPortal) {
+  const hasIcvNumber = icvNumber !== null && icvNumber !== undefined && String(icvNumber).trim() !== '';
+  const hasCartoNumber = cartociudadPortal && cartociudadPortal.number !== null
+    && cartociudadPortal.number !== undefined && String(cartociudadPortal.number).trim() !== '';
+  if (hasIcvNumber) {
+    return { number: icvNumber, source: 'Institut Cartogràfic Valencià · Callejero.Portales (id_vial exacto)',
+      isIcvPrimary: true, cartociudadNumber: hasCartoNumber ? cartociudadPortal.number : null,
+      cartociudadDistance: hasCartoNumber && Number.isFinite(cartociudadPortal.distance) ? cartociudadPortal.distance : null };
+  }
+  if (hasCartoNumber) return { number: cartociudadPortal.number,
+    source: 'CartoCiudad · alternativa al no disponer ICV de un portal asociado', isIcvPrimary: false,
+    cartociudadNumber: null, cartociudadDistance: null };
+  return { number: null, source: null, isIcvPrimary: false, cartociudadNumber: null, cartociudadDistance: null };
+}
+const portalPriority = chooseStreetPortalNumber('24 A', { number: '26', distance: 18.5 });
+if (portalPriority.number !== '24 A' || !portalPriority.isIcvPrimary || portalPriority.cartociudadNumber !== '26'
+  || portalPriority.cartociudadDistance !== 18.5) throw new Error('ICV number must remain primary when present');
+const portalFallback = chooseStreetPortalNumber(null, { number: '26', distance: 18.5 });
+if (portalFallback.number !== '26' || portalFallback.isIcvPrimary || portalFallback.cartociudadNumber !== null) {
+  throw new Error('CartoCiudad fallback must not be mislabeled as an alternative number');
+}

@@ -955,29 +955,131 @@ function reconstructPathCandidates(features,userPoint) {
   return result.sort((a,b)=>a.projection.distance-b.projection.distance);
 }
 
-// Independent OSM enrichment; deliberately excluded from intersection/classification logic.
-async function queryOsmPath(position) {
- const lat=position.coords.latitude,lon=position.coords.longitude;
- const q=`[out:json][timeout:18];way(around:100,${lat},${lon})["highway"~"^(track|path|unclassified|residential|service|living_street|footway|bridleway|cycleway)$"];out body geom;`;
- const endpoints=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter']; const errors=[];
- for(const endpoint of endpoints) try {
-  const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body:'data='+encodeURIComponent(q)});
-  if(!res.ok) throw new Error(`HTTP ${res.status}`); const data=await res.json();
-  const ways=(data.elements||[]).filter(e=>e.type==='way'&&e.geometry&&e.geometry.length>1); const user=lonLatToUtm30(lon,lat);
-  const near=ways.map(w=>({way:w,line:w.geometry.map(pt=>lonLatToUtm30(pt.lon,pt.lat)),tags:w.tags||{}})).map(x=>({...x,projection:nearestPath(user,[x.line])})).filter(x=>x.projection).sort((a,b)=>a.projection.distance-b.projection.distance);
-  if(!near.length)return {status:'not-found',error:'No se encontraron caminos OSM próximos.'};
-  const best=near[0],tag=best.tags,identity=tag.name?`name:${tag.name}`:(tag.ref?`ref:${tag.ref}`:`way:${best.way.id}`);
-  const group=ways.filter(w=>{const t=w.tags||{},k=t.name?`name:${t.name}`:(t.ref?`ref:${t.ref}`:`way:${w.id}`);return k===identity;});
-  const connected=[best.way],seen=new Set([best.way.id]); let changed=true;
-  while(changed){changed=false;for(const w of group){if(seen.has(w.id)||!w.nodes||w.nodes.length<2)continue;const ends=[w.nodes[0],w.nodes[w.nodes.length-1]];const joins=connected.some(c=>c.nodes&&c.nodes.length>1&&ends.some(n=>n===c.nodes[0]||n===c.nodes[c.nodes.length-1]));if(joins){connected.push(w);seen.add(w.id);changed=true;}}}
-  const lines=connected.map(w=>w.geometry.map(pt=>lonLatToUtm30(pt.lon,pt.lat))); const merged=mergeConnectedLines(lines,2); const projection=nearestPath(user,merged);
-  if(!projection)return {status:'not-found',error:'No se pudo reconstruir la geometría OSM.'};
-  const line=merged[projection.pathIndex],a=line[0],b=line[line.length-1];
-  return {status:'found',source:'OpenStreetMap',name:tag.name||tag.ref||'Camino sin nombre en OpenStreetMap',named:Boolean(tag.name||tag.ref),osmId:best.way.id,identity,segmentCount:connected.length,startCoordinates:utm30ToLonLat(a[0],a[1]),endCoordinates:utm30ToLonLat(b[0],b[1]),distanceFromStart:projection.along,totalLength:projection.total,snapDistance:projection.distance,geometryComplete:connected.length===group.length,directionNote:'OSM no establece necesariamente un sentido oficial; el inicio corresponde al extremo de la geometría reconstruida.'};
- } catch(e){errors.push(e.message);}
- return {status:'unavailable',error:errors.join(' · ')||'OpenStreetMap no disponible.'};
+// OpenStreetMap is supplementary only after GVA/ICV has classified the place as a camino.
+// Urban streets and generic service/unclassified roads are deliberately excluded.
+function isEligibleOsmPathWay(way) {
+  const tags = way && way.tags ? way.tags : {};
+  const highway = String(tags.highway || '').toLowerCase();
+  if (!['track', 'path', 'bridleway', 'footway', 'cycleway'].includes(highway)) return false;
+  // A mapped sidewalk/crossing or a painted cycle lane is not an independent camino.
+  if (highway === 'footway' && ['sidewalk', 'crossing'].includes(String(tags.footway || '').toLowerCase())) return false;
+  if (highway === 'cycleway' && ['lane', 'opposite_lane', 'shared_lane'].includes(String(tags.cycleway || '').toLowerCase())) return false;
+  return true;
 }
 
+async function queryOsmPath(position) {
+  const lat = Number(position.coords.latitude);
+  const lon = Number(position.coords.longitude);
+  const accuracy = Number(position.coords.accuracy) || 5;
+  // Be conservative: accuracy contributes to the snap limit, but the limit is capped.
+  const snapLimit = Math.max(10, Math.min(25, accuracy + 5));
+  const searchRadius = Math.ceil(snapLimit + 15);
+  const q = `[out:json][timeout:18];way(around:${searchRadius},${lat},${lon})["highway"~"^(track|path|bridleway|footway|cycleway)$"];out body geom;`;
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter'
+  ];
+  const errors = [];
+
+  for (const endpoint of endpoints) {
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body: `data=${encodeURIComponent(q)}`,
+        cache: 'no-store'
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      const ways = (data.elements || []).filter(way =>
+        way.type === 'way' && way.geometry && way.geometry.length > 1 && isEligibleOsmPathWay(way)
+      );
+      if (!ways.length) {
+        return { status: 'not-found', error: 'OSM no ha devuelto caminos peatonales o rurales compatibles en el entorno.' };
+      }
+
+      const user = lonLatToUtm30(lon, lat);
+      const candidates = ways.map(way => {
+        const line = way.geometry.map(point => lonLatToUtm30(point.lon, point.lat));
+        return { way, line, tags: way.tags || {}, projection: nearestPath(user, [line]) };
+      }).filter(candidate => candidate.projection)
+        .sort((a, b) => a.projection.distance - b.projection.distance);
+
+      if (!candidates.length) {
+        return { status: 'not-found', error: 'No se ha podido proyectar la geometría de los caminos OSM.' };
+      }
+      const best = candidates[0];
+      if (best.projection.distance > snapLimit) {
+        return {
+          status: 'not-found',
+          error: `El camino OSM más próximo está a ${best.projection.distance.toFixed(1)} m; supera el umbral de contraste de ${snapLimit.toFixed(1)} m.`,
+          nearestDistance: best.projection.distance,
+          snapLimit
+        };
+      }
+
+      const tag = best.tags;
+      const identity = tag.name ? `name:${tag.name}` : (tag.ref ? `ref:${tag.ref}` : `way:${best.way.id}`);
+      const group = ways.filter(way => {
+        const tags = way.tags || {};
+        const key = tags.name ? `name:${tags.name}` : (tags.ref ? `ref:${tags.ref}` : `way:${way.id}`);
+        return key === identity;
+      });
+      const connected = [best.way];
+      const seen = new Set([best.way.id]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const way of group) {
+          if (seen.has(way.id) || !way.nodes || way.nodes.length < 2) continue;
+          const ends = [way.nodes[0], way.nodes[way.nodes.length - 1]];
+          const joins = connected.some(current => current.nodes && current.nodes.length > 1
+            && ends.some(node => node === current.nodes[0] || node === current.nodes[current.nodes.length - 1]));
+          if (joins) {
+            connected.push(way);
+            seen.add(way.id);
+            changed = true;
+          }
+        }
+      }
+
+      const lines = connected.map(way => way.geometry.map(point => lonLatToUtm30(point.lon, point.lat)));
+      const merged = mergeConnectedLines(lines, 2);
+      const projection = nearestPath(user, merged);
+      if (!projection) return { status: 'not-found', error: 'No se pudo reconstruir la geometría OSM.' };
+      if (projection.distance > snapLimit) {
+        return {
+          status: 'not-found',
+          error: `La geometría OSM reconstruida queda a ${projection.distance.toFixed(1)} m; supera el umbral de ${snapLimit.toFixed(1)} m.`,
+          nearestDistance: projection.distance,
+          snapLimit
+        };
+      }
+
+      const line = merged[projection.pathIndex];
+      const start = line[0];
+      const finish = line[line.length - 1];
+      return {
+        status: 'found', source: 'OpenStreetMap',
+        name: tag.name || tag.ref || 'Camino sin nombre en OpenStreetMap',
+        named: Boolean(tag.name || tag.ref), osmId: best.way.id, identity,
+        segmentCount: connected.length,
+        startCoordinates: utm30ToLonLat(start[0], start[1]),
+        endCoordinates: utm30ToLonLat(finish[0], finish[1]),
+        distanceFromStart: projection.along,
+        totalLength: projection.total,
+        snapDistance: projection.distance,
+        snapLimit,
+        geometryComplete: connected.length === group.length,
+        highwayType: String(tag.highway || ''),
+        directionNote: 'OSM no establece necesariamente un sentido oficial; el inicio corresponde al extremo de la geometría reconstruida.'
+      };
+    } catch (error) {
+      errors.push(error.message);
+    }
+  }
+  return { status: 'unavailable', error: errors.join(' · ') || 'OpenStreetMap no disponible.' };
+}
 async function queryCatalogPaths(bbox, userPoint) {
   const layer=await discoverPathsLayer();
   const nearby=await fetchWfs(layer.name,bbox,3000);
@@ -2514,6 +2616,31 @@ function cadastralLines(info) {
 }
 
 
+function chooseStreetPortalNumber(icvNumber, cartociudadPortal) {
+  const hasIcvNumber = icvNumber !== null && icvNumber !== undefined && String(icvNumber).trim() !== '';
+  const hasCartoNumber = cartociudadPortal && cartociudadPortal.number !== null
+    && cartociudadPortal.number !== undefined && String(cartociudadPortal.number).trim() !== '';
+  if (hasIcvNumber) {
+    return {
+      number: icvNumber,
+      source: 'Institut Cartogràfic Valencià · Callejero.Portales (id_vial exacto)',
+      isIcvPrimary: true,
+      cartociudadNumber: hasCartoNumber ? cartociudadPortal.number : null,
+      cartociudadDistance: hasCartoNumber && Number.isFinite(cartociudadPortal.distance) ? cartociudadPortal.distance : null
+    };
+  }
+  if (hasCartoNumber) {
+    return {
+      number: cartociudadPortal.number,
+      source: 'CartoCiudad · alternativa al no disponer ICV de un portal asociado',
+      isIcvPrimary: false,
+      cartociudadNumber: null,
+      cartociudadDistance: null
+    };
+  }
+  return { number: null, source: null, isIcvPrimary: false, cartociudadNumber: null, cartociudadDistance: null };
+}
+
 async function runLookup(position, strictAccuracy) {
   const requestId = ++state.lookupRequestId;
   state.currentPosition = position;
@@ -2535,19 +2662,54 @@ async function runLookup(position, strictAccuracy) {
         const portal = await queryCartoCiudadPortal(position.coords.longitude, position.coords.latitude, match.streetName, position.coords.accuracy);
         if (requestId !== state.lookupRequestId) return;
         if (portal && portal.rejected) {
-          initialMatch = { ...match, portalSource: portal.rejected, portalDiagnosticDistance: portal.distance, portalCandidateStreet: portal.candidateStreet || '' };
+          initialMatch = {
+            ...match,
+            portalSource: match.number ? (match.streetSource || 'ICV · Callejero.Portales') : portal.rejected,
+            cartociudadStatus: portal.rejected,
+            portalDiagnosticDistance: portal.distance,
+            portalCandidateStreet: portal.candidateStreet || ''
+          };
         } else if (portal) {
           const cadastreCheck = await checkCatastroAddress(portal);
           if (requestId !== state.lookupRequestId) return;
-          initialMatch = { ...match, number: portal.number, streetName: match.streetName || portal.streetName,
-            municipality: match.municipality || portal.municipality, postalCode: match.postalCode || portal.postalCode,
-            portalDistance: portal.distance, portalSource: portal.source, portalReference: portal.reference,
-            catastroAddressCheck: cadastreCheck };
+          const selectedPortal = chooseStreetPortalNumber(match.number, portal);
+          initialMatch = {
+            ...match,
+            // ICV owns the primary number when it has a portal tied by exact id_vial.
+            // CartoCiudad is a fallback only; otherwise it is retained as a comparison.
+            number: selectedPortal.number,
+            numberSource: selectedPortal.source,
+            streetName: match.streetName || portal.streetName,
+            municipality: match.municipality || portal.municipality,
+            postalCode: match.postalCode || portal.postalCode,
+            portalDistance: selectedPortal.isIcvPrimary ? match.portalDistance : portal.distance,
+            portalSource: selectedPortal.isIcvPrimary
+              ? (match.streetSource || 'ICV · Callejero.Portales (id_vial exacto)')
+              : portal.source,
+            cartociudadNumber: selectedPortal.cartociudadNumber,
+            cartociudadDistance: selectedPortal.cartociudadDistance,
+            cartociudadSource: portal.source,
+            portalReference: portal.reference,
+            cartociudadAddressCheck: cadastreCheck,
+            catastroAddressCheck: cadastreCheck
+          };
         } else {
-          initialMatch = { ...match, portalSource: 'CartoCiudad no devolvió un portal para estas coordenadas.' };
+          initialMatch = {
+            ...match,
+            portalSource: match.number
+              ? (match.streetSource || 'ICV · Callejero.Portales')
+              : 'CartoCiudad no devolvió un portal para estas coordenadas.',
+            cartociudadStatus: 'CartoCiudad no devolvió un portal para estas coordenadas.'
+          };
         }
       } catch (portalError) {
-        initialMatch = { ...match, portalSource: `CartoCiudad no disponible: ${portalError.message}` };
+        initialMatch = {
+          ...match,
+          portalSource: match.number
+            ? (match.streetSource || 'ICV · Callejero.Portales')
+            : `CartoCiudad no disponible: ${portalError.message}`,
+          cartociudadStatus: `CartoCiudad no disponible: ${portalError.message}`
+        };
       }
       // La información catastral se consulta y se muestra exclusivamente cuando
       // el clasificador oficial ha determinado que el resultado es una calle.
@@ -2802,6 +2964,14 @@ async function lookupLocation(position, strictAccuracy) {
         layerTitle: 'Catálogo del Sistema Viario · tramo auxiliar/camino de servicio',
         name: pathName ? String(pathName) : 'Camino de servicio sin nombre publicado',
         distance: catalogPath.projection.distance,
+        startCoordinates: Array.isArray(catalogPath.projection.path) && catalogPath.projection.path.length
+          ? utm30ToLonLat(catalogPath.projection.path[0][0], catalogPath.projection.path[0][1]) : null,
+        endCoordinates: Array.isArray(catalogPath.projection.path) && catalogPath.projection.path.length
+          ? utm30ToLonLat(catalogPath.projection.path[catalogPath.projection.path.length - 1][0], catalogPath.projection.path[catalogPath.projection.path.length - 1][1]) : null,
+        distanceFromStart: catalogPath.projection.along,
+        totalLength: catalogPath.projection.total,
+        segmentCount: 1,
+        continuity: 'Tramo auxiliar/camino de servicio identificado en el Catálogo del Sistema Viario; no se ha reconstruido una red completa por id_vial.',
         attributes: extractViarioAttributes(props, 'path')
       },
       viarioAttributes: extractViarioAttributes(props, 'path'),
@@ -2820,34 +2990,82 @@ async function lookupLocation(position, strictAccuracy) {
 
 function metres(value) { return Number.isFinite(value) ? `${value.toFixed(1)} m` : 'No disponible'; }
 
+function isMeaningfulPathName(value) {
+  return value !== null && value !== undefined && String(value).trim() !== ''
+    && !/sin nombre|sin denominaci|camino del catalogo/i.test(String(value));
+}
+
+function pathDisplayedName(pathInfo, fallbackName = '') {
+  const gvaName = fallbackName || (pathInfo && pathInfo.name) || '';
+  if (isMeaningfulPathName(gvaName)) return gvaName;
+  const osm = pathInfo && pathInfo.osm;
+  if (osm && osm.status === 'found' && osm.named && osm.name) return osm.name;
+  return gvaName || 'Camino sin nombre publicado';
+}
+
+function pathStatusText(pathInfo) {
+  const info = pathInfo || {};
+  if (info.status !== 'found') return info.error || 'Consulta no disponible';
+  return info.osm && info.osm.status === 'found'
+    ? 'Camino clasificado por GVA/ICV; OSM aporta geometría complementaria dentro del umbral de proximidad.'
+    : 'Camino localizado por GVA/ICV; no se ha podido añadir un contraste OSM válido.';
+}
+
+function pathOsmComparisonStatus(pathInfo) {
+  const info = pathInfo || {};
+  const osm = info.osm || {};
+  const gvaName = String(info.name || '').trim();
+  const osmName = String(osm.name || '').trim();
+  if (osm.status !== 'found') return osm.error || 'OSM no disponible';
+  if (!osm.named) return 'OSM sin nombre; solo aporta geometría complementaria. GVA conserva la denominación principal.';
+  if (!isMeaningfulPathName(gvaName)) return 'OSM aporta nombre y geometría complementarios; GVA sigue siendo la fuente de clasificación.';
+  if (normalizeStreetForCompare(gvaName) === normalizeStreetForCompare(osmName)) return 'GVA e OSM coinciden en la denominación.';
+  return `Los nombres difieren (GVA: ${gvaName}; OSM: ${osmName}). Se conserva el nombre GVA.`;
+}
+
 function displayPathInfo(pathInfo, position, matchType) {
   $('pathResult').hidden = matchType !== 'path';
   if (matchType !== 'path') return;
+
   const info = pathInfo || { status: 'unavailable', layerTitle: 'Caminos', error: 'Sin datos de consulta.' };
+  const osm = info.osm || {};
+  const formatCoordinates = coordinates => Array.isArray(coordinates)
+    && Number.isFinite(Number(coordinates[0])) && Number.isFinite(Number(coordinates[1]))
+    ? `${Number(coordinates[1]).toFixed(7)}, ${Number(coordinates[0]).toFixed(7)}`
+    : 'No disponible';
   $('pathLayerName').textContent = info.layerTitle || info.layerName || 'Caminos';
   $('pathContinuity').textContent = info.continuity || 'GVA: continuidad no verificada';
-  $('pathCoordinates').textContent = `${position.coords.latitude.toFixed(7)}, ${position.coords.longitude.toFixed(7)}`;
-  const osm=info.osm||{};
-  const fmt=c=>Array.isArray(c)?`${c[1].toFixed(7)}, ${c[0].toFixed(7)}`:'No disponible';
-  $('pathOsmName').textContent=osm.status==='found'?osm.name:'No identificado';
-  $('pathOsmId').textContent=osm.status==='found'?`way/${osm.osmId}`:'No disponible';
-  $('pathOsmStart').textContent=fmt(osm.startCoordinates);
-  $('pathOsmDistance').textContent=Number.isFinite(osm.distanceFromStart)?metres(osm.distanceFromStart):'No disponible';
-  $('pathOsmSegments').textContent=osm.status==='found'?String(osm.segmentCount):'No disponible';
-  const gva=String(info.name||'').trim().toLowerCase(), oname=String(osm.name||'').trim().toLowerCase();
-  $('pathOsmStatus').textContent=osm.status!=='found'?(osm.error||'OSM no disponible'):(!osm.named?'OSM sin nombre; geometría complementaria':(!gva||gva.includes('sin nombre')?'OSM aporta nombre y geometría':(gva===oname?'GVA y OSM coinciden':'Los nombres difieren; revisar fuentes')));
+  $('pathCoordinates').textContent = position && position.coords
+    ? `${position.coords.latitude.toFixed(7)}, ${position.coords.longitude.toFixed(7)}` : 'No disponible';
+  $('pathStartCoordinates').textContent = formatCoordinates(info.startCoordinates);
+  $('pathDistanceFromStart').textContent = Number.isFinite(info.distanceFromStart)
+    ? metres(info.distanceFromStart) : 'No disponible';
+  $('pathTotalLength').textContent = Number.isFinite(info.totalLength)
+    ? metres(info.totalLength) : 'No disponible';
+  $('pathSegmentCount').textContent = Number.isFinite(Number(info.segmentCount))
+    ? String(info.segmentCount) : 'No disponible';
+
+  $('pathOsmName').textContent = osm.status === 'found' ? osm.name : 'No identificado';
+  $('pathOsmId').textContent = osm.status === 'found' ? `way/${osm.osmId}` : 'No disponible';
+  $('pathOsmStart').textContent = formatCoordinates(osm.startCoordinates);
+  $('pathOsmEnd').textContent = formatCoordinates(osm.endCoordinates);
+  $('pathOsmDistance').textContent = Number.isFinite(osm.distanceFromStart) ? metres(osm.distanceFromStart) : 'No disponible';
+  $('pathOsmLength').textContent = Number.isFinite(osm.totalLength) ? metres(osm.totalLength) : 'No disponible';
+  $('pathOsmSnapDistance').textContent = Number.isFinite(osm.snapDistance) ? metres(osm.snapDistance) : 'No disponible';
+  $('pathOsmSegments').textContent = osm.status === 'found' ? String(osm.segmentCount) : 'No disponible';
+
+  $('pathOsmStatus').textContent = pathOsmComparisonStatus(info);
 
   $('pathResult').classList.toggle('path-found', info.status === 'found');
   $('pathResult').classList.toggle('path-unavailable', info.status === 'unavailable');
   if (info.status === 'found') {
-    $('pathName').textContent = (info.name && !/sin nombre|sin denominaci/i.test(info.name)) ? info.name : (osm.status === 'found' && osm.named ? osm.name : (info.name || 'Camino del catálogo'));
-    $('pathStatus').textContent = osm.status === 'found' ? 'Camino localizado en GVA y contrastado con OpenStreetMap.' : 'Camino localizado en GVA; contraste OSM no disponible.';
+    $('pathName').textContent = pathDisplayedName(info);
+    $('pathStatus').textContent = pathStatusText(info);
   } else {
     $('pathName').textContent = 'No se ha podido identificar el camino';
-    $('pathStatus').textContent = info.error || 'Consulta no disponible';
+    $('pathStatus').textContent = pathStatusText(info);
   }
 }
-
 function setStreetCadastreStatus(message, status = 'loading') {
   const card = $('streetCadastreCard');
   const label = $('streetCadastreStatus');
@@ -2964,17 +3182,25 @@ function displayMatch(match) {
     $('roadCodeRow').hidden = true;
     $('streetName').textContent = match.streetName;
     $('streetNumber').textContent = match.number || 'No se ha identificado un portal coincidente';
-    $('streetMethod').textContent = match.number ? `${match.portalSource || 'CartoCiudad'} · contraste ${match.catastroAddressCheck ? match.catastroAddressCheck.status : 'no disponible'}` : (match.portalSource || 'CartoCiudad · sin portal coincidente');
+    const numberSource = match.numberSource || match.portalSource || 'Fuente no disponible';
+    const portalDistanceText = Number.isFinite(match.portalDistance)
+      ? ` Distancia entre GPS y portal: ${match.portalDistance.toFixed(1)} m.` : '';
+    const cartoComparisonText = match.cartociudadNumber && match.number && match.cartociudadNumber !== match.number
+      ? ` CartoCiudad ofrece como referencia secundaria el número ${match.cartociudadNumber} a ${Number(match.cartociudadDistance).toFixed(1)} m; no sustituye al número principal del ICV.`
+      : '';
+    $('streetMethod').textContent = match.number
+      ? `${numberSource} · contraste del candidato CartoCiudad/Catastro ${match.catastroAddressCheck ? match.catastroAddressCheck.status : 'no disponible'}`
+      : (match.portalSource || 'Sin portal coincidente');
     const addressNote = match.number
-      ? `Portal más cercano de la misma calle: ${match.number}. Distancia entre GPS y portal: ${Number(match.portalDistance || 0).toFixed(1)} m. Fuente: ${match.portalSource || 'CartoCiudad'}. ${match.catastroAddressCheck ? match.catastroAddressCheck.note : 'Sin contraste catastral disponible.'}`
-      : `No se ha encontrado un portal de CartoCiudad que coincida con esta calle dentro del umbral de distancia. ${match.portalSource || ''}`;
+      ? `Número de portal: ${match.number}. Fuente del número: ${numberSource}.${portalDistanceText}${cartoComparisonText} ${match.catastroAddressCheck ? match.catastroAddressCheck.note : 'Sin contraste catastral disponible.'}`
+      : `No se ha encontrado un portal válido que coincida con esta calle. ${match.portalSource || ''}`;
     renderViarioDetails('streetViarioDetails', match, match.viarioAttributes && match.viarioAttributes.vialType ? match.viarioAttributes.vialType : 'Calle urbana');
     $('resultNote').textContent = match.catalogUrbanFallback
       ? `El Catálogo del Sistema Viario confirma una vía urbana. ${addressNote}`
       : addressNote;
   } else if (match.type === 'path') {
     $('roadCodeRow').hidden = true;
-    $('pathName').textContent = match.pathName || (match.pathInfo && match.pathInfo.name) || 'Camino sin nombre publicado';
+    $('pathName').textContent = pathDisplayedName(match.pathInfo || {}, match.pathName);
     renderViarioDetails('pathViarioDetails', { ...match, viarioAttributes: match.viarioAttributes || (match.pathInfo && match.pathInfo.attributes) || {} }, 'Camino');
     $('resultNote').textContent = `Camino identificado en ${match.pathSource || 'la cartografía oficial'}.`;
   } else {
@@ -3012,6 +3238,33 @@ function viarioTextLines(match) {
   return rows.map(([label, value]) => `${label}: ${value}`);
 }
 
+
+function pathOsmTextLines(pathInfo) {
+  const info = pathInfo || {};
+  const osm = info.osm || {};
+  if (osm.status !== 'found') {
+    return [
+      `Estado OSM: ${osm.error || 'No se ha obtenido un contraste OSM.'}`,
+      `Contraste entre fuentes: ${pathOsmComparisonStatus(info)}`
+    ];
+  }
+  const coordinate = value => Array.isArray(value)
+    ? `${Number(value[1]).toFixed(7)}, ${Number(value[0]).toFixed(7)}` : 'No disponible';
+  return [
+    `Nombre / referencia OSM: ${osm.name || 'Sin nombre'}`,
+    `Identificador OSM: way/${osm.osmId || 'No disponible'}`,
+    `Tipo OSM: ${osm.highwayType || 'No disponible'}`,
+    `Inicio del trazado OSM: ${coordinate(osm.startCoordinates)}`,
+    `Final del trazado OSM: ${coordinate(osm.endCoordinates)}`,
+    `Distancia acumulada desde el inicio OSM hasta la posición: ${Number.isFinite(osm.distanceFromStart) ? metres(osm.distanceFromStart) : 'No disponible'}`,
+    `Longitud del trazado OSM conectado: ${Number.isFinite(osm.totalLength) ? metres(osm.totalLength) : 'No disponible'}`,
+    `Distancia GPS-eje OSM: ${Number.isFinite(osm.snapDistance) ? metres(osm.snapDistance) : 'No disponible'}`,
+    `Tramos OSM conectados: ${Number.isFinite(Number(osm.segmentCount)) ? osm.segmentCount : 'No disponible'}`,
+    `Contraste entre fuentes: ${pathOsmComparisonStatus(info)}`,
+    `Nota geométrica OSM: ${osm.directionNote || 'El extremo inicial es geométrico, no necesariamente oficial.'}`,
+    'Atribución: © OpenStreetMap contributors · Datos bajo licencia ODbL'
+  ];
+}
 function resultAsText() {
   const p = state.currentPosition;
   if (!p) return '';
@@ -3023,11 +3276,11 @@ function resultAsText() {
     const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (calculado por interpolación)` : 'No calculable con los hitos disponibles';
     details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}`;
   } else if (match.type === 'street') {
-    details = `\nCalle: ${match.streetName}\nNúmero de portal: ${match.number || 'No identificado'}\nDirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}\nFuente de dirección: ${match.portalSource || match.streetSource || 'CartoCiudad + GVA/ICV'}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
+    details = `\nCalle: ${match.streetName}\nNúmero de portal: ${match.number || 'No identificado'}\nDirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}\nFuente del número de portal: ${match.numberSource || match.portalSource || match.streetSource || 'No disponible'}${match.cartociudadNumber ? `\nNúmero CartoCiudad para contraste: ${match.cartociudadNumber} (${Number(match.cartociudadDistance).toFixed(1)} m)` : ''}${match.catastroAddressCheck ? `\nContraste del candidato CartoCiudad con Catastro: ${match.catastroAddressCheck.note}` : ''}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
   } else if (match.type === 'path') {
     const pi = match.pathInfo || {};
     const start = Array.isArray(pi.startCoordinates) ? `${pi.startCoordinates[1].toFixed(7)}, ${pi.startCoordinates[0].toFixed(7)}` : 'No disponible';
-    details = `\nCamino: ${match.pathName || pi.name || 'Sin nombre publicado'}\nUbicación actual: ${match.position ? `${match.position.coords.latitude.toFixed(7)}, ${match.position.coords.longitude.toFixed(7)}` : 'No disponible'}\nInicio cartográfico: ${start}\nDistancia desde tu posición hasta el inicio: ${Number.isFinite(pi.distanceFromStart) ? metres(pi.distanceFromStart) : 'No disponible'}\nLongitud del trazado conectado: ${Number.isFinite(pi.totalLength) ? metres(pi.totalLength) : 'No disponible'}\nTramos cartográficos agrupados: ${pi.segmentCount || 1}\nContinuidad: ${pi.continuity || 'No verificada'}\nCapa: ${(pi.layerTitle || pi.layerName) || match.pathSource || 'Caminos'}`;
+    details = `\nCamino: ${pathDisplayedName(pi, match.pathName)}\nUbicación actual: ${match.position ? `${match.position.coords.latitude.toFixed(7)}, ${match.position.coords.longitude.toFixed(7)}` : 'No disponible'}\nInicio cartográfico GVA: ${start}\nDistancia acumulada desde el inicio GVA hasta la posición: ${Number.isFinite(pi.distanceFromStart) ? metres(pi.distanceFromStart) : 'No disponible'}\nLongitud del trazado conectado GVA: ${Number.isFinite(pi.totalLength) ? metres(pi.totalLength) : 'No disponible'}\nTramos cartográficos GVA agrupados: ${Number.isFinite(Number(pi.segmentCount)) ? pi.segmentCount : 'No disponible'}\nContinuidad GVA: ${pi.continuity || 'No verificada'}\nCapa: ${(pi.layerTitle || pi.layerName) || match.pathSource || 'Caminos'}\n\nCOMPLEMENTO OPENSTREETMAP\nEstado de consulta GVA/ICV: ${pathStatusText(pi)}\n${pathOsmTextLines(pi).join('\n')}`;
   } else {
     details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
@@ -3066,7 +3319,9 @@ function reportSections() {
       { type: 'row', text: `Calle: ${match.streetName}` },
       { type: 'row', text: `Portal más cercano de la misma calle: ${match.number || 'No identificado'}${Number.isFinite(match.portalDistance) ? ` · a ${match.portalDistance.toFixed(1)} m` : ''}` },
       { type: 'row', text: `Dirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}` },
-      { type: 'row', text: `Fuente: ${match.streetSource || 'Catastro Consulta_RCCOOR + Consulta_DNPRC exacta; eje ICV Callejero.Calles'}` },
+      { type: 'row', text: `Fuente del número de portal: ${match.numberSource || match.portalSource || match.streetSource || 'No disponible'}` },
+      ...(match.cartociudadNumber ? [{ type: 'row', text: `Número CartoCiudad para contraste: ${match.cartociudadNumber}${Number.isFinite(match.cartociudadDistance) ? ` · a ${match.cartociudadDistance.toFixed(1)} m` : ''}` }] : []),
+      ...(match.catastroAddressCheck ? [{ type: 'row', text: `Contraste del candidato CartoCiudad con Catastro: ${match.catastroAddressCheck.note}` }] : []),
       ...(match.postalCode ? [{ type: 'row', text: `Código postal: ${match.postalCode}` }] : []),
       ...(match.streetCode ? [{ type: 'row', text: `Código de vía ICV: ${match.streetCode}` }] : [])
     );
@@ -3074,15 +3329,18 @@ function reportSections() {
     const pathInfo = match.pathInfo || {};
     sections.push(
       { type: 'heading', text: 'CAMINO · CARTOGRAFÍA ICV' },
-      { type: 'row', text: `Nombre del camino: ${match.pathName || pathInfo.name || 'Sin nombre publicado'}` },
+      { type: 'row', text: `Nombre del camino: ${pathDisplayedName(pathInfo, match.pathName)}` },
       { type: 'row', text: `Ubicación actual: ${p.coords.latitude.toFixed(7)}, ${p.coords.longitude.toFixed(7)}` },
       { type: 'row', text: `Inicio cartográfico: ${Array.isArray(pathInfo.startCoordinates) ? `${pathInfo.startCoordinates[1].toFixed(7)}, ${pathInfo.startCoordinates[0].toFixed(7)}` : 'No disponible'}` },
-      { type: 'row', text: `Distancia desde la posición hasta el inicio: ${Number.isFinite(pathInfo.distanceFromStart) ? metres(pathInfo.distanceFromStart) : 'No disponible'}` },
-      { type: 'row', text: `Longitud del trazado conectado: ${Number.isFinite(pathInfo.totalLength) ? metres(pathInfo.totalLength) : 'No disponible'}` },
-      { type: 'row', text: `Tramos cartográficos agrupados: ${pathInfo.segmentCount || 1}` },
-      { type: 'row', text: `Continuidad: ${pathInfo.continuity || 'No verificada'}` },
-      { type: 'row', text: `Capa: ${pathInfo.layerTitle || pathInfo.layerName || match.pathSource || 'Caminos'}` }
+      { type: 'row', text: `Distancia acumulada desde el inicio GVA hasta la posición: ${Number.isFinite(pathInfo.distanceFromStart) ? metres(pathInfo.distanceFromStart) : 'No disponible'}` },
+      { type: 'row', text: `Longitud del trazado conectado GVA: ${Number.isFinite(pathInfo.totalLength) ? metres(pathInfo.totalLength) : 'No disponible'}` },
+      { type: 'row', text: `Tramos cartográficos GVA agrupados: ${Number.isFinite(Number(pathInfo.segmentCount)) ? pathInfo.segmentCount : 'No disponible'}` },
+      { type: 'row', text: `Continuidad GVA: ${pathInfo.continuity || 'No verificada'}` },
+      { type: 'row', text: `Capa: ${pathInfo.layerTitle || pathInfo.layerName || match.pathSource || 'Caminos'}` },
+      { type: 'row', text: `Estado de consulta GVA/ICV: ${pathStatusText(pathInfo)}` }
     );
+    sections.push({ type: 'heading', text: 'COMPLEMENTO OPENSTREETMAP · NO UTILIZADO PARA CLASIFICAR LA VÍA' });
+    pathOsmTextLines(pathInfo).forEach(line => sections.push({ type: 'row', text: line }));
   } else {
     sections.push({ type: 'heading', text: 'RESULTADO CARTOGRÁFICO' }, { type: 'row', text: match.note || 'Sin coincidencia próxima.' });
   }
