@@ -435,32 +435,82 @@ function getPkPointMarkers(pkFeatures, idVial) {
     return { feature, props, xy, km };
   }).filter(Boolean);
 }
-function interpolateBetweenOfficialPkPoints(markers, targetKm) {
-  const ordered = [...markers].sort((a,b) => a.km-b.km);
-  const exact = ordered.filter(marker => Math.abs(marker.km-targetKm)<=0.0005);
-  if (exact.length) return exact.map(marker => ({xy:marker.xy,method:'Hito kilométrico oficial'}));
-  const pairs=[];
-  for (let i=0;i<ordered.length-1;i++) {
-    const a=ordered[i],b=ordered[i+1];
-    if (a.km<=targetKm && targetKm<=b.km && b.km-a.km>0.000001) pairs.push({a,b,span:b.km-a.km});
+// V44: manual road PK positions must be computed only on the road axis.
+function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm) {
+  const parts=(roadFeatures||[]).flatMap(feature=>geometryLineParts(feature.geometry));
+  const lines=mergeConnectedLines(parts,1.5);
+  if(!lines.length)return [];
+  const markers=getPkPointMarkers(pkFeatures,idVial),located=[];
+  const snapLimitMeters=55;
+  for(const line of lines){
+    const projected=markers.map(marker=>{
+      const projection=projectOnLine(marker.xy,line);
+      return !projection||projection.distance>snapLimitMeters?null:{...marker,along:projection.along,axisPoint:projection.point,snapDistance:projection.distance};
+    }).filter(Boolean).sort((a,b)=>a.along-b.along);
+    const stationMarkers=[];
+    for(const marker of projected){
+      const duplicate=stationMarkers.find(item=>Math.abs(item.km-marker.km)<=0.0005&&Math.abs(item.along-marker.along)<=3);
+      if(!duplicate)stationMarkers.push(marker);else if(marker.snapDistance<duplicate.snapDistance)Object.assign(duplicate,marker);
+    }
+    const exact=stationMarkers.filter(marker=>Math.abs(marker.km-targetKm)<=0.0005);
+    for(const marker of exact)located.push({xy:marker.axisPoint,method:'exact marker projected to axis'});
+    if(exact.length)continue;
+    for(let i=0;i<stationMarkers.length-1;i++){
+      const before=stationMarkers[i],after=stationMarkers[i+1],pkSpan=after.km-before.km,axisSpan=after.along-before.along;
+      if(Math.abs(pkSpan)<0.000001||axisSpan<1)continue;
+      if(targetKm<Math.min(before.km,after.km)-0.0005||targetKm>Math.max(before.km,after.km)+0.0005)continue;
+      const ratio=(targetKm-before.km)/pkSpan;
+      if(ratio<-.0005||ratio>1.0005)continue;
+      const xy=pointAlongLine(line,before.along+Math.max(0,Math.min(1,ratio))*axisSpan);
+      if(!xy)continue;
+      const check=projectOnLine(xy,line);
+      if(!check||check.distance>.1)continue;
+      located.push({xy,method:'interpolated on road axis'});
+    }
   }
-  pairs.sort((a,b)=>a.span-b.span);
-  return pairs.slice(0,4).map(({a,b})=>{
-    const ratio=(targetKm-a.km)/(b.km-a.km);
-    return {xy:[a.xy[0]+(b.xy[0]-a.xy[0])*ratio,a.xy[1]+(b.xy[1]-a.xy[1])*ratio],method:'fallback between official consecutive markers'};
-  });
+  return located;
 }
-const roadMarkerFeatures = [
-  {type:'Feature',properties:{id_vial:'123.0',Numero_pk:'10+000'},geometry:{type:'Point',coordinates:[500000,4300000]}},
-  {type:'Feature',properties:{id_vial:'123',Numero_pk:'12+000'},geometry:{type:'Point',coordinates:[502000,4300000]}},
-  {type:'Feature',properties:{id_vial:'999',Numero_pk:'12+000'},geometry:{type:'Point',coordinates:[900000,4300000]}}
+const roadLineV44=[[500000,4300000],[501000,4300200],[502000,4300000]];
+const offAxisPkFeatures=[
+ {properties:{id_vial:'123',Numero_pk:'10+000'},geometry:{type:'Point',coordinates:[500000,4300030]}},
+ {properties:{id_vial:'123',Numero_pk:'12+000'},geometry:{type:'Point',coordinates:[502000,4300020]}}
 ];
-const targetMarkers = getPkPointMarkers(roadMarkerFeatures,'123');
-const interpolatedFallback = interpolateBetweenOfficialPkPoints(targetMarkers,11);
-if (interpolatedFallback.length !== 1 || Math.abs(interpolatedFallback[0].xy[0]-501000)>0.01 || Math.abs(interpolatedFallback[0].xy[1]-4300000)>0.01) {
-  throw new Error('Road PK fallback must interpolate between official consecutive ICV marker points for the same id_vial');
+const axisLocated=locateRoadPointAtPk([{geometry:{type:'LineString',coordinates:roadLineV44}}],offAxisPkFeatures,'123',11);
+if(axisLocated.length!==1)throw new Error('V44 must locate a PK between two markers on the road axis');
+const axisCheck=projectOnLine(axisLocated[0].xy,roadLineV44);
+if(!axisCheck||axisCheck.distance>.1)throw new Error('V44 interpolated road PK must lie on the source road axis');
+if(Math.abs(axisLocated[0].xy[1]-4300200)>1)throw new Error('V44 road interpolation used marker-to-marker straight chord instead of road geometry');
+const exactAxis=locateRoadPointAtPk([{geometry:{type:'LineString',coordinates:roadLineV44}}],[
+ {properties:{id_vial:'123',Numero_pk:'10+000'},geometry:{type:'Point',coordinates:[500000,4300030]}}
+],'123',10);
+const expectedExactAxis=projectOnLine([500000,4300030],roadLineV44).point; if(exactAxis.length!==1||distance(exactAxis[0].xy,expectedExactAxis)>.1||distance(exactAxis[0].xy,[500000,4300030])<1)throw new Error('Exact PK marker must be projected to road axis, not use raw point coordinates');
+const noAxis=locateRoadPointAtPk([],offAxisPkFeatures,'123',11);
+if(noAxis.length!==0)throw new Error('V44 must not fabricate a point between PK markers when road-axis geometry is unavailable');
+const farMarkers=offAxisPkFeatures.map(feature=>({...feature,geometry:{type:'Point',coordinates:[feature.geometry.coordinates[0],feature.geometry.coordinates[1]+100]}}));
+if(locateRoadPointAtPk([{geometry:{type:'LineString',coordinates:roadLineV44}}],farMarkers,'123',11).length!==0)throw new Error('V44 must reject PK markers too far from the road axis');
+const mixedPkFeatures=[...offAxisPkFeatures,{properties:{id_vial:'999',Numero_pk:'12+000'},geometry:{type:'Point',coordinates:[900000,4300000]}}]; if (getPkPointMarkers(mixedPkFeatures,'123').some(marker => marker.props.id_vial === '999')) throw new Error('Road PK marker selection must keep the same id_vial');
+
+// V44: official ICV Nomenclàtor ArcGIS line layer conversion and path classes.
+function arcgisLineFeatureToGeoJson(feature,index){
+ const a=feature&&feature.attributes||{},g=feature&&feature.geometry||{};
+ const paths=(g.paths||[]).map(path=>path.map(p=>[Number(p[0]),Number(p[1])]).filter(p=>p.every(Number.isFinite))).filter(path=>path.length>=2);
+ if(!paths.length)return null;
+ const code=String(a.clave_top||'').trim().toUpperCase(),name=String(a.texto||a.texto_normalizado||'').trim();
+ if(!name)return null;
+ return {type:'Feature',id:`icv-ntv-${a.toponimo_id||a.OBJECTID||index}`,properties:{name,nameVariants:[name,a.texto_normalizado].filter(Boolean),clave_top:code,toponimoId:String(a.toponimo_id||''),localType:code==='30508'?'Assagador':'Camí, senda u otras carreteras'},geometry:paths.length===1?{type:'LineString',coordinates:paths[0]}:{type:'MultiLineString',coordinates:paths}};
 }
-if (getPkPointMarkers(roadMarkerFeatures,'123').some(marker => marker.props.id_vial === '999')) throw new Error('Road PK marker selection must keep the same id_vial');
+const ntvPath=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:42,toponimo_id:'NTV-42',clave_top:'30507A',texto:'Camí del Dos',texto_normalizado:'cami del dos'},geometry:{paths:[[[700000,4300000],[700100,4300010],[700200,4300020]]]}},0);
+if(!ntvPath||ntvPath.geometry.type!=='LineString'||ntvPath.properties.name!=='Camí del Dos'||ntvPath.properties.clave_top!=='30507A')throw new Error('V44 must convert the ICV ArcGIS topoymia line into a named path feature');
+const ntvAssagador=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:43,clave_top:'30508',texto:'Assagador del Dos'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},1);
+if(!ntvAssagador||ntvAssagador.properties.clave_top!=='30508')throw new Error('V44 must retain official assagador path class');
+const ntvStreet=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:44,clave_top:'10202',texto:'Carrer Major'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},2);
+if(!ntvStreet||ntvStreet.properties.clave_top!=='10202')throw new Error('Line conversion should preserve other ICV topoymia; path-class filtering is separate');
+function normalizeSearchName(value){return normalizeLayerText(value).replace(/[^a-z0-9]+/g,' ').trim().replace(/\s+/g,' ');}
+function searchNameMatches(actual,requested){const a=normalizeSearchName(actual),q=normalizeSearchName(requested);return Boolean(a&&q&&(a===q||a.includes(q)||q.includes(a)));}
+function ntvFeatureIsPath(feature){return ['30507A','30508'].includes(String(feature&&feature.properties&&feature.properties.clave_top||'').trim().toUpperCase())&&geometryLineParts(feature.geometry).length>0;}
+if(!ntvFeatureIsPath(ntvPath)||!ntvFeatureIsPath(ntvAssagador)||ntvFeatureIsPath(ntvStreet))throw new Error('V44 must accept only official ICV path class codes, not urban streets');
+if(!searchNameMatches(ntvPath.properties.name,'Del Dos'))throw new Error('V44 must find a name when the searched text is contained in the official ICV topónimo');
+console.log(JSON.stringify({v44RoadAxisInterpolation:axisLocated[0].xy,v44ExactMarkerAxis:exactAxis[0].xy,v44NoGeometryFallback:noAxis.length,ntvPathName:ntvPath.properties.name,ntvPathClass:ntvPath.properties.clave_top}));
 
 function escapeXmlText(value) {
   return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
