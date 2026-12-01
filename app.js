@@ -3617,7 +3617,7 @@ $('openMaps').addEventListener('click', () => {
 });
 
 
-// V47: corrección del snap segment reference y búsqueda NTV por capas detalladas/alias completos.
+// V48: separar geometrías NTV por escala, normalizar nombres largos bilingües y ofrecer ambos sentidos de PK geométrico.
 function parseSearchPkKm(value) {
   const km = numberOrNull(value);
   if (!Number.isFinite(km) || km < 0) throw new Error('Introduce un punto kilométrico válido, por ejemplo 12+350.');
@@ -4440,7 +4440,7 @@ function ntvLayerFieldNames(metadata) {
 
 function ntvLayerHasRequiredFields(metadata) {
   const fields = ntvLayerFieldNames(metadata);
-  return fields.has('texto') || fields.has('texto_normalizado');
+  return [...fields].some(field => /^(texto|texto_normalizado|textos\d+|transcripcion|nombre|name)$/i.test(field));
 }
 
 function ntvDomainCodesFromMetadata(metadata) {
@@ -4496,6 +4496,7 @@ async function discoverNtvLineLayers() {
           layerName: String(item.metadata.name || item.layer.name || `layer_${item.layer.id}`),
           title: root.title,
           fieldNames: [...ntvLayerFieldNames(item.metadata)],
+          nameFieldNames: [...ntvLayerFieldNames(item.metadata)].filter(field => /^(texto|texto_normalizado|textos\d+|transcripcion|nombre|name)$/i.test(field)),
           maxRecordCount: Number(item.metadata.maxRecordCount) || 1000,
           supportsPagination: Boolean(item.metadata.advancedQueryCapabilities && item.metadata.advancedQueryCapabilities.supportsPagination)
         });
@@ -4516,6 +4517,7 @@ async function discoverNtvLineLayers() {
       url: 'https://carto.icv.gva.es/arcgis/rest/services/nomenclator/wms_toponimia_escalas/MapServer/10/query',
       layerId: 10, layerName: 'cv250_lineal', title: 'Nomenclàtor ICV · capa de respaldo 1:250.000',
       fieldNames: ['texto', 'texto_normalizado', 'transcripcion', 'textos500', 'clave_top', 'toponimo_id'],
+      nameFieldNames: ['texto_normalizado', 'texto', 'textos500', 'transcripcion'],
       maxRecordCount: 1000, supportsPagination: true
     });
   }
@@ -4544,12 +4546,11 @@ function arcgisLineFeatureToGeoJson(feature, index) {
     .filter(path => path.length >= 2);
   if (!paths.length) return null;
 
-  const nameVariants = [...new Set([
-    ...ntvFieldNameVariants(attributes.texto),
-    ...ntvFieldNameVariants(attributes.texto_normalizado),
-    ...ntvFieldNameVariants(attributes.textos500),
-    ...ntvFieldNameVariants(attributes.transcripcion)
-  ])];
+  const labelFields = Object.keys(attributes).filter(field =>
+    /^(texto|texto_normalizado|textos\d+|transcripcion|nombre|name)$/i.test(field)
+  );
+  const preferredFields = ['texto', 'texto_normalizado', ...labelFields.filter(field => !['texto', 'texto_normalizado'].includes(field.toLowerCase()))];
+  const nameVariants = [...new Set(preferredFields.flatMap(field => ntvFieldNameVariants(attributes[field])))];
   const topName = String(attributes.texto || attributes.texto_normalizado || nameVariants[0] || '').trim();
   if (!topName) return null;
   const code = String(attributes.clave_top || '').trim().toUpperCase();
@@ -4579,39 +4580,96 @@ function arcgisLineFeatureToGeoJson(feature, index) {
 
 function normalizeNtvSearchName(value) {
   return normalizeSearchName(value)
-    // The toponymic database uses Valencian `camí`; users often enter the
-    // Spanish equivalent `camino`. Treat them as the same generic path term.
     .replace(/\bcaminos?\b/g, 'cami')
     .replace(/\bcamins?\b/g, 'cami')
+    .replace(/\bpalmeras?\b/g, 'palmeres')
+    .replace(/\bpinos?\b/g, 'pins')
+    .replace(/\bcarrilleros?\b/g, 'carrillers')
+    .replace(/\bde\s+las\b/g, 'de les')
+    .replace(/\bde\s+los\b/g, 'dels')
+    .replace(/\ba\s+los\b/g, 'als')
+    .replace(/\ba\s+las\b/g, 'a les')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
+const NTV_GENERIC_TOKENS = new Set([
+  'camino', 'cami', 'camin', 'senda', 'sender', 'sendero', 'assagador',
+  'pista', 'carrerada', 'cabanera', 'via', 'camins',
+  'de', 'del', 'dels', 'la', 'las', 'les', 'el', 'els', 'los', 'a', 'al', 'als', 'en'
+]);
+
+function ntvSignificantTokens(value) {
+  return normalizeNtvSearchName(value).split(' ').filter(token => token && !NTV_GENERIC_TOKENS.has(token));
+}
+
+function ntvTokenEquivalent(first, second) {
+  if (first === second) return true;
+  // Allow one orthographic change for Spanish/Valencian plural endings and
+  // minor transcription differences, but only on reasonably long words.
+  if (Math.min(first.length, second.length) < 4 || Math.abs(first.length - second.length) > 1) return false;
+  const previous = Array.from({ length: second.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= first.length; i++) {
+    let diagonal = previous[0];
+    previous[0] = i;
+    for (let j = 1; j <= second.length; j++) {
+      const above = previous[j];
+      previous[j] = Math.min(
+        previous[j] + 1,
+        previous[j - 1] + 1,
+        diagonal + (first[i - 1] === second[j - 1] ? 0 : 1)
+      );
+      diagonal = above;
+    }
+  }
+  return previous[second.length] <= 1;
+}
+
 function ntvSearchNameMatches(actual, requested) {
-  const a = normalizeNtvSearchName(actual);
-  const q = normalizeNtvSearchName(requested);
-  if (!a || !q) return false;
-  if (a === q) return true;
-  const actualTokens = a.split(' ').filter(Boolean);
-  const requestedTokens = q.split(' ').filter(Boolean);
-  // A short label such as `Camí` must not count as a match for the more
-  // specific `Camino del Dos`. A longer stored label may match a shorter
-  // query, but every requested token must be present in the stored label.
-  return requestedTokens.length > 0 && requestedTokens.every(token => actualTokens.includes(token));
+  const actualNorm = normalizeNtvSearchName(actual);
+  const requestedNorm = normalizeNtvSearchName(requested);
+  if (!actualNorm || !requestedNorm) return false;
+  if (actualNorm === requestedNorm) return true;
+  const actualTokens = ntvSignificantTokens(actualNorm);
+  const requestedTokens = ntvSignificantTokens(requestedNorm);
+  if (!requestedTokens.length) return false;
+  // All significant words must be present. This prevents a generic label such
+  // as "Camí" from matching "Camino del Dos" while allowing translations such
+  // as "Camino de las Palmeras a los Carrilleros" / "Camí de les Palmeres als Carrillers".
+  return requestedTokens.every(token => actualTokens.some(candidate => ntvTokenEquivalent(token, candidate)));
 }
 
 function ntvSqlSearchVariants(requestedName) {
   const requested = String(requestedName || '').trim();
   const canonical = normalizeNtvSearchName(requested);
-  const tokens = canonical.split(' ').filter(token => token.length > 1);
-  const suffix = tokens.slice(-2).join(' ');
-  const last = tokens[tokens.length - 1] || canonical;
-  const alternatives = [
-    canonical.replace(/^cami\b/, 'camino'),
-    canonical.replace(/^camino\b/, 'cami'),
-    canonical.replace(/^cami\b/, 'camí')
-  ];
-  return [...new Set([requested, canonical, ...alternatives, suffix, last].filter(Boolean))];
+  const significant = ntvSignificantTokens(requested);
+  const variants = [requested, canonical];
+  if (significant.length) {
+    variants.push(significant.join(' '));
+    // Query distinctive words individually as a fallback. Local token
+    // verification still requires all requested words to match.
+    significant.forEach(token => variants.push(token));
+  }
+  return [...new Set(variants.map(value => String(value || '').trim()).filter(Boolean))];
+}
+
+function ntvSqlWhereVariants(field, requestedName) {
+  const safeField = String(field || '').trim();
+  if (!/^[A-Za-z0-9_]+$/.test(safeField)) return [];
+  const variants = ntvSqlSearchVariants(requestedName);
+  const clauses = variants.map(variant => {
+    const upper = escapeArcgisSqlLiteral(variant.toUpperCase());
+    return `UPPER(${safeField}) LIKE '%${upper}%'`;
+  });
+  const significant = ntvSignificantTokens(requestedName);
+  if (significant.length > 1) {
+    const combined = significant.map(token => {
+      const upper = escapeArcgisSqlLiteral(token.toUpperCase());
+      return `UPPER(${safeField}) LIKE '%${upper}%'`;
+    }).join(' AND ');
+    clauses.unshift(combined);
+  }
+  return [...new Set(clauses)];
 }
 
 function escapeArcgisSqlLiteral(value) {
@@ -4688,44 +4746,81 @@ async function queryNtvArcgisWhere(where, requestedName) {
   return [];
 }
 
+function preferMostDetailedNtvFeatures(features) {
+  const bestRank = new Map();
+  for (const feature of features || []) {
+    const props = feature.properties || {};
+    const identity = props.toponimoId
+      ? `top:${props.toponimoId}`
+      : `feature:${props.sourceLayer || ''}:${feature.id || props.objectId || normalizeNtvSearchName(props.name)}`;
+    const rank = ntvLayerScaleRank(props.sourceLayer || '');
+    const existing = bestRank.get(identity);
+    if (existing === undefined || rank < existing) bestRank.set(identity, rank);
+  }
+  return (features || []).filter(feature => {
+    const props = feature.properties || {};
+    const identity = props.toponimoId
+      ? `top:${props.toponimoId}`
+      : `feature:${props.sourceLayer || ''}:${feature.id || props.objectId || normalizeNtvSearchName(props.name)}`;
+    return ntvLayerScaleRank(props.sourceLayer || '') === bestRank.get(identity);
+  });
+}
+
 async function fetchNtvNamedPlaces(requestedName) {
   const requested = String(requestedName || '').trim();
   if (!requested) return [];
+  const layerDescriptors = await discoverNtvLineLayers();
   await discoverNtvPathCodes();
-  // No filtrar por clave_top en el servidor: el catálogo ha utilizado códigos
-  // con y sin sufijos en distintas familias de topónimos. Recuperamos por
-  // denominación y verificamos la clase localmente con el dominio y el código.
-  const searchVariants = ntvSqlSearchVariants(requested);
-  const whereVariants = [];
-  for (const variant of searchVariants) {
-    const escaped = escapeArcgisSqlLiteral(variant);
-    const upper = escapeArcgisSqlLiteral(variant.toUpperCase());
-    whereVariants.push(`UPPER(texto_normalizado) LIKE '%${upper}%'`);
-    whereVariants.push(`UPPER(texto) LIKE '%${upper}%'`);
-    whereVariants.push(`UPPER(textos500) LIKE '%${upper}%'`);
-    whereVariants.push(`UPPER(transcripcion) LIKE '%${upper}%'`);
-  }
-  const errors = [];
+  const fieldSet = new Set(layerDescriptors.flatMap(layer => layer.nameFieldNames || []));
+  const preferred = ['texto_normalizado', 'texto'];
+  const fields = [
+    ...preferred.filter(field => fieldSet.has(field)),
+    ...[...fieldSet].filter(field => !preferred.includes(field)).sort((a, b) => {
+      const rank = field => {
+        const match = field.match(/^textos(\\d+)$/i);
+        if (match) return Number(match[1]);
+        return field === 'transcripcion' ? 10000 : 20000;
+      };
+      return rank(a) - rank(b);
+    })
+  ];
+  if (!fields.length) throw new Error('Las capas lineales del Nomenclàtor no publican campos de nombre consultables.');
+
   const all = [];
   const seen = new Set();
-  for (const where of [...new Set(whereVariants)]) {
-    try {
-      const found = await queryNtvArcgisWhere(where, requested);
-      found.forEach(feature => {
-        const props = feature.properties || {};
-        const key = `${props.toponimoId || feature.id}|${normalizeSearchName(props.name)}|${JSON.stringify(feature.geometry.coordinates || [])}`;
-        if (!seen.has(key)) { seen.add(key); all.push(feature); }
-      });
+  const errors = [];
+  for (const field of fields) {
+    const whereVariants = ntvSqlWhereVariants(field, requested);
+    for (const where of whereVariants) {
+      try {
+        const found = await queryNtvArcgisWhere(where, requested);
+        found.forEach(feature => {
+          const props = feature.properties || {};
+          const key = `${props.toponimoId || feature.id}|${props.sourceLayer || ''}|${normalizeSearchName(props.name)}|${JSON.stringify(feature.geometry.coordinates || [])}`;
+          if (!seen.has(key)) { seen.add(key); all.push(feature); }
+        });
+      } catch (error) {
+        errors.push(`${field}: ${error.message || String(error)}`);
+      }
+      // A result from a detailed path layer is sufficient for this field;
+      // proceed to other label fields only to find alternate spellings / IDs.
       if (all.some(ntvFeatureIsPath)) break;
-    } catch (error) {
-      errors.push(error.message || String(error));
+    }
+    if (all.some(ntvFeatureIsPath) && fields.indexOf(field) === 0) {
+      // Keep probing other available name fields: long alternate names may be
+      // stored in a scale-specific `textosNNN` field rather than `texto`.
+      continue;
     }
   }
-  if (all.length) return all;
-  if (errors.length === whereVariants.length) {
-    throw new Error(`No se ha podido consultar la capa lineal oficial del Nomenclátor ICV. ${errors[0]}`);
+  if (!all.length && errors.length) {
+    throw new Error(`No se ha podido consultar el Nomenclàtor ICV. ${errors[0]}`);
   }
-  return [];
+  const matching = all.filter(feature => {
+    const props = feature.properties || {};
+    const names = [props.name, ...(Array.isArray(props.nameVariants) ? props.nameVariants : [])].filter(Boolean);
+    return names.some(candidate => ntvSearchNameMatches(candidate, requested));
+  });
+  return preferMostDetailedNtvFeatures(matching);
 }
 
 function ntvFeatureIsPath(feature) {
@@ -4763,6 +4858,24 @@ function ntvNameOfFeature(feature, requestedName) {
   return matching[0];
 }
 
+function ntvPathGroupKey(feature) {
+  const props = feature && feature.properties || {};
+  const sourceLayer = String(props.sourceLayer || 'capa lineal');
+  const identity = String(props.toponimoId || feature && (feature.id || feature.fid) || normalizeNtvSearchName(props.name || ''));
+  return `${sourceLayer}|${identity}`;
+}
+
+function pathChainagePointsFromBothEnds(line, distanceMeters) {
+  const fromPublishedStart = pointAlongLine(line, distanceMeters);
+  const fromOppositeEnd = pointAlongLine(line.slice().reverse(), distanceMeters);
+  const results = [];
+  if (fromPublishedStart) results.push({ xy: fromPublishedStart, direction: 'Desde el primer extremo de la geometría publicada' });
+  if (fromOppositeEnd && (!fromPublishedStart || distance(fromPublishedStart, fromOppositeEnd) > 2)) {
+    results.push({ xy: fromOppositeEnd, direction: 'Desde el extremo contrario de la geometría publicada' });
+  }
+  return results;
+}
+
 async function searchPathPkNtv(name, targetKm) {
   const features = await fetchNtvNamedPlaces(name);
   const accepted = features.filter(feature => {
@@ -4776,31 +4889,52 @@ async function searchPathPkNtv(name, targetKm) {
   const groups = new Map();
   for (const feature of accepted) {
     const props = feature.properties || {};
-    const key = String(props.toponimoId || feature.id || `ntv-${groups.size}`);
-    if (!groups.has(key)) groups.set(key, { name: ntvNameOfFeature(feature, name) || name, features: [], parts: [], props });
+    const sourceLayer = String(props.sourceLayer || 'capa lineal');
+    // The same toponym ID is repeated in several generalized scale layers.
+    // Never concatenate cv05/cv10/cv250 geometries into one artificial route.
+    const identity = String(props.toponimoId || feature.id || `ntv-${groups.size}`);
+    const key = ntvPathGroupKey(feature);
+    if (!groups.has(key)) groups.set(key, {
+      name: ntvNameOfFeature(feature, name) || name,
+      sourceLayer, features: [], parts: [], props
+    });
     const group = groups.get(key);
     group.features.push(feature);
     group.parts.push(...geometryLineParts(feature.geometry));
+  }
+  for (const group of groups.values()) {
+    const uniqueParts = new Map();
+    for (const part of group.parts) {
+      const forward = JSON.stringify(part.map(point => point.map(value => Number(value.toFixed(2)))));
+      const reverse = JSON.stringify(part.slice().reverse().map(point => point.map(value => Number(value.toFixed(2)))));
+      const key = forward < reverse ? forward : reverse;
+      if (!uniqueParts.has(key)) uniqueParts.set(key, part);
+    }
+    group.parts = [...uniqueParts.values()];
   }
   const distanceMeters = targetKm * 1000;
   const provisional = [];
   const lengths = [];
   for (const group of groups.values()) {
-    const lines = mergeConnectedLines(group.parts, 5);
+    const lines = mergeConnectedLines(group.parts, 2);
     for (const line of lines) {
       const length = polylineLength(line);
       if (length > 0) lengths.push(length);
       if (distanceMeters > length + 0.01) continue;
-      const xy = pointAlongLine(line, Math.min(distanceMeters, length));
-      if (!xy) continue;
-      const sourceLayer = String(group.features[0] && group.features[0].properties && group.features[0].properties.sourceLayer || NTV_FEATURE_TYPE);
-      provisional.push({
-        xy, point: utm30ToLonLat(xy[0], xy[1]),
-        method: 'PK calculado desde el extremo inicial de la geometría lineal del Nomenclátor ICV; no es un hito kilométrico oficial',
-        name: group.name, pk: targetKm, type: 'path', source: `ICV · Nomenclàtor Toponímic Valencià (ArcGIS REST · ${sourceLayer})`,
-        layerName: sourceLayer, pathLength: length, segmentCount: group.features.length,
-        note: 'El visor representa este camino mediante la capa lineal de topónimos del Nomenclátor ICV. El PK se calcula como distancia acumulada desde el extremo inicial de la geometría publicada; no se presenta como PK oficial.'
-      });
+      const sourceLayer = group.sourceLayer;
+      const lineVariants = pathChainagePointsFromBothEnds(line, Math.min(distanceMeters, length));
+      for (const variant of lineVariants) {
+        const xy = variant.xy;
+        if (!xy) continue;
+        provisional.push({
+          xy, point: utm30ToLonLat(xy[0], xy[1]),
+          method: `PK geométrico medido ${variant.direction.toLowerCase()}; el Nomenclàtor no publica un PK cero oficial`,
+          chainageDirection: variant.direction,
+          name: group.name, pk: targetKm, type: 'path', source: `ICV · Nomenclàtor Toponímic Valencià (ArcGIS REST · ${sourceLayer})`,
+          layerName: sourceLayer, pathLength: length, segmentCount: group.features.length,
+          note: 'El Nomenclàtor no define un origen ni un sentido oficial para el PK del camino. Se ofrecen las dos orientaciones de la misma geometría; selecciona el extremo que corresponda a tu referencia. La distancia es acumulada sobre la línea y no es un PK oficial.'
+        });
+      }
     }
   }
   const unique = uniqueByCoordinates(provisional, 2);
@@ -4935,17 +5069,20 @@ async function searchPathPk(name, pkText) {
         const length = polylineLength(line);
         if (length > 0) availableLengths.push(length);
         if (distanceMeters > length + 0.01) continue;
-        const xy = pointAlongLine(line, Math.min(distanceMeters, length));
-        if (!xy) continue;
-        provisional.push({
-          xy, point: utm30ToLonLat(xy[0], xy[1]),
-          xy: xy.slice(),
-          method: 'PK calculado desde el extremo inicial de la geometría conectada del camino publicada por GVA; no se ha identificado un hito kilométrico oficial independiente',
-          name: group.name, pk: targetKm, type: 'path', source: `ICV · ${layer.name}`,
-          layerName: layer.name, pathLength: length, segmentCount: completeFeatures.length,
-          vialId: group.vialId,
-          note: 'En caminos del Catálogo Viario, el PK es una distancia acumulada calculada sobre la geometría conectada del vial. No es un hito kilométrico oficial.'
-        });
+        const lineVariants = pathChainagePointsFromBothEnds(line, Math.min(distanceMeters, length));
+        for (const variant of lineVariants) {
+          const xy = variant.xy;
+          if (!xy) continue;
+          provisional.push({
+            xy, point: utm30ToLonLat(xy[0], xy[1]),
+            method: `PK geométrico medido ${variant.direction.toLowerCase()}; el Catálogo Viario no publica un PK cero oficial para este camino`,
+            chainageDirection: variant.direction,
+            name: group.name, pk: targetKm, type: 'path', source: `ICV · ${layer.name}`,
+            layerName: layer.name, pathLength: length, segmentCount: completeFeatures.length,
+            vialId: group.vialId,
+            note: 'El Catálogo Viario no define un origen kilométrico oficial para este camino. Se ofrecen las dos orientaciones de su geometría conectada; selecciona el extremo que corresponda a tu referencia. La distancia acumulada no es un PK oficial.'
+          });
+        }
       }
     }
 
@@ -5055,9 +5192,11 @@ function showManualSearchAlternatives(candidates) {
   const container = $('manualSearchAlternatives');
   container.replaceChildren();
   const heading = document.createElement('strong');
-  heading.textContent = candidates.some(candidate => candidate.municipality)
-    ? 'El camino aparece en varios términos municipales o trazados. Selecciona el municipio que necesitas:'
-    : 'Se han encontrado varios puntos posibles. Selecciona el que necesitas:';
+  heading.textContent = candidates.some(candidate => candidate.chainageDirection)
+    ? 'Los caminos no tienen un PK cero oficial. Se muestran las orientaciones posibles de la geometría; selecciona el extremo desde el que quieres medir:'
+    : candidates.some(candidate => candidate.municipality)
+      ? 'El camino aparece en varios términos municipales o trazados. Selecciona el municipio que necesitas:'
+      : 'Se han encontrado varios puntos posibles. Selecciona el que necesitas:';
   container.appendChild(heading);
   candidates.forEach((candidate, index) => {
     const button = document.createElement('button');
@@ -5066,7 +5205,7 @@ function showManualSearchAlternatives(candidates) {
     const title = document.createElement('strong');
     title.textContent = `${index + 1}. ${candidate.name}${candidate.municipality ? ` · ${candidate.municipality}` : ''} · ${formatPk(candidate.pk)}`;
     const coords = document.createElement('span');
-    coords.textContent = `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.source}`;
+    coords.textContent = `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.chainageDirection || candidate.method || candidate.source}`;
     button.append(title, coords);
     button.addEventListener('click', () => selectManualSearchResult(candidate));
     container.appendChild(button);
@@ -5101,9 +5240,11 @@ async function runManualSearch(event) {
       setManualSearchStatus('Punto localizado. El visor GVA muestra su posición.', 'good');
     } else {
       showManualSearchAlternatives(candidates);
-      setManualSearchStatus(candidates.some(candidate => candidate.municipality)
-        ? `Se han encontrado ${candidates.length} ubicaciones. Elige el término municipal que necesitas.`
-        : `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona una para abrirla en el visor.`, 'waiting');
+      setManualSearchStatus(candidates.some(candidate => candidate.chainageDirection)
+        ? `El PK del camino no tiene un origen oficial. Se muestran ${candidates.length} orientaciones o trazados posibles; selecciona el que corresponda a tu referencia.`
+        : candidates.some(candidate => candidate.municipality)
+          ? `Se han encontrado ${candidates.length} ubicaciones. Elige el término municipal que necesitas.`
+          : `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona una para abrirla en el visor.`, 'waiting');
     }
   } catch (error) {
     if (requestId !== state.searchRequestId) return;

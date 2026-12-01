@@ -744,6 +744,9 @@ function roadPkFeatureMatchesName(feature,requested){const p=feature.properties|
 if(!roadPkFeatureMatchesName({properties:{Carretera:'CV-920'}},'CV 920')||roadPkFeatureMatchesName({properties:{Carretera:'CV-920A'}},'CV-920')||!roadPkFeatureMatchesName({properties:{Carretera:'CV-920A',car_placa:'CV-920'}},'CV-920'))throw new Error('V47 road marker search must match the complete road designation and reject suffix roads');
 console.log(JSON.stringify({v47MunicipalSplitInterpolation:axisLocated[0].xy,v46SameSegmentInterpolation:sameSegmentTarget[0].xy,v46ExactMarkerProjection:exactAxis[0].xy,v46NoAxisFallback:noAxis.length,v46FeatureOrderIndependent:true,v46RejectNearbyLine:true,v46RejectUnconnectedSegments:true,v46ExactRoadNameMatching:true}));
 
+function ntvLayerFieldNames(metadata){return new Set((metadata.fields||[]).map(field=>String(field.name||'').toLowerCase()).filter(Boolean));}
+function ntvLayerHasRequiredFields(metadata){return [...ntvLayerFieldNames(metadata)].some(field=>/^(texto|texto_normalizado|textos\d+|transcripcion|nombre|name)$/i.test(field));}
+if(!ntvLayerHasRequiredFields({fields:[{name:'textos500'},{name:'clave_top'}]}))throw new Error('V48 must discover a line layer whose only descriptive field is textos500');
 function ntvLayerScaleRank(name){const match=String(name||'').match(/cv\s*0*(\d+)\s*_?lineal/i);return match?Number(match[1]):999999;}
 function ntvLineLayerEntries(serviceMetadata){return (serviceMetadata&&Array.isArray(serviceMetadata.layers)?serviceMetadata.layers:[]).filter(layer=>/lineal/i.test(String(layer.name||''))&&!/(puntual|point|pol[ií]gon|polygon)/i.test(String(layer.name||''))).sort((a,b)=>ntvLayerScaleRank(a.name)-ntvLayerScaleRank(b.name));}
 const layerDiscoveryTest=ntvLineLayerEntries({layers:[{id:10,name:'cv250_lineal'},{id:4,name:'cv05_puntual'},{id:2,name:'cv05_lineal'},{id:3,name:'cv10_lineal'},{id:1,name:'grupo_toponimia'}]});
@@ -760,13 +763,20 @@ function arcgisLineFeatureToGeoJson(feature,index){
  const nameVariants=[...new Set([...ntvFieldNameVariants(a.texto),...ntvFieldNameVariants(a.texto_normalizado),...ntvFieldNameVariants(a.textos500),...ntvFieldNameVariants(a.transcripcion)])];
  return {type:'Feature',id:`icv-ntv-${a.toponimo_id||a.OBJECTID||index}`,properties:{name,nameVariants,clave_top:code,toponimoId:String(a.toponimo_id||'')},geometry:paths.length===1?{type:'LineString',coordinates:paths[0]}:{type:'MultiLineString',coordinates:paths}};
 }
-function normalizeNtvSearchName(value){return normalizeSearchName(value).replace(/\bcaminos?\b/g,'cami').replace(/\bcamins?\b/g,'cami').replace(/\s+/g,' ').trim();}
-function ntvSearchNameMatches(actual,requested){
- const a=normalizeNtvSearchName(actual),q=normalizeNtvSearchName(requested);
- if(!a||!q)return false;if(a===q)return true;
- const actualTokens=a.split(' ').filter(Boolean),requestedTokens=q.split(' ').filter(Boolean);
- return requestedTokens.length>0&&requestedTokens.every(token=>actualTokens.includes(token));
-}
+function normalizeNtvSearchName(value){return normalizeSearchName(value)
+ .replace(/\bcaminos?\b/g,'cami').replace(/\bcamins?\b/g,'cami')
+ .replace(/\bpalmeras?\b/g,'palmeres').replace(/\bpinos?\b/g,'pins').replace(/\bcarrilleros?\b/g,'carrillers')
+ .replace(/\bde\s+las\b/g,'de les').replace(/\bde\s+los\b/g,'dels').replace(/\ba\s+los\b/g,'als').replace(/\ba\s+las\b/g,'a les')
+ .replace(/\s+/g,' ').trim();}
+const NTV_GENERIC_TOKENS=new Set(['camino','cami','camin','senda','sender','sendero','assagador','pista','carrerada','cabanera','via','camins','de','del','dels','la','las','les','el','els','los','a','al','als','en']);
+function ntvSignificantTokens(value){return normalizeNtvSearchName(value).split(' ').filter(token=>token&&!NTV_GENERIC_TOKENS.has(token));}
+function ntvTokenEquivalent(a,b){if(a===b)return true;if(Math.min(a.length,b.length)<4||Math.abs(a.length-b.length)>1)return false;const prev=Array.from({length:b.length+1},(_,i)=>i);for(let i=1;i<=a.length;i++){let diag=prev[0];prev[0]=i;for(let j=1;j<=b.length;j++){const above=prev[j];prev[j]=Math.min(prev[j]+1,prev[j-1]+1,diag+(a[i-1]===b[j-1]?0:1));diag=above;}}return prev[b.length]<=1;}
+function ntvSearchNameMatches(actual,requested){const a=normalizeNtvSearchName(actual),q=normalizeNtvSearchName(requested);if(!a||!q)return false;if(a===q)return true;const at=ntvSignificantTokens(a),qt=ntvSignificantTokens(q);return qt.length>0&&qt.every(token=>at.some(candidate=>ntvTokenEquivalent(token,candidate)));}
+function ntvSqlSearchVariants(requested){const canonical=normalizeNtvSearchName(requested),tokens=ntvSignificantTokens(requested);return [...new Set([String(requested||'').trim(),canonical,tokens.join(' '),...tokens].filter(Boolean))];}
+function ntvLayerScaleRank(name){const m=String(name||'').match(/cv\s*0*(\d+)\s*_?lineal/i);return m?Number(m[1]):999999;}
+function ntvPathGroupKey(feature){const p=feature.properties||{};return `${p.sourceLayer||'capa lineal'}|${p.toponimoId||feature.id||normalizeNtvSearchName(p.name||'')}`;}
+function preferMostDetailedNtvFeatures(features){const ranks=new Map();for(const f of features){const p=f.properties||{},k=p.toponimoId?`top:${p.toponimoId}`:`feature:${p.sourceLayer||''}:${f.id}`;const r=ntvLayerScaleRank(p.sourceLayer||'');if(!ranks.has(k)||r<ranks.get(k))ranks.set(k,r);}return features.filter(f=>{const p=f.properties||{},k=p.toponimoId?`top:${p.toponimoId}`:`feature:${p.sourceLayer||''}:${f.id}`;return ntvLayerScaleRank(p.sourceLayer||'')===ranks.get(k);});}
+function pathChainagePointsFromBothEnds(line,meters){const a=pointAlongLine(line,meters),b=pointAlongLine(line.slice().reverse(),meters),out=[];if(a)out.push({xy:a,direction:'Desde el primer extremo de la geometría publicada'});if(b&&(!a||distance(a,b)>2))out.push({xy:b,direction:'Desde el extremo contrario de la geometría publicada'});return out;}
 function ntvFeatureIsPath(feature){
  if(!geometryLineParts(feature&&feature.geometry).length)return false;
  const code=String(feature.properties&&feature.properties.clave_top||'').trim().toUpperCase();
@@ -787,6 +797,21 @@ const ntvGR=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:47,clave_top:'30515
 const ntvPR=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:48,clave_top:'30516',texto:'Sender de Prova PR'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},6);
 if(!ntvFeatureIsPath(ntvPath)||!ntvFeatureIsPath(ntvPathSuffix)||!ntvFeatureIsPath(ntvAssagador)||!ntvFeatureIsPath(ntvTrack)||!ntvFeatureIsPath(ntvGR)||!ntvFeatureIsPath(ntvPR)||!ntvFeatureIsPath(ntvExplicitPathUnknownCode)||ntvFeatureIsPath(ntvStreet))throw new Error('V47 NTV path class validation failed');
 if(!ntvSearchNameMatches('Camí del Dos','Camino Del Dos'))throw new Error('V47 must match Spanish Camino to Valencian Camí');
+if(!ntvSearchNameMatches('Camí de les Palmeres als Carrillers','Camino de las Palmeras a los Carrilleros'))throw new Error('V48 must normalize articles, plurals and Spanish/Valencian path-name variants for the long Palmeras-Carrilleros route');
+if(!ntvSearchNameMatches('Camí dels Pins','Camino de los Pinos'))throw new Error('V48 must match Camino de los Pinos to Camí dels Pins');
+if(ntvSearchNameMatches('Camí','Camino de los Pinos'))throw new Error('V48 must not let a generic path label match a specific path name');
+const longNameSqlVariants=ntvSqlSearchVariants('Camino de las Palmeras a los Carrilleros');
+if(!longNameSqlVariants.includes('palmeres carrillers')||!longNameSqlVariants.includes('palmeres')||!longNameSqlVariants.includes('carrillers'))throw new Error('V48 SQL search must include distinctive tokens of a long path name');
+const multiScaleNtv=[
+ {id:'same-id',properties:{toponimoId:'TOP-1',sourceLayer:'cv250_lineal',name:'Camí dels Pins'}},
+ {id:'same-id',properties:{toponimoId:'TOP-1',sourceLayer:'cv05_lineal',name:'Camí dels Pins'}},
+ {id:'same-id-segment-2',properties:{toponimoId:'TOP-1',sourceLayer:'cv05_lineal',name:'Camí dels Pins'}}
+];
+const preferredNtv=preferMostDetailedNtvFeatures(multiScaleNtv);
+if(preferredNtv.length!==2||preferredNtv.some(f=>f.properties.sourceLayer!=='cv05_lineal'))throw new Error('V48 must keep all features from the best-detail scale but never mix cv05 with cv250 for one toponym ID');
+if(ntvPathGroupKey({id:'same-id',properties:{toponimoId:'TOP-1',sourceLayer:'cv05_lineal'}})===ntvPathGroupKey({id:'same-id',properties:{toponimoId:'TOP-1',sourceLayer:'cv250_lineal'}}))throw new Error('V48 grouping must separate the same toponym ID across scale layers');
+const directionPoints=pathChainagePointsFromBothEnds([[0,0],[1000,0],[3000,0]],500);
+if(directionPoints.length!==2||distance(directionPoints[0].xy,[500,0])>.01||distance(directionPoints[1].xy,[2500,0])>.01)throw new Error('V48 must expose chainage from both endpoints where no official PK origin is defined');
 if(ntvSearchNameMatches('Camí','Camino Del Dos'))throw new Error('V47 must not accept a generic short label as a full path-name match');
 function ntvNameOfFeatureTest(feature,requestedName){const props=feature.properties||{};const names=[props.name,...(Array.isArray(props.nameVariants)?props.nameVariants:[])].filter(Boolean);const matching=names.filter(candidate=>ntvSearchNameMatches(candidate,requestedName));matching.sort((a,b)=>(normalizeNtvSearchName(b)===normalizeNtvSearchName(requestedName)?1:0)-(normalizeNtvSearchName(a)===normalizeNtvSearchName(requestedName)?1:0)||b.length-a.length);return String(matching[0]||props.name||names[0]||'').trim();}
 if(ntvNameOfFeatureTest({properties:{name:'Camí',nameVariants:['Camí','cami','Camí del Dos']}},'Camino Del Dos')!=='Camí del Dos')throw new Error('V47 must display the most complete matching path name');
