@@ -1,51 +1,49 @@
-# Localizador CV · V51
+# Localizador CV · V52
 
-V51 corrige dos errores confirmados por los mensajes reales de la V50: la detección de la capa CV05 podía aceptar como válida una respuesta de error WFS y formar un `typename` incorrecto; y la selección de campos PK podía confundir el identificador `id_pk` con el kilometraje `Numero_pk`.
+V52 parte de la V51 final (mantiene `app.js` en la raíz) y corrige dos problemas que siguen apareciendo en los registros reales: fragmentación de `RedCarreteras` al situar PK intermedios y discrepancia de nombre/localización del Camino del Raso en Rojales.
 
-La versión parte del ZIP final V50 y conserva las funciones anteriores: geolocalización y precisión GPS, búsqueda manual, visor cartográfico GVA, consulta catastral, selección de resultado y botón «Abrir en Google Maps».
+## Cambios de V52
 
-## Cambios de V51
+### 1. CV-70 · PK 12+500
 
-### 1. Fuente CV05 y Camino del Raso
+- La reconstrucción del eje admite conexiones topológicas entre fragmentos de `RedCarreteras` con una tolerancia máxima de 8 m.
+- Para huecos superiores a 2 m, solo une extremos que geométricamente continúan el mismo eje y que tienen una pareja compatible única. Esto evita pegar líneas paralelas por cercanía lateral.
+- Los extremos prácticamente coincidentes (hasta 2 m) pueden agruparse también en uniones en T o cruces.
+- Se admite que el extremo de un fragmento termine en el interior de otro tramo cercano (hasta 4 m); el tramo receptor se divide en la proyección exacta.
+- No se añaden aristas rectas artificiales entre fragmentos. Las geometrías originales se ajustan al nodo compartido y el recorrido usa los segmentos de carretera.
+- Se mantiene el límite de 2 m entre cada hito oficial y el eje para poder calcular un PK no exacto. Los valores kilométricos oficiales siguen viniendo de `Numero_pk`; nunca se usa `id_pk` como kilometraje.
+- Si no se puede formar un eje válido, el mensaje incluye componentes de red, número de ajustes y distancia máxima de los ajustes para poder diagnosticar el fallo sin inventar el punto.
 
-- Se mantiene el servicio oficial WFS de la cartografía CV05 1:5.000: `https://terramapas.icv.gva.es/0101_BCV05`.
-- La capa `CV05ComuRed` ya no se elige suponiendo que `CV05.CV05ComuRed` existe. Primero se consulta `GetCapabilities` y se utiliza el nombre cualificado exacto que publique el servicio.
-- Se añaden variantes de namespace con mayúsculas/minúsculas como respaldo (`CV05:CV05ComuRed`, `BCV05:CV05ComuRed`, etc.).
-- Se corrige el falso positivo de V50: algunos servidores responden HTTP 200 con un documento `ServiceException`; V50 lo interpretaba como un XSD importado y daba por válida la primera capa inventada. V51 detecta las excepciones y solo acepta un documento XML Schema real.
-- Se verifica el esquema `TEXTO`, `FICHA`, `ID_TOPO` y, cuando existe, `CLAVE_TOP` antes de usar la capa.
-- Si se indica un municipio, se comprueba la pertenencia territorial de varios puntos de cada tramo antes de agruparlo para el cálculo. También se conserva la verificación del municipio del punto final para no mostrar resultados no confirmados.
+### 2. Camino del Raso · Rojales
 
-### 2. CV-70 y PK 12+500
+- El Plan de Actuación Municipal frente al riesgo de incendios forestales de Rojales (revisión 2025) denomina el vial «Camino El Raso» y publica una coordenada de referencia UTM (ETRS89 / UTM 30N): X 701.967,57; Y 4.214.976,65.
+- V52 reconoce esta variante municipal documentada como equivalente exacta local de «Camino del Raso», junto con sus formas valencianas. No se permite añadir calificativos como «Norte» ni aceptar nombres similares.
+- Si el WFS `0101_BCV05` no anuncia `CV05ComuRed` en `GetCapabilities`, la aplicación deja de probar `typename` inventados y continúa con las otras fuentes.
+- Como fuente complementaria, consulta OpenStreetMap/Overpass dentro del municipio solicitado, acepta exclusivamente nombres coincidentes con las variantes indicadas y comprueba que la geometría pasa a menos de 250 m del punto de referencia municipal publicado.
+- El municipio del punto calculado se vuelve a verificar con el servicio de límites del ICV. No se muestran ubicaciones sin municipio comprobado.
+- OpenStreetMap se etiqueta como fuente complementaria no oficial. El PK de un camino es una distancia geométrica orientativa desde uno de los extremos, porque no existe origen/sentido kilométrico oficial publicado para el camino.
 
-- Se corrige la prioridad de alias de atributos: se busca `Numero_pk` antes de `id_pk`, independientemente del orden de propiedades entregado por el WFS.
-- Se excluye `id_pk` del descubrimiento de campos de kilometraje. `id_pk` es el identificador del hito, no su PK.
-- Se limita la lectura de kilometrajes oficiales a valores plausibles (0–2.000 km). Valores de identificador como `30090007+971` se rechazan y nunca se presentan como una serie kilométrica.
-- Se mantienen los hitos oficiales exactos y la interpolación únicamente sobre el eje conectado de la carretera cuando no existe hito exacto.
+### 3. Instalación y caché
 
-### 3. Caché y nombres de archivo
+- El JavaScript principal sigue llamándose `app.js`.
+- `index.html` carga `app.js?v=52` y `styles.css?v=52`.
+- El service worker utiliza `localizador-cv-shell-v52` y elimina cachés anteriores al activarse.
+- Los manifiestos se actualizan a `?v=52`.
 
-- El archivo JavaScript principal sigue llamándose `app.js`.
-- `index.html` carga `app.js?v=51`.
-- El service worker utiliza `localizador-cv-shell-v51` y elimina las cachés anteriores al activarse.
-- Los manifiestos se actualizan a `?v=51`.
-
-## Instalación
-
-1. Descomprime `localizador_cv_pwa_v51.zip`.
-2. Sustituye en la raíz del repositorio los archivos del ZIP, manteniendo `app.js` con ese nombre.
-3. Publica también el `index.html`, `sw.js`, `styles.css` y los dos manifiestos de esta versión.
-4. Cierra completamente la PWA. Si no carga V51, borra los datos del sitio en Chrome Android y vuelve a abrir la dirección de GitHub Pages.
-
-## Pruebas y limitaciones
+## Pruebas
 
 - `node --check app.js`: superado.
 - `node --check test.js`: superado.
-- `node test.js`: superado, incluyendo prioridad de `Numero_pk`, exclusión de valores `id_pk` desmesurados y pruebas anteriores de geometrías, caminos y PK.
-- Integridad del ZIP y comprobación de referencias de versión: superadas.
-- No se ha podido consultar el endpoint WFS en directo desde el entorno de creación (fallo de resolución DNS). Por tanto, V51 corrige la detección de capa y los errores de selección de campo identificados, pero la recuperación real de la geometría del Camino del Raso y del hito CV-70 PK 12+500 debe comprobarse desde la PWA publicada. No se afirma que esos dos registros se hayan validado en directo.
+- `node test.js`: superado. Incluye la reconstrucción de eje con hueco de 6 m, rechazo de hueco de 9 m, unión extremo-interior, rechazo de líneas paralelas cercanas, equivalencia «Camino del Raso» / «Camino El Raso» y validación de la coordenada municipal publicada.
+- Integridad del ZIP y comprobación de nombres/versiones de los archivos: se verifican al empaquetar.
 
-## Fuentes cartográficas
+## Limitaciones
 
-- ICV, Cartografía CV05 1:5.000 y WFS `0101_BCV05`: https://dadesobertes.gva.es/es/dataset/cartografia-oficial-de-la-comunitat-valenciana-a-escala-1-5-000-del-institut-cartografic-valenc5
-- ICV, Catálogo del Sistema Viario y WFS `0901_Viarias`: https://dadesobertes.gva.es/es/dataset/catalogo-del-sistema-viario-de-la-comunitat-valenciana
-- Modelo de datos del Catálogo Viario ICV: https://icvficherosweb.icv.gva.es/04/geonetwork/definicion_datos/0901_rtcv_catalogo_viario_mdatos.pdf
+No se ha podido consultar el WFS del ICV ni Overpass en directo desde el entorno de creación (resolución DNS de los servicios externos no disponible). Por ello no se afirma que la geometría real del Camino del Raso esté actualmente publicada en OpenStreetMap, ni que la topología real de los 26 segmentos de CV-70 ya conecte con el nuevo criterio. V52 corrige la lógica de consulta y reconstrucción; la prueba con datos reales debe realizarse desde la PWA publicada.
+
+## Fuentes
+
+- Ayuntamiento de Rojales / Generalitat Valenciana, PAM frente al riesgo de incendios forestales de Rojales, revisión 2025, tabla de caminos y coordenadas UTM: https://www.rojales.es/wp-content/uploads/2025/12/20251209_PAM_IF_Rojales-2025.pdf
+- Ayuntamiento de Rojales, cartografía municipal donde aparece Camino del Raso, octubre de 2025: https://www.rojales.es/wp-content/uploads/2025/12/20251209_Cartografia-1_-PTM.pdf
+- ICV, Catálogo del Sistema Viario y servicios WFS/WMS: https://dadesobertes.gva.es/es/dataset/catalogo-del-sistema-viario-de-la-comunitat-valenciana
+- ICV, cartografía oficial CV05 1:5.000 y servicios WFS/WMS: https://dadesobertes.gva.es/dataset/cartografia-oficial-de-la-comunitat-valenciana-a-escala-1-5-000-del-institut-cartografic-valenc5

@@ -458,48 +458,178 @@ function projectPointToSegment(point, a, b) {
   return { point: projected, t, distance: distance(point, projected) };
 }
 
-function buildRoadAxisGraph(roadFeatures, endpointTolerance = 0.5) {
+function buildRoadAxisGraph(roadFeatures, endpointTolerance = 8.0) {
+  // RedCarreteras puede devolver fragmentos separados por cambios de atributos
+  // o cortes administrativos. Reconectamos extremos con tolerancia limitada,
+  // continuidad direccional y sin dibujar segmentos rectos artificiales.
   const nodes = [];
-  const segments = [];
-  const bins = new Map();
+  const rawSegments = [];
+  const endpoints = [];
   const addNode = xy => {
     const id = nodes.length;
     nodes.push({ id, xy: xy.slice(0, 2), edges: [] });
     return id;
   };
-  const cellKey = (x, y) => `${x},${y}`;
-  const endpointNode = xy => {
-    const gx = Math.floor(xy[0] / endpointTolerance);
-    const gy = Math.floor(xy[1] / endpointTolerance);
-    for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) {
-      const candidates = bins.get(cellKey(gx + ox, gy + oy)) || [];
-      for (const id of candidates) if (distance(nodes[id].xy, xy) <= endpointTolerance) return id;
-    }
-    const id = addNode(xy);
-    const key = cellKey(gx, gy);
-    if (!bins.has(key)) bins.set(key, []);
-    bins.get(key).push(id);
-    return id;
+  const setEndpointNode = (endpoint, nodeId) => {
+    endpoint.nodeId = nodeId;
+    const split = endpoint.incidentSegment.splits.find(item => Math.abs(item.t - endpoint.t) < 1e-8);
+    if (split) split.nodeId = nodeId;
+    else endpoint.incidentSegment.splits.push({ t: endpoint.t, nodeId });
   };
+  const inwardVector = endpoint => {
+    const other = endpoint.t === 0 ? endpoint.incidentSegment.bXY : endpoint.incidentSegment.aXY;
+    return [other[0] - endpoint.xy[0], other[1] - endpoint.xy[1]];
+  };
+  const normalizedDot = (a, b) => {
+    const la = Math.hypot(a[0], a[1]), lb = Math.hypot(b[0], b[1]);
+    return la && lb ? (a[0] * b[0] + a[1] * b[1]) / (la * lb) : 1;
+  };
+  let partId = 0;
+  for (const feature of roadFeatures || []) {
+    for (const part of geometryLineParts(feature && feature.geometry)) {
+      const coords = (part || []).map(featureXY).filter(Boolean)
+        .filter((xy, index, list) => index === 0 || distance(xy, list[index - 1]) > 0.001);
+      if (coords.length < 2) { partId++; continue; }
+      const ids = coords.map(addNode);
+      const partSegments = [];
+      for (let index = 0; index < coords.length - 1; index++) {
+        const segment = {
+          partId, a: ids[index], b: ids[index + 1],
+          aXY: coords[index], bXY: coords[index + 1],
+          splits: [{ t: 0, nodeId: ids[index] }, { t: 1, nodeId: ids[index + 1] }]
+        };
+        rawSegments.push(segment);
+        partSegments.push(segment);
+      }
+      endpoints.push({ partId, xy: coords[0], nodeId: ids[0], incidentSegment: partSegments[0], t: 0, matched: false });
+      endpoints.push({ partId, xy: coords[coords.length - 1], nodeId: ids[ids.length - 1], incidentSegment: partSegments[partSegments.length - 1], t: 1, matched: false });
+      partId++;
+    }
+  }
+
+  let endpointSnapCount = 0;
+  let maxEndpointSnapMeters = 0;
+  // Primero se agrupan extremos prácticamente coincidentes (incluidas uniones
+  // en T o cruces que el WFS separó en entidades distintas).
+  const parent = endpoints.map((_, index) => index);
+  const find = value => parent[value] === value ? value : (parent[value] = find(parent[value]));
+  const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[rb] = ra; };
+  for (let i = 0; i < endpoints.length; i++) for (let j = i + 1; j < endpoints.length; j++) {
+    if (endpoints[i].partId === endpoints[j].partId) continue;
+    if (distance(endpoints[i].xy, endpoints[j].xy) <= 2.0) union(i, j);
+  }
+  const clusters = new Map();
+  endpoints.forEach((endpoint, index) => {
+    const root = find(index);
+    if (!clusters.has(root)) clusters.set(root, []);
+    clusters.get(root).push(endpoint);
+  });
+  for (const cluster of clusters.values()) {
+    if (cluster.length < 2) continue;
+    const shared = addNode([
+      cluster.reduce((sum, item) => sum + item.xy[0], 0) / cluster.length,
+      cluster.reduce((sum, item) => sum + item.xy[1], 0) / cluster.length
+    ]);
+    for (const endpoint of cluster) {
+      maxEndpointSnapMeters = Math.max(maxEndpointSnapMeters, distance(endpoint.xy, nodes[shared].xy));
+      setEndpointNode(endpoint, shared);
+      endpoint.matched = true;
+      endpointSnapCount++;
+    }
+  }
+
+  // Para huecos mayores de 2 m (hasta 8 m) solo se unen pares que se aproximan
+  // como continuación de un mismo eje: ambos tramos deben apuntar alejándose
+  // del pequeño hueco. Esto evita pegar ejes paralelos por proximidad lateral.
+  const endpointPairs = [];
+  for (let i = 0; i < endpoints.length; i++) for (let j = i + 1; j < endpoints.length; j++) {
+    const first = endpoints[i], second = endpoints[j];
+    if (first.matched || second.matched || first.partId === second.partId) continue;
+    const dx = second.xy[0] - first.xy[0], dy = second.xy[1] - first.xy[1];
+    const gap = Math.hypot(dx, dy);
+    if (gap <= 2.0 || gap > endpointTolerance) continue;
+    const towardSecond = [dx / gap, dy / gap];
+    const towardFirst = [-towardSecond[0], -towardSecond[1]];
+    const firstDot = normalizedDot(inwardVector(first), towardSecond);
+    const secondDot = normalizedDot(inwardVector(second), towardFirst);
+    if (firstDot <= -0.20 && secondDot <= -0.20) endpointPairs.push({ i, j, gap });
+  }
+  endpointPairs.sort((a, b) => a.gap - b.gap);
+  const compatible = new Map();
+  for (const pair of endpointPairs) {
+    if (!compatible.has(pair.i)) compatible.set(pair.i, []);
+    if (!compatible.has(pair.j)) compatible.set(pair.j, []);
+    compatible.get(pair.i).push({ other: pair.j, gap: pair.gap });
+    compatible.get(pair.j).push({ other: pair.i, gap: pair.gap });
+  }
+  for (const pair of endpointPairs) {
+    const first = endpoints[pair.i], second = endpoints[pair.j];
+    if (first.matched || second.matched) continue;
+    const nearFirst = (compatible.get(pair.i) || []).sort((a, b) => a.gap - b.gap);
+    const nearSecond = (compatible.get(pair.j) || []).sort((a, b) => a.gap - b.gap);
+    const firstUnique = nearFirst[0] && nearFirst[0].other === pair.j && (!nearFirst[1] || nearFirst[1].gap - pair.gap > 0.75);
+    const secondUnique = nearSecond[0] && nearSecond[0].other === pair.i && (!nearSecond[1] || nearSecond[1].gap - pair.gap > 0.75);
+    if (!firstUnique || !secondUnique) continue;
+    const shared = addNode([(first.xy[0] + second.xy[0]) / 2, (first.xy[1] + second.xy[1]) / 2]);
+    setEndpointNode(first, shared);
+    setEndpointNode(second, shared);
+    first.matched = second.matched = true;
+    endpointSnapCount++;
+    maxEndpointSnapMeters = Math.max(maxEndpointSnapMeters, pair.gap / 2);
+  }
+
+  // Un extremo también puede acabar en el interior de un tramo adyacente
+  // (unión en T). Se usa una tolerancia más estricta y se divide ese tramo en
+  // la proyección exacta; nunca se crea una arista recta de unión.
+  const interiorTolerance = Math.min(4.0, endpointTolerance);
+  for (const endpoint of endpoints) {
+    if (endpoint.matched) continue;
+    const projections = [];
+    for (const segment of rawSegments) {
+      if (segment.partId === endpoint.partId) continue;
+      const projection = projectPointToSegment(endpoint.xy, segment.aXY, segment.bXY);
+      if (projection.t <= 0.001 || projection.t >= 0.999 || projection.distance > interiorTolerance) continue;
+      projections.push({ segment, projection });
+    }
+    projections.sort((a, b) => a.projection.distance - b.projection.distance);
+    if (!projections.length) continue;
+    const best = projections[0];
+    const ambiguous = projections.slice(1).some(item =>
+      item.projection.distance <= best.projection.distance + 0.75
+      && distance(item.projection.point, best.projection.point) > 0.5
+    );
+    if (ambiguous) continue;
+    const nodeId = addNode(best.projection.point);
+    setEndpointNode(endpoint, nodeId);
+    best.segment.splits.push({ t: best.projection.t, nodeId });
+    endpoint.matched = true;
+    endpointSnapCount++;
+    maxEndpointSnapMeters = Math.max(maxEndpointSnapMeters, best.projection.distance);
+  }
+
+  const segments = [];
   const addEdge = (a, b) => {
     if (a === b) return;
-    const weight = distance(nodes[a].xy, nodes[b].xy);
-    if (!Number.isFinite(weight) || weight <= 0) return;
+    const aXY = nodes[a].xy, bXY = nodes[b].xy;
+    const weight = distance(aXY, bXY);
+    if (!Number.isFinite(weight) || weight <= 0.001) return;
+    if (nodes[a].edges.some(edge => edge.to === b)) return;
     nodes[a].edges.push({ to: b, weight });
     nodes[b].edges.push({ to: a, weight });
-    segments.push({ a, b, aXY: nodes[a].xy, bXY: nodes[b].xy });
+    segments.push({ a, b, aXY, bXY });
   };
-
-  const parts = (roadFeatures || []).flatMap(feature => geometryLineParts(feature && feature.geometry));
-  for (const part of parts) {
-    const coords = (part || []).map(featureXY).filter(Boolean).filter((xy, index, list) => index === 0 || distance(xy, list[index - 1]) > 0.001);
-    if (coords.length < 2) continue;
-    const ids = coords.map((xy, index) => index === 0 || index === coords.length - 1 ? endpointNode(xy) : addNode(xy));
-    for (let index = 0; index < ids.length - 1; index++) addEdge(ids[index], ids[index + 1]);
+  for (const segment of rawSegments) {
+    const splits = segment.splits.sort((a, b) => a.t - b.t);
+    const ordered = [];
+    for (const split of splits) {
+      const previous = ordered[ordered.length - 1];
+      if (!previous || split.t - previous.t > 1e-7) ordered.push(split);
+      else if (previous.nodeId !== split.nodeId) previous.nodeId = split.nodeId;
+    }
+    for (let index = 0; index < ordered.length - 1; index++) addEdge(ordered[index].nodeId, ordered[index + 1].nodeId);
   }
-  return { nodes, segments };
+  return { nodes, segments, connectionTolerance: endpointTolerance, endpointSnapCount, maxEndpointSnapMeters };
 }
-
 function addMarkerSnapCandidates(graph, marker, snapLimitMeters = 1.5, maxCandidates = 8) {
   const projections=[];
   for(const roadEdge of graph.segments||[]){
@@ -608,7 +738,7 @@ function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm) {
   // El eje se reconstruye como una red de segmentos. Los cortes de línea por
   // municipio/cambio de atributos no rompen el trazado, y las intersecciones
   // no se recorren de forma arbitraria como ocurría al concatenar líneas.
-  const graph = buildRoadAxisGraph(roadFeatures, 0.50);
+  const graph = buildRoadAxisGraph(roadFeatures, 8.0);
   const markers = getPkPointMarkers(pkFeatures, idVial || '');
   const exactMarkers = markers.filter(marker => Math.abs(marker.km - targetKm) <= 0.0005);
   const snapLimitMeters = 2.0;
@@ -722,9 +852,25 @@ const nearStreetFeatures=splitMunicipalPkFeatures.map(feature=>({...feature,geom
 if(locateRoadPointAtPk(splitMunicipalRoadFeatures,nearStreetFeatures,'',11).length!==0)throw new Error('V47 must reject hitos more than 1.5m from a nearby parallel line');
 const gapLines=[
  {geometry:{type:'LineString',coordinates:[[500000,4300000],[501000,4300200]]}},
- {geometry:{type:'LineString',coordinates:[[501002,4300200],[502000,4300000]]}}
+ {geometry:{type:'LineString',coordinates:[[501009,4300200],[502000,4300000]]}}
 ];
-if(locateRoadPointAtPk(gapLines,splitMunicipalPkFeatures,'',11).length!==0)throw new Error('V47 must not bridge non-connected line segments to fabricate an axis');
+if(locateRoadPointAtPk(gapLines,splitMunicipalPkFeatures,'',11).length!==0)throw new Error('V52 must not bridge a 9 m gap or fabricate a straight road connection');
+const repairableGapLines=[
+ {geometry:{type:'LineString',coordinates:[[500000,4300000],[501000,4300200]]}},
+ {geometry:{type:'LineString',coordinates:[[501006,4300200],[502000,4300000]]}}
+];
+const repairedGap=locateRoadPointAtPk(repairableGapLines,splitMunicipalPkFeatures,'',11);
+if(repairedGap.length!==1||distance(repairedGap[0].xy,[501000,4300200])>4)throw new Error('V52 must join a 6 m fragmented continuation by snapping endpoints without adding a straight connector');
+const endpointToInteriorMarkers=[
+ {properties:{Numero_pk:'10+000'},geometry:{type:'Point',coordinates:[510000,4300000]}},
+ {properties:{Numero_pk:'11+000'},geometry:{type:'Point',coordinates:[510499,4300500]}}
+];
+const endpointToInteriorRoad=[
+ {geometry:{type:'LineString',coordinates:[[510000,4300000],[510500,4300000]]}},
+ {geometry:{type:'LineString',coordinates:[[510499,4300001],[510499,4300500]]}}
+];
+const endpointToInteriorResult=locateRoadPointAtPk(endpointToInteriorRoad,endpointToInteriorMarkers,'',10.5);
+if(endpointToInteriorResult.length!==1||distance(endpointToInteriorResult[0].xy,[510499,4300000])>3)throw new Error('V52 must reconnect a 1 m endpoint-to-interior fragment split at the neighbouring road segment');
 if(normVialId('123.0000001')!==normVialId('123'))throw new Error('V47 id_vial numeric normalization failed');
 // PK anchors inside the same source LineString must be connected directly
 // along that source segment (not via both outer endpoints).
@@ -899,3 +1045,24 @@ const gml2d=gmlNumberPairsTest('700000 4300000 700100 4300050');
 const gml3d=gmlNumberPairsTest('700000 4300000 12 700100 4300050 13',3);
 if(gml2d.length!==2||gml2d[1][0]!==700100||gml3d.length!==2||gml3d[1][1]!==4300050)throw new Error('V50 GML parser must correctly read both declared 2D and 3D posList coordinates');
 console.log(JSON.stringify({v51Cv05PavedCamino:'accepted by explicit Camino toponym',v51Cv05NormalRoad:'excluded',v51Gml2dCoordinates:gml2d,v51Gml3dCoordinates:gml3d,v51ExactOfficialMarkerWithoutAxis:exactOfficialNoAxis[0].point}));
+
+
+// V52: Camino del Raso aparece como «Camino El Raso» en el PAM IF municipal
+// 2025 de Rojales. Solo se añade esta equivalencia local documentada y se usa
+// su punto UTM de referencia para validar la geometría complementaria OSM.
+function osmPathNameAliasesTest(name) {
+  const raw=String(name||'').trim();
+  const aliases=[raw,raw.replace(/^Camino\b/i,'Camí').replace(/^Camins?\b/i,'Camí'),raw.replace(/^Camí\b/i,'Camino')];
+  if(/^cami(?:no)? del raso$/i.test(normalizeNtvSearchName(raw)))aliases.push('Camino El Raso','Camí El Raso','Camí del Raso');
+  if(/^cami(?:no)? el raso$/i.test(normalizeNtvSearchName(raw)))aliases.push('Camino del Raso','Camí del Raso','Camí El Raso');
+  return [...new Set(aliases.map(v=>String(v||'').trim()).filter(Boolean))];
+}
+function osmNameMatchesRequestedTest(actual,requested){return osmPathNameAliasesTest(requested).some(alias=>ntvSearchNameMatches(actual,alias));}
+const rasoAliases=osmPathNameAliasesTest('Camino del Raso');
+if(!rasoAliases.includes('Camino El Raso')||!osmNameMatchesRequestedTest('Camino El Raso','Camino del Raso'))throw new Error('V52 must match the municipal variant «Camino El Raso» to the requested «Camino del Raso»');
+if(osmNameMatchesRequestedTest('Camino El Raso Norte','Camino del Raso'))throw new Error('V52 must not accept a path with extra name qualifiers');
+const officialRasoAnchor=[701967.57,4214976.65];
+const rasoNearReference=projectOnLine(officialRasoAnchor,[[701960,4214970],[701980,4214980]]);
+const rasoFarReference=projectOnLine(officialRasoAnchor,[[702500,4215200],[702700,4215200]]);
+if(!rasoNearReference||rasoNearReference.distance>250||!rasoFarReference||rasoFarReference.distance<=250)throw new Error('V52 Camino El Raso must be cross-checked against the published Rojales municipal reference point');
+console.log(JSON.stringify({v52RoadGapRepair:'6 m endpoint snap',v52RoadGapRejected:'9 m / no artificial connector',v52EndpointToInterior:true,v52RasoAlias:rasoAliases,v52RasoOfficialReferenceUTM:officialRasoAnchor}));
