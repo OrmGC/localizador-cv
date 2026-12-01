@@ -374,25 +374,22 @@ if (!manualPoint || Math.abs(manualPoint[0] - 1000) > 0.001 || Math.abs(manualPo
 if (pointAlongLine([[0, 0], [100, 0]], 101) !== null) throw new Error('Manual PK should fail when beyond the path length');
 console.log(JSON.stringify({ manualPkKm: parseSearchPkKm('12+350'), chainagePoint: manualPoint }));
 
-// V42: Google Maps receives the selected coordinates as a driving destination,
-// without a fixed origin so it can use the device's current location.
-function buildGoogleMapsGuidanceUrl(result) {
-  if (!result || !Array.isArray(result.point) || result.point.length < 2) throw new Error('No destination');
+// V49: Google Maps opens the searched coordinate directly, without route guidance.
+function buildGoogleMapsLocationUrl(result) {
+  if (!result || !Array.isArray(result.point) || result.point.length < 2) throw new Error('No located point');
   const latitude = Number(result.point[1]);
   const longitude = Number(result.point[0]);
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) throw new Error('Invalid coordinate');
-  const url = new URL('https://www.google.com/maps/dir/');
+  const url = new URL('https://www.google.com/maps/search/');
   url.searchParams.set('api', '1');
-  url.searchParams.set('destination', `${latitude.toFixed(7)},${longitude.toFixed(7)}`);
-  url.searchParams.set('travelmode', 'driving');
-  url.searchParams.set('dir_action', 'navigate');
+  url.searchParams.set('query', `${latitude.toFixed(7)},${longitude.toFixed(7)}`);
   return url.toString();
 }
-const maps = new URL(buildGoogleMapsGuidanceUrl({ point: [-0.1234567, 39.7654321] }));
-if (maps.searchParams.get('destination') !== '39.7654321,-0.1234567' || maps.searchParams.get('travelmode') !== 'driving' || maps.searchParams.has('origin')) {
-  throw new Error('Google Maps must route in driving mode from current location to the selected destination');
+const maps = new URL(buildGoogleMapsLocationUrl({ point: [-0.1234567, 39.7654321] }));
+if (maps.pathname !== '/maps/search/' || maps.searchParams.get('query') !== '39.7654321,-0.1234567' || maps.searchParams.has('destination') || maps.searchParams.has('travelmode') || maps.searchParams.has('dir_action')) {
+  throw new Error('Google Maps must open the exact searched point without starting navigation');
 }
-console.log(JSON.stringify({ googleMapsDestination: maps.searchParams.get('destination'), travelMode: maps.searchParams.get('travelmode'), origin: 'current device location' }));
+console.log(JSON.stringify({ googleMapsQuery: maps.searchParams.get('query'), mode: 'direct map search; no route' }));
 
 // V43: the ICV model documents `nombre`, `clase_cas/clase_val` and `id_vial`.
 function normalizeSearchName(value) {
@@ -771,7 +768,7 @@ function normalizeNtvSearchName(value){return normalizeSearchName(value)
 const NTV_GENERIC_TOKENS=new Set(['camino','cami','camin','senda','sender','sendero','assagador','pista','carrerada','cabanera','via','camins','de','del','dels','la','las','les','el','els','los','a','al','als','en']);
 function ntvSignificantTokens(value){return normalizeNtvSearchName(value).split(' ').filter(token=>token&&!NTV_GENERIC_TOKENS.has(token));}
 function ntvTokenEquivalent(a,b){if(a===b)return true;if(Math.min(a.length,b.length)<4||Math.abs(a.length-b.length)>1)return false;const prev=Array.from({length:b.length+1},(_,i)=>i);for(let i=1;i<=a.length;i++){let diag=prev[0];prev[0]=i;for(let j=1;j<=b.length;j++){const above=prev[j];prev[j]=Math.min(prev[j]+1,prev[j-1]+1,diag+(a[i-1]===b[j-1]?0:1));diag=above;}}return prev[b.length]<=1;}
-function ntvSearchNameMatches(actual,requested){const a=normalizeNtvSearchName(actual),q=normalizeNtvSearchName(requested);if(!a||!q)return false;if(a===q)return true;const at=ntvSignificantTokens(a),qt=ntvSignificantTokens(q);return qt.length>0&&qt.every(token=>at.some(candidate=>ntvTokenEquivalent(token,candidate)));}
+function ntvSearchNameMatches(actual,requested){const a=normalizeNtvSearchName(actual),q=normalizeNtvSearchName(requested);return Boolean(a&&q&&a===q);}
 function ntvSqlSearchVariants(requested){const canonical=normalizeNtvSearchName(requested),tokens=ntvSignificantTokens(requested);return [...new Set([String(requested||'').trim(),canonical,tokens.join(' '),...tokens].filter(Boolean))];}
 function ntvLayerScaleRank(name){const m=String(name||'').match(/cv\s*0*(\d+)\s*_?lineal/i);return m?Number(m[1]):999999;}
 function ntvPathGroupKey(feature){const p=feature.properties||{};return `${p.sourceLayer||'capa lineal'}|${p.toponimoId||feature.id||normalizeNtvSearchName(p.name||'')}`;}
@@ -787,7 +784,7 @@ function ntvFeatureIsPath(feature){
 }
 const ntvPath=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:42,toponimo_id:'NTV-42',clave_top:'30507',texto:'Camí del Dos',texto_normalizado:'cami del dos'},geometry:{paths:[[[700000,4300000],[700100,4300010],[700200,4300020]]]}},0);
 const ntvPathTextos500=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:50,toponimo_id:'NTV-50',clave_top:'30507',texto:'Camí',texto_normalizado:'cami',textos500:'Camí; Camí del Dos'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},8);
-if(!ntvPathTextos500.properties.nameVariants.includes('Camí del Dos')||!ntvSearchNameMatches(ntvPathTextos500.properties.nameVariants[2],'Camino Del Dos'))throw new Error('V47 must search alternate NTV names stored in textos500');
+if(!ntvPathTextos500.properties.nameVariants.includes('Camí del Dos')||!ntvPathTextos500.properties.nameVariants.some(value=>ntvSearchNameMatches(value,'Camino Del Dos')))throw new Error('V47 must search alternate NTV names stored in textos500');
 const ntvPathSuffix=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:43,clave_top:'30507A',texto:'Camí de Prova'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},1);
 const ntvAssagador=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:44,clave_top:'30508',texto:'Assagador del Dos'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},2);
 const ntvTrack=arcgisLineFeatureToGeoJson({attributes:{OBJECTID:45,clave_top:'30511',texto:'Pista del Dos'},geometry:{paths:[[[700000,4300000],[700100,4300010]]]}},3);
@@ -800,6 +797,26 @@ if(!ntvSearchNameMatches('Camí del Dos','Camino Del Dos'))throw new Error('V47 
 if(!ntvSearchNameMatches('Camí de les Palmeres als Carrillers','Camino de las Palmeras a los Carrilleros'))throw new Error('V48 must normalize articles, plurals and Spanish/Valencian path-name variants for the long Palmeras-Carrilleros route');
 if(!ntvSearchNameMatches('Camí dels Pins','Camino de los Pinos'))throw new Error('V48 must match Camino de los Pinos to Camí dels Pins');
 if(ntvSearchNameMatches('Camí','Camino de los Pinos'))throw new Error('V48 must not let a generic path label match a specific path name');
+if(ntvSearchNameMatches('Camí dels Pins de la Finca','Camino de los Pinos'))throw new Error('V49 must reject a similar path name with extra words');
+if(ntvSearchNameMatches('Camí dels Pins del Nord','Camino de los Pinos'))throw new Error('V49 must reject similarly named paths with a different qualifier');
+if(!ntvSearchNameMatches('Camí de les Palmeres als Carrillers','Camino de las Palmeras a los Carrilleros'))throw new Error('V49 must preserve exact Spanish/Valencian canonical equivalence');
+
+// V49: exact road-code tokens and WFS wildcard query for spaces/hyphens.
+function extractRoadDesignationCodes(value){const raw=String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();const codes=[];const re=/(?:^|[^A-Z0-9])([A-Z]{1,5})[\s._/-]*0*(\d{1,5}[A-Z]?)(?=$|[^A-Z0-9])/g;let m;while((m=re.exec(raw)))codes.push(`${m[1]}${m[2]}`);if(!codes.length){const compact=raw.replace(/[^A-Z0-9]/g,'').match(/^([A-Z]{1,5})0*(\d{1,5}[A-Z]?)$/);if(compact)codes.push(`${compact[1]}${compact[2]}`);}return [...new Set(codes)];}
+function roadDesignationMatches(actual,requested){const a=normalizeRoadDesignation(actual),q=normalizeRoadDesignation(requested);if(!a||!q)return false;if(a===q)return true;const wanted=extractRoadDesignationCodes(requested);return wanted.length>0&&wanted.some(code=>extractRoadDesignationCodes(actual).includes(code));}
+function roadPkSearchPatterns(requested){const text=String(requested||'').trim(),out=[{kind:'literal',value:text}];for(const code of extractRoadDesignationCodes(text)){const m=code.match(/^([A-Z]{1,5})(\d{1,5}[A-Z]?)$/);if(m)out.push({kind:'wildcard',value:`${m[1]}%${m[2]}`});}return out;}
+function roadPkNameFieldCandidates(fields=[]){const preferred=['Carretera','car_placa'];return [...new Set([...preferred,...fields.filter(field=>/carretera|placa|codigo.*(?:car|via)|codi.*(?:car|via)|nombre.*(?:car|via)|name.*road/i.test(String(field)))])];}
+function roadPkNumberFieldCandidates(fields=[]){return [...new Set(['Numero_pk',...fields.filter(field=>/(?:numero|num|punto|point).*pk|(?:^|[_])pk(?:$|[_])|pk.*(?:numero|num|metro|metre)/i.test(String(field)))])];}
+function buildWfsLikePatternFilter(property,pattern,version){const ns=version==='2.0.0'?{p:'fes',uri:'http://www.opengis.net/fes/2.0',tag:'ValueReference'}:{p:'ogc',uri:'http://www.opengis.net/ogc',tag:'PropertyName'};return `<${ns.p}:Filter xmlns:${ns.p}=\"${ns.uri}\"><${ns.p}:PropertyIsLike wildCard=\"%\" singleChar=\"_\" escapeChar=\"!\" matchCase=\"false\"><${ns.p}:${ns.tag}>${property}</${ns.p}:${ns.tag}><${ns.p}:Literal>%${pattern}%</${ns.p}:Literal></${ns.p}:PropertyIsLike></${ns.p}:Filter>`;}
+if(!roadDesignationMatches('CV 70','CV-70')||!roadDesignationMatches('CV-70','CV70'))throw new Error('V49 road lookup must accept hyphen/space formatting differences');
+if(roadDesignationMatches('CV-700','CV-70')||roadDesignationMatches('CV-70A','CV-70'))throw new Error('V49 road lookup must not confuse CV-70 with CV-700 or CV-70A');
+const cv70Patterns=roadPkSearchPatterns('CV-70');
+if(!cv70Patterns.some(p=>p.kind==='wildcard'&&p.value==='CV%70'))throw new Error('V49 road lookup must try a flexible CV-70 pattern');
+if(!buildWfsLikePatternFilter('Carretera','CV%70','2.0.0').includes('<fes:Literal>%CV%70%</fes:Literal>'))throw new Error('V49 WFS road pattern filter must preserve the wildcard');
+if(roadPkNameFieldCandidates(['Carretera','car_placa','id_vial']).join('|')!=='Carretera|car_placa')throw new Error('V49 must prioritize official road-name fields');
+if(!roadPkNumberFieldCandidates(['Numero_pk','id_vial']).includes('Numero_pk'))throw new Error('V49 must prioritize the official PK value field');
+if(Math.abs(parseSearchPkKm('12,500')-12.5)>1e-9)throw new Error('V49 must parse 12,500 as 12.500 km');
+if(Math.abs(parseOfficialPkKm('12,500')-12.5)>1e-9||Math.abs(parseOfficialPkKm('12500')-12.5)>1e-9)throw new Error('V49 must normalize official ICV PK string formats');
 const longNameSqlVariants=ntvSqlSearchVariants('Camino de las Palmeras a los Carrilleros');
 if(!longNameSqlVariants.includes('palmeres carrillers')||!longNameSqlVariants.includes('palmeres')||!longNameSqlVariants.includes('carrillers'))throw new Error('V48 SQL search must include distinctive tokens of a long path name');
 const multiScaleNtv=[

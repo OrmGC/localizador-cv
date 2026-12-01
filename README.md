@@ -1,49 +1,57 @@
-# Localizador CV · V48
+# Localizador CV · V49
 
-## Cambios de V48
+## Cambios de V49
 
-### Búsqueda de caminos: geometría correcta por escala
+### Búsqueda de caminos: evitar topónimos parecidos y municipios ajenos
 
-- Corregido un problema de V47: el mismo `toponimo_id` puede aparecer repetido en las capas `cv05_lineal`, `cv10_lineal`, `cv25_lineal` y `cv250_lineal`, pero cada escala contiene una geometría generalizada diferente. V48 ya no concatena esas geometrías como si fueran segmentos consecutivos.
-- Cuando un mismo topónimo está publicado en varias escalas, se conserva la geometría de mayor detalle disponible para ese topónimo (por ejemplo, `cv05_lineal` tiene prioridad sobre `cv250_lineal`). Se mantienen todos los fragmentos que pertenecen a ese mismo topónimo dentro de la capa elegida.
-- Los grupos de geometría se identifican ahora mediante `sourceLayer + toponimo_id`. También se eliminan fragmentos duplicados antes de unirlos y se reduce la tolerancia de conexión para evitar unir caminos distintos por proximidad.
-
-### Búsqueda de nombres castellanos y valencianos
-
-- La normalización reconoce equivalencias de artículos y contracciones, además de acentos y plurales. Por ejemplo:
+- La coincidencia del nombre pasa a ser estricta después de normalizar las equivalencias castellano/valenciano. Ya no se aceptan coincidencias por subconjuntos de palabras ni aproximaciones ortográficas que puedan confundir caminos distintos.
+- Se conservan las equivalencias de uso necesarias para los nombres probados:
   - `Camino de los Pinos` ↔ `Camí dels Pins`.
   - `Camino de las Palmeras a los Carrilleros` ↔ `Camí de les Palmeres als Carrillers`.
-- La búsqueda consulta los campos de nombre realmente publicados por cada capa, incluyendo `texto`, `texto_normalizado`, campos `textosNNN`, `transcripcion`, `nombre` o `name` cuando existan.
-- Para nombres largos, además de la denominación completa, consulta las palabras distintivas por separado; después valida localmente que todas las palabras importantes estén presentes. De este modo, una coincidencia genérica como `Camí` no puede sustituir a `Camino de los Pinos`.
-- La ficha conserva la denominación completa que mejor coincide con el texto introducido.
+  - `Camino del Dos` ↔ `Camí del Dos`.
+- Se siguen consultando los campos de nombre publicados por las capas lineales del Nomenclàtor, incluidos `texto`, `texto_normalizado`, `textosNNN`, `transcripcion`, `nombre` y `name` cuando estén disponibles.
+- Antes de presentar las ubicaciones se verifica el término municipal de cada punto mediante el servicio de municipios del ICV. Si el mismo nombre exacto produce ubicaciones en municipios distintos, la app deja de mostrar una lista mezclada y pide que se indique el término municipal en el nuevo campo de búsqueda. Si el ICV no logra verificar el municipio, no presenta la ubicación como confirmada.
+- Se conserva la separación por escala y por `toponimo_id`: no se unen geometrías generalizadas de escalas diferentes como si fueran partes de un mismo camino.
+- El PK de los caminos sigue siendo una distancia geométrica orientativa desde uno de los extremos de la línea. El Nomenclàtor no publica para ellos un PK cero ni un sentido kilométrico oficial; por eso se siguen presentando las dos orientaciones posibles.
 
-### Sentido del PK geométrico en caminos
+### Búsqueda de PK de carreteras: CV-70 y variantes de escritura
 
-- El Nomenclàtor no publica un hito PK cero ni un sentido kilométrico oficial para los caminos. La dirección del primer vértice de una línea puede depender de cómo se digitalizó el elemento.
-- Para evitar presentar una orientación arbitraria como si fuera la única correcta, V48 muestra las dos posibilidades: distancia desde el primer extremo de la geometría publicada y distancia desde el extremo contrario.
-- La pantalla de alternativas explica esta limitación y permite seleccionar el extremo de referencia. El PK sigue siendo una distancia acumulada calculada sobre la geometría, no un PK oficial.
-- Esta doble orientación se aplica tanto a caminos obtenidos del Catálogo Viario como a caminos obtenidos del Nomenclàtor.
+- La app consulta `DescribeFeatureType` para descubrir los campos realmente publicados por `CatalogoViarioCV.PKs` y conserva como respaldo los nombres oficiales del modelo de datos ICV.
+- Para la capa de PK se contemplan los campos oficiales `Carretera`, `car_placa`, `Numero_pk` e `id_vial`. El modelo de datos del ICV define `Carretera` como nombre de la carretera, `car_placa` como texto de la señal y `Numero_pk` como número del PK. Véase el modelo oficial enlazado al final.
+- La búsqueda prueba distintas grafías de un código viario: por ejemplo, `CV-70`, `CV 70` y `CV70`. Para ello añade una consulta con comodín intermedio (`CV%70`) y valida después el código completo para impedir coincidencias como `CV-700` o `CV-70A`.
+- Se normalizan los valores de PK publicados como texto, incluidos `12+500`, `12.500`, `12,500` y `12500` (cuando el servicio expresa el valor entero en metros). La entrada `12,500` se interpreta como 12,500 km, es decir, 12 km y 500 m.
+- La coordenada se sigue obteniendo mediante el hito oficial o interpolación sobre el eje conectado de `CatalogoViarioCV.RedCarreteras`. No se sustituye por una línea recta ni por una carretera cercana.
 
-### Carreteras y resto de la aplicación
+### Google Maps
 
-- Se conserva la búsqueda de CV-920, incluida la corrección del error `segment is not defined`, la reconstrucción del eje y la interpolación sobre la geometría oficial.
-- No se modifican la geolocalización, la selección de precisión 5/10/20 m, la información catastral, el visor GVA ni el guiado de Google Maps.
-- Manifiestos, recursos y caché del service worker actualizados a V48.
+- Se sustituye el botón **«Guiado en Google Maps»** por **«Abrir en Google Maps»**.
+- El nuevo botón abre la ubicación exacta de las coordenadas del punto PK ya localizado mediante una búsqueda directa en Google Maps. No solicita un modo de transporte, no construye una ruta y no inicia la navegación.
+
+### Compatibilidad
+
+- V49 parte de V48 y mantiene las correcciones anteriores de búsqueda y geolocalización, incluida la corrección que permitió localizar la CV-920 y el Camino del Dos en las pruebas reales previas del usuario.
+- Se mantienen los recursos y la caché del service worker versionados como V49 para forzar la actualización de la PWA.
 
 ## Fuentes cartográficas
 
 - Catálogo del Sistema Viario ICV: `https://terramapas.icv.gva.es/0901_Viarias`, capas `CatalogoViarioCV.PKs` y `CatalogoViarioCV.RedCarreteras`.
+- Modelo oficial de datos del Catálogo Viario ICV: `https://icvficherosweb.icv.gva.es/04/geonetwork/definicion_datos/0901_rtcv_catalogo_viario_mdatos.pdf`.
 - Nomenclàtor Toponímic ICV: capas lineales del servicio `https://carto.icv.gva.es/arcgis/rest/services/nomenclator/wms_toponimia_escalas/MapServer`.
-- Las capas lineales se seleccionan por su nivel de detalle y por los campos de denominación que declara su metadata ArcGIS REST.
 - Municipios: `https://carto.icv.gva.es/arcgis/rest/services/0105_delimitaciones/0105_Delimitaciones/MapServer/0/query`.
 
 ## Pruebas realizadas
 
 - `node --check app.js` y `node --check test.js`.
-- `node test.js`: pruebas previas de localización de carreteras, proyección de hitos, continuidad de segmentos, clases de caminos y equivalencias toponímicas.
-- Prueba de navegador Chromium con respuestas ArcGIS REST simuladas para `Camino de los Pinos` y `Camino de las Palmeras a los Carrilleros`: verifica selección de `cv05_lineal` frente a la geometría generalizada de `cv250_lineal`, nombres valencianos completos, conexión de dos fragmentos del mismo topónimo y generación de las dos orientaciones posibles. No se registraron errores JavaScript.
-- **Limitación:** estas pruebas usan respuestas simuladas. No se ha podido verificar en directo que los dos topónimos concretos estén publicados en las capas del ICV, ni cuál es el sentido de kilometraje que esperas usar. La búsqueda real debe probarse desde GitHub Pages y el Xiaomi 17T.
+- `node test.js`: pruebas unitarias de interpolación de PK, proyección de hitos, continuidad de segmentos, clases de caminos, equivalencias castellano/valenciano, rechazo de nombres parecidos, normalización de `CV-70`, formatos de PK y URL directa de Google Maps.
+- Prueba de navegador Chromium con respuestas Nomenclàtor y municipios simuladas: valida que `Camino de los Pinos` se corresponda con `Camí dels Pins`, que se descarte `Camí dels Pins de la Finca`, que se respete la escala cartográfica más detallada y que los nombres coincidentes en municipios distintos no se presenten juntos.
+- Prueba de navegador Chromium con respuestas WFS simuladas: valida la lectura del esquema de PK, la búsqueda de `CV-70` aunque el registro indique `CV 70`, y la interpolación del PK `12,500` sobre un eje de carretera de prueba.
+- **Limitación importante:** las pruebas de navegador usan datos simulados y verifican el funcionamiento del código; no demuestran que el WFS/ArcGIS del ICV esté devolviendo ahora mismo el registro real de la CV-70 o los caminos concretos. No he podido ejecutar una consulta directa en vivo a esos servicios desde este entorno. Por tanto, V49 necesita validación final desde GitHub Pages y el Xiaomi 17T.
 
 ## Instalación
 
-Descomprime el ZIP y sube todos los archivos directamente a la raíz del repositorio GitHub Pages, sustituyendo los anteriores. La primera carga debe realizarse mediante HTTPS. Después, cierra la PWA y vuelve a abrirla. Si conserva recursos antiguos, limpia la caché/datos del sitio para instalar la caché V48.
+1. Descomprime `localizador_cv_pwa_v49.zip`.
+2. Sube y sustituye los 17 archivos directamente en la raíz del repositorio GitHub Pages.
+3. Espera a que GitHub Pages publique la nueva versión, cierra la PWA y vuelve a abrirla.
+4. Si aparece todavía V48, borra la caché/datos del sitio en Chrome Android o vuelve a instalar la PWA.
+
+**Importante:** cuando busques un camino con un nombre repetido en distintos municipios, rellena el campo «Término municipal» para restringir la búsqueda.
