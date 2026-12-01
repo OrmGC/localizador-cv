@@ -436,9 +436,20 @@ function featureXY(coord) {
 
 function getProperty(props, aliases) {
   if (!props) return undefined;
-  const wanted = new Set((Array.isArray(aliases) ? aliases : [aliases]).map(normalizedKey));
+  // El orden de los alias es intencionado: por ejemplo, Numero_pk debe tener
+  // prioridad sobre id_pk. Iterar las propiedades del objeto hacía que el
+  // orden de serialización del WFS pudiera devolver el identificador del hito
+  // en lugar del kilometraje real.
+  const entries = new Map();
   for (const [key, value] of Object.entries(props)) {
-    if (wanted.has(normalizedKey(key)) && value !== null && value !== undefined && String(value).trim() !== '') return value;
+    const normalized = normalizedKey(key);
+    if (!entries.has(normalized) && value !== null && value !== undefined && String(value).trim() !== '') {
+      entries.set(normalized, value);
+    }
+  }
+  for (const alias of (Array.isArray(aliases) ? aliases : [aliases])) {
+    const value = entries.get(normalizedKey(alias));
+    if (value !== undefined) return value;
   }
   return undefined;
 }
@@ -667,20 +678,28 @@ function parseOfficialPkKm(value) {
   if (value === undefined || value === null) return null;
   const raw = String(value).trim().replace(/^PK\s*/i, '');
   if (!raw) return null;
+  let parsed = null;
   const plus = raw.match(/^(-?\d+)\s*\+\s*(\d{1,3})(?:[,.]\d+)?$/i);
-  if (plus) return Number(plus[1]) + Number(plus[2].padStart(3, '0')) / 1000;
-  const metres = raw.match(/^(-?\d+(?:[,.]\d+)?)\s*(?:m|metros|metres)$/i);
-  if (metres) {
-    const parsed = Number(metres[1].replace(',', '.'));
-    return Number.isFinite(parsed) ? parsed / 1000 : null;
+  if (plus) parsed = Number(plus[1]) + Number(plus[2].padStart(3, '0')) / 1000;
+  if (parsed === null) {
+    const metres = raw.match(/^(-?\d+(?:[,.]\d+)?)\s*(?:m|metros|metres)$/i);
+    if (metres) {
+      const metresValue = Number(metres[1].replace(',', '.'));
+      parsed = Number.isFinite(metresValue) ? metresValue / 1000 : null;
+    }
   }
-  const cleaned = raw.replace(/\s/g, '').replace(',', '.').replace(/[^0-9.+-]/g, '');
-  const parsed = Number(cleaned);
-  if (!Number.isFinite(parsed)) return null;
-  // A plain integer such as "12350" in Numero_pk denotes metres. Decimal
-  // values such as "12.350" already denote kilometres.
-  if (/^-?\d+$/.test(cleaned) && Math.abs(parsed) >= 1000) return parsed / 1000;
-  return parsed;
+  if (parsed === null) {
+    const cleaned = raw.replace(/\s/g, '').replace(',', '.').replace(/[^0-9.+-]/g, '');
+    parsed = Number(cleaned);
+    if (!Number.isFinite(parsed)) return null;
+    // Un entero en Numero_pk representa metros; un decimal como 12.350 ya
+    // representa kilómetros. Nunca se interpreta un ID como kilometraje.
+    if (/^-?\d+$/.test(cleaned) && Math.abs(parsed) >= 1000) parsed /= 1000;
+  }
+  // La red viaria de la Comunitat Valenciana no tiene tramos de miles de km.
+  // Este límite impide que valores como id_pk=30090007971 se conviertan en
+  // un falso PK de 30.090.007+971.
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2000 ? parsed : null;
 }
 
 function formatPk(km) {
@@ -4174,11 +4193,15 @@ function roadPkNameFieldCandidates(schemaFields = []) {
 }
 
 function roadPkNumberFieldCandidates(schemaFields = []) {
-  const preferred = ['Numero_pk'];
-  const candidates = schemaFields.filter(field =>
-    /(?:numero|num|punto|point).*pk|(?:^|[_])pk(?:$|[_])|pk.*(?:numero|num|metro|metre)/i.test(String(field))
-  );
-  return [...new Set([...preferred, ...candidates])];
+  const normalized = value => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const preferred = schemaFields.filter(field => normalized(field) === 'numeropk');
+  const safeCandidates = schemaFields.filter(field => {
+    const key = normalized(field);
+    // id_pk identifica el registro del hito; no expresa su kilometraje.
+    if (!key || /^(id|objectid|globalid|fid|vialid|idpk|pkid)$/.test(key)) return false;
+    return /(?:numero|num|punto|point|kilomet|metre|meter).*pk|pk.*(?:numero|num|metro|metre|meter)/i.test(String(field));
+  });
+  return [...new Set([...preferred, 'Numero_pk', ...safeCandidates])];
 }
 
 async function discoverRoadPkSchema() {
@@ -5230,7 +5253,7 @@ async function mapWithConcurrency(items, limit, mapper) {
   return results;
 }
 
-// V50: la cartografía vectorial oficial CV05 (1:5.000) publica la capa
+// V50/V51: la cartografía vectorial oficial CV05 (1:5.000) publica la capa
 // CV05ComuRed. Sus campos TEXTO e ID_TOPO enlazan la geometría con el NTV;
 // FICHA clasifica el elemento lineal. Es la fuente de mayor detalle para
 // caminos locales que no aparecen en las capas generalizadas del Nomenclátor.
@@ -5247,37 +5270,53 @@ async function discoverCv05ComuRedLayer() {
   if (state.cv05ComuRedLayer) return state.cv05ComuRedLayer;
   const serviceUrl = CONFIG.cv05WfsUrl;
   const candidates = [];
-  const capabilityVariants = [
-    { version: '2.0.0', parameter: 'typename' },
+  const errors = [];
+  const versions = [
     { version: '2.0.0', parameter: 'typeNames' },
+    { version: '2.0.0', parameter: 'typename' },
     { version: '1.1.0', parameter: 'typeName' }
   ];
-  for (const variant of capabilityVariants) {
+  const normalized = value => String(value || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const isServiceException = xml => Array.from(xml.getElementsByTagNameNS('*', '*')).some(node =>
+    ['ExceptionReport', 'ServiceExceptionReport', 'ExceptionText', 'ServiceException'].includes(xmlLocalName(node))
+  );
+
+  // El nombre cualificado no se debe adivinar: leer primero el Name exacto de
+  // GetCapabilities evita construir el falso typename «CV05.CV05ComuRed».
+  for (const variant of versions) {
     try {
       const params = new URLSearchParams({ service: 'WFS', version: variant.version, request: 'GetCapabilities' });
       const response = await fetch(`${serviceUrl}?${params.toString()}`, {
         method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
       });
-      if (!response.ok) continue;
+      if (!response.ok) { errors.push(`GetCapabilities ${variant.version}: HTTP ${response.status}`); continue; }
       const xmlText = await response.text();
       const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
-      if (xml.querySelector('parsererror')) continue;
+      if (xml.querySelector('parsererror')) { errors.push(`GetCapabilities ${variant.version}: XML no válido`); continue; }
+      if (isServiceException(xml)) { errors.push(`GetCapabilities ${variant.version}: ${wfsExceptionText(xmlText)}`); continue; }
       for (const featureType of Array.from(xml.getElementsByTagNameNS('*', 'FeatureType'))) {
         const name = getXmlChildText(featureType, 'Name');
-        if (name && /(?:^|[.:])cv05comured$/i.test(name)) candidates.push(name);
+        if (name && normalized(name).endsWith('cv05comured')) candidates.push(name);
       }
       if (candidates.length) break;
-    } catch (_) { /* Se prueban nombres de capa conocidos más abajo. */ }
+    } catch (error) {
+      errors.push(`GetCapabilities ${variant.version}: ${error.message || error}`);
+    }
   }
-  candidates.push('CV05.CV05ComuRed', 'CV05ComuRed', 'cv05:CV05ComuRed', 'cv05.cv05comured');
+
+  // Respaldo para servidores que no exponen bien GetCapabilities. Se incluyen
+  // las grafías de namespace sensibles a mayúsculas/minúsculas.
+  candidates.push(
+    'CV05:CV05ComuRed', 'BCV05:CV05ComuRed', 'bcv05:CV05ComuRed',
+    'cv05:CV05ComuRed', 'cv05:cv05comured', 'CV05ComuRed',
+    'CV05.CV05ComuRed', 'BCV05.CV05ComuRed', 'cv05.cv05comured'
+  );
   const uniqueNames = [...new Set(candidates)];
   const schemaVariants = [
-    { version: '2.0.0', parameter: 'typename' },
     { version: '2.0.0', parameter: 'typeNames' },
+    { version: '2.0.0', parameter: 'typename' },
     { version: '1.1.0', parameter: 'typeName' }
   ];
-  const normalized = value => String(value || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
-  const errors = [];
   for (const typeName of uniqueNames) {
     for (const variant of schemaVariants) {
       try {
@@ -5286,10 +5325,24 @@ async function discoverCv05ComuRedLayer() {
         const response = await fetch(`${serviceUrl}?${params.toString()}`, {
           method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
         });
-        if (!response.ok) { errors.push(`${typeName}: HTTP ${response.status}`); continue; }
+        if (!response.ok) { errors.push(`${typeName} (${variant.version}): HTTP ${response.status}`); continue; }
         const xmlText = await response.text();
         const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
-        if (xml.querySelector('parsererror')) continue;
+        if (xml.querySelector('parsererror')) { errors.push(`${typeName}: XSD/XML no válido`); continue; }
+        // Un WFS GeoServer puede responder HTTP 200 con ServiceException XML.
+        // V50 confundía esa respuesta de error (sin elementos XSD) con un XSD
+        // importado y daba por válida la primera capa inventada de la lista.
+        if (isServiceException(xml)) {
+          errors.push(`${typeName} (${variant.version}): ${wfsExceptionText(xmlText)}`);
+          continue;
+        }
+        const root = xml.documentElement;
+        const isXsdSchema = xmlLocalName(root).toLowerCase() === 'schema'
+          && String(root.namespaceURI || '').includes('http://www.w3.org/2001/XMLSchema');
+        if (!isXsdSchema) {
+          errors.push(`${typeName} (${variant.version}): DescribeFeatureType no devolvió un esquema XML Schema`);
+          continue;
+        }
         const fields = Array.from(xml.getElementsByTagNameNS('*', 'element'))
           .map(node => String(node.getAttribute('name') || '').trim()).filter(Boolean);
         const fieldKeys = new Set(fields.map(normalized));
@@ -5304,10 +5357,9 @@ async function discoverCv05ComuRedLayer() {
           };
           return state.cv05ComuRedLayer;
         }
-        if (!fields.length && candidates.includes(typeName)) {
-          // Algunos endpoints publican el esquema mediante XSD importado y el
-          // navegador no recibe sus elementos en el documento principal. La
-          // definición oficial BCV05 confirma estos campos para CV05ComuRed.
+        if (!fields.length) {
+          // XSD válido con import/include: en ese caso sí se puede usar el
+          // esquema documentado del producto CV05 para esta capa.
           state.cv05ComuRedLayer = {
             name: typeName,
             fields: ['FICHA', 'TEXTO', 'ID_TOPO', 'CLAVE_TOP'],
@@ -5315,11 +5367,13 @@ async function discoverCv05ComuRedLayer() {
           };
           return state.cv05ComuRedLayer;
         }
-        if (fields.length) errors.push(`${typeName}: campos publicados (${fields.slice(0, 12).join(', ')})`);
-      } catch (error) { errors.push(`${typeName}: ${error.message || error}`); }
+        errors.push(`${typeName}: campos publicados (${fields.slice(0, 12).join(', ')})`);
+      } catch (error) {
+        errors.push(`${typeName} (${variant.version}): ${error.message || error}`);
+      }
     }
   }
-  throw new Error(`No se ha podido descubrir la capa CV05ComuRed del servicio 0101_BCV05. ${errors[0] || 'La capa no aparece en GetCapabilities/DescribeFeatureType.'}`);
+  throw new Error(`No se ha podido descubrir la capa CV05ComuRed del servicio 0101_BCV05. Se probaron ${uniqueNames.join(', ')}. ${errors.slice(0, 5).join(' | ') || 'La capa no aparece en GetCapabilities/DescribeFeatureType.'}`);
 }
 
 function cv05FeatureNameVariants(props) {
@@ -5383,8 +5437,49 @@ async function fetchCv05NamedPathFeatures(requestedName) {
   return { layer, features: unique };
 }
 
+async function cv05FeatureHasMunicipalityPart(feature, municipalityFilter) {
+  if (!municipalityFilter) return true;
+  const query = normalizeSearchName(municipalityFilter);
+  const lines = geometryLineParts(feature && feature.geometry).flatMap(part => mergeConnectedLines([part], 2));
+  const samples = [];
+  for (const line of lines) {
+    const length = polylineLength(line);
+    if (length <= 0) continue;
+    for (const fraction of [0.2, 0.5, 0.8]) {
+      const point = pointAlongLine(line, length * fraction);
+      if (point) samples.push(point);
+    }
+  }
+  const unique = [];
+  for (const point of samples) if (!unique.some(other => distance(other, point) < 2)) unique.push(point);
+  let verifiedSamples = 0;
+  for (const point of unique) {
+    const municipality = await municipalityAtPoint(point).catch(() => null);
+    if (!municipality) continue;
+    verifiedSamples++;
+    const names = [municipality.name, municipality.valencianName].filter(Boolean).map(normalizeSearchName);
+    if (names.some(actual => actual.includes(query) || query.includes(actual))) return true;
+  }
+  // null means that none of the municipality point checks was verifiable;
+  // it must not be reported as a confirmed absence from the municipality.
+  return verifiedSamples ? false : null;
+}
+
 async function searchPathPkCv05(name, targetKm, municipalityFilter = '') {
-  const { layer, features } = await fetchCv05NamedPathFeatures(name);
+  const { layer, features: allFeatures } = await fetchCv05NamedPathFeatures(name);
+  // Si el usuario indicó municipio, quitar antes del cálculo los tramos que
+  // pertenecen por completo a otros municipios. Se muestrean tres puntos por
+  // geometría para no perder una línea que cruce un límite municipal.
+  const municipalityChecks = municipalityFilter
+    ? await mapWithConcurrency(allFeatures, 6, feature => cv05FeatureHasMunicipalityPart(feature, municipalityFilter))
+    : [];
+  const features = municipalityFilter
+    ? allFeatures.filter((feature, index) => municipalityChecks[index] === true)
+    : allFeatures;
+  if (!features.length && municipalityFilter && municipalityChecks.every(value => value === null)) {
+    throw new Error(`CV05ComuRed sí devolvió geometrías para «${name}», pero el servicio de municipios del ICV no ha permitido verificar si pertenecen a «${municipalityFilter}». No se mostrarán ubicaciones sin comprobar el término municipal.`);
+  }
+  if (!features.length) throw new Error(`CV05ComuRed sí devolvió el topónimo «${name}», pero no hay tramos de esa geometría dentro del término municipal «${municipalityFilter}».`);
   const groups = new Map();
   for (const feature of features) {
     const props = feature.properties || {};

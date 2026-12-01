@@ -5,9 +5,14 @@ function normalizedKey(value) {
 }
 function getProperty(props, aliases) {
   if (!props) return undefined;
-  const wanted = new Set((Array.isArray(aliases) ? aliases : [aliases]).map(normalizedKey));
+  const entries = new Map();
   for (const [key, value] of Object.entries(props)) {
-    if (wanted.has(normalizedKey(key)) && value !== null && value !== undefined && String(value).trim() !== '') return value;
+    const normalized = normalizedKey(key);
+    if (!entries.has(normalized) && value !== null && value !== undefined && String(value).trim() !== '') entries.set(normalized, value);
+  }
+  for (const alias of (Array.isArray(aliases) ? aliases : [aliases])) {
+    const value = entries.get(normalizedKey(alias));
+    if (value !== undefined) return value;
   }
   return undefined;
 }
@@ -143,18 +148,20 @@ function parseOfficialPkKm(value) {
   if (value === undefined || value === null) return null;
   const raw = String(value).trim().replace(/^PK\s*/i, '');
   if (!raw) return null;
+  let parsed = null;
   const plus = raw.match(/^(-?\d+)\s*\+\s*(\d{1,3})(?:[,.]\d+)?$/i);
-  if (plus) return Number(plus[1]) + Number(plus[2].padStart(3, '0')) / 1000;
-  const metres = raw.match(/^(-?\d+(?:[,.]\d+)?)\s*(?:m|metros|metres)$/i);
-  if (metres) {
-    const parsed = Number(metres[1].replace(',', '.'));
-    return Number.isFinite(parsed) ? parsed / 1000 : null;
+  if (plus) parsed = Number(plus[1]) + Number(plus[2].padStart(3, '0')) / 1000;
+  if (parsed === null) {
+    const metres = raw.match(/^(-?\d+(?:[,.]\d+)?)\s*(?:m|metros|metres)$/i);
+    if (metres) { const m = Number(metres[1].replace(',', '.')); parsed = Number.isFinite(m) ? m / 1000 : null; }
   }
-  const cleaned = raw.replace(/\s/g, '').replace(',', '.').replace(/[^0-9.+-]/g, '');
-  const parsed = Number(cleaned);
-  if (!Number.isFinite(parsed)) return null;
-  if (/^-?\d+$/.test(cleaned) && Math.abs(parsed) >= 1000) return parsed / 1000;
-  return parsed;
+  if (parsed === null) {
+    const cleaned = raw.replace(/\s/g, '').replace(',', '.').replace(/[^0-9.+-]/g, '');
+    parsed = Number(cleaned);
+    if (!Number.isFinite(parsed)) return null;
+    if (/^-?\d+$/.test(cleaned) && Math.abs(parsed) >= 1000) parsed /= 1000;
+  }
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2000 ? parsed : null;
 }
 const pkFormats = [
   ['12+350', 12.35], ['PK 12+350', 12.35], ['12.350', 12.35],
@@ -164,6 +171,11 @@ for (const [raw, expected] of pkFormats) {
   const actual = parseOfficialPkKm(raw);
   if (Math.abs(actual - expected) > 0.000001) throw new Error(`Numero_pk parsing failed for ${raw}: ${actual}`);
 }
+const markerWithIdentifierFirst={id_pk:'30090007971',Numero_pk:'12+500',id_vial:'123'};
+if(getProperty(markerWithIdentifierFirst,['Numero_pk','id_pk'])!=='12+500')throw new Error('PK field priority must prefer Numero_pk over id_pk regardless of WFS property order');
+if(parseOfficialPkKm('30090007+971')!==null)throw new Error('A huge id_pk value must never be accepted as a road kilometre');
+const safePkFields=roadPkNumberFieldCandidates(['objectid','id_pk','Numero_pk','id_vial']);
+if(safePkFields.some(field=>/^id_?pk$/i.test(field))||safePkFields[0]!=='Numero_pk')throw new Error('PK schema discovery must exclude id_pk and prioritize Numero_pk');
 
 function callejeroName(props) {
   return getProperty(props, [
@@ -793,7 +805,7 @@ function extractRoadDesignationCodes(value){const raw=String(value||'').normaliz
 function roadDesignationMatches(actual,requested){const a=normalizeRoadDesignation(actual),q=normalizeRoadDesignation(requested);if(!a||!q)return false;if(a===q)return true;const wanted=extractRoadDesignationCodes(requested);return wanted.length>0&&wanted.some(code=>extractRoadDesignationCodes(actual).includes(code));}
 function roadPkSearchPatterns(requested){const text=String(requested||'').trim(),out=[{kind:'literal',value:text}];for(const code of extractRoadDesignationCodes(text)){const m=code.match(/^([A-Z]{1,5})(\d{1,5}[A-Z]?)$/);if(m)out.push({kind:'wildcard',value:`${m[1]}%${m[2]}`});}return out;}
 function roadPkNameFieldCandidates(fields=[]){const preferred=['Carretera','car_placa'];return [...new Set([...preferred,...fields.filter(field=>/carretera|placa|codigo.*(?:car|via)|codi.*(?:car|via)|nombre.*(?:car|via)|name.*road/i.test(String(field)))])];}
-function roadPkNumberFieldCandidates(fields=[]){return [...new Set(['Numero_pk',...fields.filter(field=>/(?:numero|num|punto|point).*pk|(?:^|[_])pk(?:$|[_])|pk.*(?:numero|num|metro|metre)/i.test(String(field)))])];}
+function roadPkNumberFieldCandidates(fields=[]){const norm=v=>String(v||'').toLowerCase().replace(/[^a-z0-9]/g,'');const preferred=fields.filter(f=>norm(f)==='numeropk');const safe=fields.filter(f=>{const k=norm(f);if(/^(id|objectid|globalid|fid|vialid|idpk|pkid)$/.test(k))return false;return /(?:numero|num|punto|point|kilomet|metre|meter).*pk|pk.*(?:numero|num|metro|metre|meter)/i.test(String(f));});return [...new Set([...preferred,'Numero_pk',...safe])];}
 function buildWfsLikePatternFilter(property,pattern,version){const ns=version==='2.0.0'?{p:'fes',uri:'http://www.opengis.net/fes/2.0',tag:'ValueReference'}:{p:'ogc',uri:'http://www.opengis.net/ogc',tag:'PropertyName'};return `<${ns.p}:Filter xmlns:${ns.p}=\"${ns.uri}\"><${ns.p}:PropertyIsLike wildCard=\"%\" singleChar=\"_\" escapeChar=\"!\" matchCase=\"false\"><${ns.p}:${ns.tag}>${property}</${ns.p}:${ns.tag}><${ns.p}:Literal>%${pattern}%</${ns.p}:Literal></${ns.p}:PropertyIsLike></${ns.p}:Filter>`;}
 if(!roadDesignationMatches('CV 70','CV-70')||!roadDesignationMatches('CV-70','CV70'))throw new Error('V49 road lookup must accept hyphen/space formatting differences');
 if(roadDesignationMatches('CV-700','CV-70')||roadDesignationMatches('CV-70A','CV-70'))throw new Error('V49 road lookup must not confuse CV-70 with CV-700 or CV-70A');
@@ -864,6 +876,7 @@ if (!likeV11.includes('ogc:PropertyName>nombre')) throw new Error('WFS 1.1 OGC P
 if (!combinedV2.includes('<fes:And>') || !combinedV2.includes('clase_cas')) throw new Error('WFS combined name+class filter invalid');
 console.log(JSON.stringify({
   officialPkStringFormats: pkFormats.map(([raw]) => raw),
+  officialPkIdentifierCollision: { selected: getProperty(markerWithIdentifierFirst,['Numero_pk','id_pk']), rejectedHugeValue: parseOfficialPkKm('30090007+971') === null, safeFields: safePkFields },
   officialPathClasses: ['Camino', 'Camí', 'Camino / Camí'],
   excludedClasses: ['Urbano', 'Camino-Vial urbano'],
   wfsFilterVersions: ['2.0.0 FES', '1.1.0 OGC'],
@@ -871,7 +884,7 @@ console.log(JSON.stringify({
 }));
 
 
-// V50: CV05ComuRed classifies the physical road surface separately from its
+// V51: CV05ComuRed classifies the physical road surface separately from its
 // associated NTV name. Explicit Camino/Camí toponyms must still be found when
 // their mapped surface is paved (COM02), but ordinary roads/streets are not paths.
 const CV05_PATH_FICHAS_TEST=new Set(['COM03','COM04','COM12','COM14','COM60','COM160','COM162','COM163','COM166','COM80']);
@@ -885,4 +898,4 @@ function gmlNumberPairsTest(text,dimension=2){const n=Number(dimension)>=2?Numbe
 const gml2d=gmlNumberPairsTest('700000 4300000 700100 4300050');
 const gml3d=gmlNumberPairsTest('700000 4300000 12 700100 4300050 13',3);
 if(gml2d.length!==2||gml2d[1][0]!==700100||gml3d.length!==2||gml3d[1][1]!==4300050)throw new Error('V50 GML parser must correctly read both declared 2D and 3D posList coordinates');
-console.log(JSON.stringify({v50Cv05PavedCamino:'accepted by explicit Camino toponym',v50Cv05NormalRoad:'excluded',v50Gml2dCoordinates:gml2d,v50Gml3dCoordinates:gml3d,v50ExactOfficialMarkerWithoutAxis:exactOfficialNoAxis[0].point}));
+console.log(JSON.stringify({v51Cv05PavedCamino:'accepted by explicit Camino toponym',v51Cv05NormalRoad:'excluded',v51Gml2dCoordinates:gml2d,v51Gml3dCoordinates:gml3d,v51ExactOfficialMarkerWithoutAxis:exactOfficialNoAxis[0].point}));
