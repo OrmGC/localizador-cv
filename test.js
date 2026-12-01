@@ -319,7 +319,7 @@ if (portalFallback.number !== '26' || portalFallback.isIcvPrimary || portalFallb
 }
 
 
-// V41 manual search helpers.
+// V42 manual search and municipality helpers.
 function parseSearchPkKm(value) {
   const km = numberOrNull(value);
   if (!Number.isFinite(km) || km < 0) throw new Error('Invalid PK');
@@ -347,7 +347,7 @@ if (!manualPoint || Math.abs(manualPoint[0] - 1000) > 0.001 || Math.abs(manualPo
 if (pointAlongLine([[0, 0], [100, 0]], 101) !== null) throw new Error('Manual PK should fail when beyond the path length');
 console.log(JSON.stringify({ manualPkKm: parseSearchPkKm('12+350'), chainagePoint: manualPoint }));
 
-// V41: Google Maps receives the selected coordinates as a driving destination,
+// V42: Google Maps receives the selected coordinates as a driving destination,
 // without a fixed origin so it can use the device's current location.
 function buildGoogleMapsGuidanceUrl(result) {
   if (!result || !Array.isArray(result.point) || result.point.length < 2) throw new Error('No destination');
@@ -366,3 +366,62 @@ if (maps.searchParams.get('destination') !== '39.7654321,-0.1234567' || maps.sea
   throw new Error('Google Maps must route in driving mode from current location to the selected destination');
 }
 console.log(JSON.stringify({ googleMapsDestination: maps.searchParams.get('destination'), travelMode: maps.searchParams.get('travelmode'), origin: 'current device location' }));
+
+// V42: The ICV publishes paths as Camino/Camí class in RedCarreteras,
+// not as a separate Caminos feature type. Urban roads remain excluded.
+function normalizeSearchName(value) {
+  return normalizeLayerText(value).replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+}
+function isOfficialPathFeature(feature) {
+  const props = feature && feature.properties ? feature.properties : {};
+  const rawClass = getProperty(props, ['clase_cas', 'clase_val', 'clase', 'clase_vial']);
+  const physicalClass = normalizeSearchName(rawClass || '');
+  const hierarchy = normalizeSearchName(getProperty(props, ['jerarquia_cas', 'jerarquia_val', 'jerarquia']) || '');
+  const isCaminoClass = /^(camino|cami)(\s+(camino|cami))?$/.test(physicalClass);
+  return isCaminoClass && !/camino vial urbano|cami vial urba/.test(hierarchy);
+}
+if (!isOfficialPathFeature({ properties: { clase_cas: 'Camino' } })) throw new Error('ICV Camino classification not recognized');
+if (!isOfficialPathFeature({ properties: { clase_val: 'Camí' } })) throw new Error('ICV Camí classification not recognized');
+if (!isOfficialPathFeature({ properties: { clase_cas: 'Camino / Camí' } })) throw new Error('Bilingual Camino/Camí classification not recognized');
+if (isOfficialPathFeature({ properties: { clase_cas: 'Urbano' } })) throw new Error('Urban streets must not be classified as paths');
+if (isOfficialPathFeature({ properties: { clase_cas: 'Camino', jerarquia_cas: 'Camino-Vial urbano' } })) throw new Error('Urban path/way hierarchy must be excluded from independent paths');
+
+function escapeXmlText(value) {
+  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+function wfsFilterNamespace(version) {
+  return version === '2.0.0'
+    ? { prefix: 'fes', uri: 'http://www.opengis.net/fes/2.0', propertyTag: 'ValueReference' }
+    : { prefix: 'ogc', uri: 'http://www.opengis.net/ogc', propertyTag: 'PropertyName' };
+}
+function buildWfsLikeFilter(property, value, version) {
+  const ns = wfsFilterNamespace(version), p = ns.prefix;
+  const pattern = String(value || '').trim().replace(/!/g, '!!').replace(/%/g, '!%').replace(/_/g, '!_');
+  return `<${p}:Filter xmlns:${p}="${ns.uri}"><${p}:PropertyIsLike wildCard="%" singleChar="_" escapeChar="!" matchCase="false"><${p}:${ns.propertyTag}>${escapeXmlText(property)}</${p}:${ns.propertyTag}><${p}:Literal>%${escapeXmlText(pattern)}%</${p}:Literal></${p}:PropertyIsLike></${p}:Filter>`;
+}
+function buildWfsEqualFilter(property, value, version) {
+  const ns = wfsFilterNamespace(version), p = ns.prefix;
+  return `<${p}:Filter xmlns:${p}="${ns.uri}"><${p}:PropertyIsEqualTo matchCase="false"><${p}:${ns.propertyTag}>${escapeXmlText(property)}</${p}:${ns.propertyTag}><${p}:Literal>${escapeXmlText(value)}</${p}:Literal></${p}:PropertyIsEqualTo></${p}:Filter>`;
+}
+function buildWfsAndFilter(filters, version) {
+  const ns = wfsFilterNamespace(version), p = ns.prefix;
+  const children = filters.map(filter => {
+    const match = String(filter).match(/^<([A-Za-z0-9_]+):Filter[^>]*>([\s\S]*)<\/\1:Filter>$/);
+    if (!match) throw new Error('Invalid combined filter');
+    return match[2];
+  }).join('');
+  return `<${p}:Filter xmlns:${p}="${ns.uri}"><${p}:And>${children}</${p}:And></${p}:Filter>`;
+}
+const likeV2 = buildWfsLikeFilter('Carretera', 'CV-35', '2.0.0');
+const likeV11 = buildWfsLikeFilter('nombre', 'Camí', '1.1.0');
+const combinedV2 = buildWfsAndFilter([likeV2, buildWfsEqualFilter('clase_cas', 'Camino', '2.0.0')], '2.0.0');
+if (!likeV2.includes('fes:ValueReference>Carretera') || !likeV2.includes('fes:Literal>%CV-35%')) throw new Error('WFS 2.0 FES PropertyIsLike filter invalid');
+if (!likeV11.includes('ogc:PropertyName>nombre')) throw new Error('WFS 1.1 OGC PropertyIsLike filter invalid');
+if (!combinedV2.includes('<fes:And>') || !combinedV2.includes('clase_cas')) throw new Error('WFS combined name+class filter invalid');
+console.log(JSON.stringify({
+  officialPathClasses: ['Camino', 'Camí', 'Camino / Camí'],
+  excludedClasses: ['Urbano', 'Camino-Vial urbano'],
+  wfsFilterVersions: ['2.0.0 FES', '1.1.0 OGC'],
+  municipalityLookup: 'ICV.Municipios ArcGIS REST point query'
+}));

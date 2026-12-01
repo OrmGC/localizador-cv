@@ -319,7 +319,7 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 @media (max-width:480px) { .gva-map-frame-wrap { height:65vh; min-height:360px; border-radius:11px; } }
 
 
-/* V41 · búsqueda manual por carretera/camino y navegación al PK */
+/* V42 · búsqueda manual, compatibilidad WFS y selección por término municipal */
 .search-panel,.manual-result-card { margin-top:14px; padding:19px; background:var(--white); border:1px solid rgba(220,231,228,.8); border-radius:20px; box-shadow:var(--shadow); }
 .search-panel-icon { display:grid; place-items:center; width:38px; height:38px; flex:none; border-radius:12px; background:var(--teal-pale); color:var(--teal); font-size:26px; }
 .search-intro { margin:0 0 14px; color:var(--ink-soft); font-size:11px; line-height:1.5; }

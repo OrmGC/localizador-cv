@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=41">
+  <link rel="manifest" href="./manifest.json?v=42">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=41">
+  <link rel="stylesheet" href="./styles.css?v=42">
 </head>
 <body>
   <div class="app-shell">
@@ -72,7 +72,7 @@
           <span id="accuracyWarningText">La posición todavía no cumple el umbral estricto. Puedes esperar a que mejore o aceptar la lectura actual. En interiores, el umbral estricto puede bloquear la localización; para un uso práctico, puedes aceptar esta lectura sabiendo que será menos precisa.</span>
         </div>
         <button class="accept-approx-button" id="approxButton" type="button" hidden>Aceptar de todos modos</button>
-        <p class="fine-print">La posición se valida automáticamente cuando el dispositivo comunica una precisión igual o mejor que el umbral seleccionado. El botón de aceptación permite continuar bajo tu responsabilidad cuando la precisión sea peor; puede ser útil en interiores.</p>
+        <p class="fine-print">La posición se valida automáticamente cuando el dispositivo comunica una precisión igual o mejor que el umbral seleccionado. En Android, el navegador utiliza el proveedor de ubicación del sistema; con la Precisión de la ubicación de Google activada, Android puede combinar GPS, Wi‑Fi, redes móviles y sensores. Se admite una lectura reciente en caché (hasta 5 segundos) mientras continúa la búsqueda de una posición mejor.</p>
       </section>
 
 
@@ -211,6 +211,7 @@
           <div><span>Longitud</span><strong id="manualSearchResultLon">—</strong></div>
           <div><span>Fuente cartográfica</span><strong id="manualSearchResultSource">—</strong></div>
           <div id="manualSearchResultLengthRow" hidden><span>Longitud del trazado recuperado</span><strong id="manualSearchResultLength">—</strong></div>
+          <div id="manualSearchResultMunicipalityRow" hidden><span>Término municipal</span><strong id="manualSearchResultMunicipality">—</strong></div>
         </div>
         <p class="result-note good" id="manualSearchResultNote"></p>
         <section class="gva-embedded-panel manual-map-panel" aria-label="Punto buscado en el visor cartográfico GVA">
@@ -235,6 +236,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=41" defer></script>
+  <script src="./app.js?v=42" defer></script>
 </body>
 </html>
