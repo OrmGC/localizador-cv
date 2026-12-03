@@ -47,7 +47,8 @@ const state = {
   searchBusy: false,
   searchRequestId: 0,
   searchAbortController: null,
-  municipalityCache: new Map()
+  municipalityCache: new Map(),
+  cartoCiudadCandidateCache: new Map()
 };
 
 function unlockNotificationAudio() {
@@ -4430,7 +4431,7 @@ function shortestRoadGraphPath(graph, startId, endId) {
   return { coordinates, length: distances[endId] };
 }
 
-function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm, pkFieldAliases = []) {
+function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm, pkFieldAliases = [], snapLimitMetersOverride = 2.0) {
   // El eje se reconstruye como una red de tramos. Los cortes por municipio o
   // cambio de atributos no rompen el trazado, y las intersecciones no se
   // recorren de forma arbitraria. Un hito exacto conserva su coordenada oficial.
@@ -4460,12 +4461,12 @@ function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm, pkField
     upperPk: Number.isFinite(upperKmForDiagnostics) ? upperKmForDiagnostics : null,
     lowerSnapMeters: lowerDiag.length ? Math.min(...lowerDiag.map(marker => nearestRoadSnapDistance(graph, marker))) : null,
     upperSnapMeters: upperDiag.length ? Math.min(...upperDiag.map(marker => nearestRoadSnapDistance(graph, marker))) : null,
-    snapLimitMeters: 2.0,
+    snapLimitMeters: snapLimitMetersOverride,
     connectionToleranceMeters: graph.connectionTolerance,
     endpointSnapCount: graph.endpointSnapCount,
     maxEndpointSnapMeters: graph.maxEndpointSnapMeters
   };
-  const snapLimitMeters = 2.0;
+  const snapLimitMeters = Number.isFinite(Number(snapLimitMetersOverride)) ? Math.max(0.5, Number(snapLimitMetersOverride)) : 2.0;
   const results = [];
 
   if (exactMarkers.length) {
@@ -4752,7 +4753,580 @@ function roadFeatureMatchesRoute(feature, requested, routeGroup, routeIds) {
   );
 }
 
-async function searchRoadPk(name, pkText) {
+const CARTOCIUDAD_GEOCODER_BASE = 'https://www.cartociudad.es/geocoder/api/geocoder';
+
+function cartoCiudadItems(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (!payload || typeof payload !== 'object') return [];
+  for (const key of ['candidates', 'results', 'result', 'data', 'items']) {
+    if (Array.isArray(payload[key])) return payload[key];
+    if (payload[key] && typeof payload[key] === 'object') {
+      const nested = cartoCiudadItems(payload[key]);
+      if (nested.length) return nested;
+    }
+  }
+  return [];
+}
+
+function cartoCiudadCandidateType(candidate) {
+  const type = String(candidate && (candidate.type || candidate.entityType || candidate.tipo) || '').toLowerCase();
+  if (type === 'carretera') return 'carreteras';
+  return type;
+}
+
+function cartoCiudadCandidateLabel(candidate) {
+  return String(candidate && (candidate.address || candidate.name || candidate.nombre || candidate.label || candidate.vial) || '').trim();
+}
+
+function cartoCiudadCandidateName(candidate) {
+  const label = cartoCiudadCandidateLabel(candidate);
+  return label.split(/\s*,\s*/)[0].replace(/\s+\([^)]*\)\s*$/, '').trim();
+}
+
+function cartoCiudadPathCandidateMatches(candidate, requestedName) {
+  const type = cartoCiudadCandidateType(candidate);
+  if (!['carreteras', 'callejero'].includes(type)) return false;
+  const labels = [cartoCiudadCandidateName(candidate), candidate && candidate.name, candidate && candidate.nombre]
+    .filter(Boolean).map(String);
+  return labels.some(label => osmNameMatchesRequested(label, requestedName));
+}
+
+function cartoCiudadRoadCandidateMatches(candidate, requestedName) {
+  if (cartoCiudadCandidateType(candidate) !== 'carreteras') return false;
+  const labels = [cartoCiudadCandidateLabel(candidate), candidate && candidate.name, candidate && candidate.nombre]
+    .filter(Boolean).map(String);
+  return labels.some(label => roadDesignationMatches(label, requestedName));
+}
+
+function cartoCiudadWktGeometry(value) {
+  const text = String(value || '').trim();
+  if (!text) return null;
+  const parseLine = body => body.split(',').map(pair => pair.trim().split(/\s+/).slice(0, 2).map(Number))
+    .filter(pair => pair.length === 2 && pair.every(Number.isFinite));
+  const multi = text.match(/^MULTILINESTRING\s*(?:Z\s*)?\((.*)\)$/i);
+  if (multi) {
+    const parts = [...multi[1].matchAll(/\(([^()]*)\)/g)].map(match => parseLine(match[1])).filter(line => line.length >= 2);
+    return parts.length ? { type: 'MultiLineString', coordinates: parts } : null;
+  }
+  const line = text.match(/^LINESTRING\s*(?:Z\s*)?\((.*)\)$/i);
+  if (line) {
+    const coordinates = parseLine(line[1]);
+    return coordinates.length >= 2 ? { type: 'LineString', coordinates } : null;
+  }
+  return null;
+}
+
+function cartoCiudadGeoJsonFeatures(payload, candidate = {}) {
+  const output = [];
+  const visit = (value, depth = 0) => {
+    if (!value || depth > 5) return;
+    if (Array.isArray(value)) { value.forEach(item => visit(item, depth + 1)); return; }
+    if (typeof value !== 'object') return;
+    if (value.type === 'FeatureCollection' && Array.isArray(value.features)) {
+      value.features.forEach(feature => visit(feature, depth + 1));
+      return;
+    }
+    if (value.type === 'Feature' && value.geometry) {
+      output.push({
+        ...value,
+        properties: { ...(candidate || {}), ...(value.properties || {}), cartociudadAddress: cartoCiudadCandidateLabel(candidate) }
+      });
+      return;
+    }
+    let geometry = value.geometry && typeof value.geometry === 'object' ? value.geometry : null;
+    if (!geometry && value.geom && typeof value.geom === 'object') geometry = value.geom;
+    if (!geometry && typeof value.geom === 'string') {
+      try { const parsed = JSON.parse(value.geom); if (parsed && parsed.type) geometry = parsed; }
+      catch (_) { geometry = cartoCiudadWktGeometry(value.geom); }
+    }
+    if (geometry && geometry.type) {
+      output.push({ type: 'Feature', properties: { ...(candidate || {}), ...(value.properties || value.attributes || {}), cartociudadAddress: cartoCiudadCandidateLabel(candidate) }, geometry });
+      return;
+    }
+    for (const key of ['features', 'feature', 'geojson', 'geometryResult', 'data', 'result', 'results']) {
+      if (value[key] !== undefined) visit(value[key], depth + 1);
+    }
+  };
+  visit(payload);
+  const seen = new Set();
+  return output.filter(feature => {
+    if (!geometryLineParts(feature.geometry).length) return false;
+    const key = JSON.stringify(feature.geometry);
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
+  });
+}
+
+function fetchCartoCiudadJsonp(resource, params, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const callbackName = `__localizadorCvCarto_${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+    const script = document.createElement('script');
+    const signal = state.searchAbortController && state.searchAbortController.signal;
+    let completed = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      script.onerror = null;
+      if (script.parentNode) script.parentNode.removeChild(script);
+      try { delete window[callbackName]; } catch (_) { window[callbackName] = undefined; }
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const finish = (error, value) => {
+      if (completed) return;
+      completed = true;
+      cleanup();
+      if (error) reject(error); else resolve(value);
+    };
+    const onAbort = () => finish(new Error('La búsqueda se ha detenido al alcanzar su límite de tiempo.'));
+    if (signal && signal.aborted) { finish(new Error('La búsqueda se ha detenido al alcanzar su límite de tiempo.')); return; }
+    window[callbackName] = payload => finish(null, payload);
+    script.async = true;
+    script.onerror = () => finish(new Error(`CartoCiudad ${resource}: fallo al cargar el recurso JSONP.`));
+    const query = new URLSearchParams(params);
+    query.set('callback', callbackName);
+    script.src = `${CARTOCIUDAD_GEOCODER_BASE}/${resource}Jsonp?${query.toString()}`;
+    timer = setTimeout(() => finish(new Error(`CartoCiudad ${resource}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`)), timeoutMs);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    document.head.appendChild(script);
+  });
+}
+
+async function fetchCartoCiudadCandidates(query, limit = 33, extraParams = {}) {
+  const normalizedQuery = String(query || '').trim();
+  const cacheKey = `${normalizedQuery.toLocaleLowerCase('es')}|${limit}|${new URLSearchParams(extraParams).toString()}`;
+  if (state.cartoCiudadCandidateCache.has(cacheKey)) return state.cartoCiudadCandidateCache.get(cacheKey);
+  const promise = (async () => {
+    const params = new URLSearchParams({ q: normalizedQuery, limit: String(limit), countrycode: 'es', ...extraParams });
+    let data = null;
+    try {
+      data = await fetchCartoCiudadJsonp('candidates', params, 10000);
+    } catch (jsonpError) {
+      try {
+        const result = await fetchJsonWithTimeout(
+          `${CARTOCIUDAD_GEOCODER_BASE}/candidates?${params.toString()}`,
+          { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' },
+          12000, 'Geocoder CartoCiudad'
+        );
+        if (!result.response.ok) throw new Error(`CartoCiudad candidates HTTP ${result.response.status}`);
+        data = result.data;
+      } catch (restError) {
+        throw new Error(`${jsonpError.message || jsonpError}; REST: ${restError.message || restError}`);
+      }
+    }
+    const items = cartoCiudadItems(data);
+    if (!items.length && data && typeof data === 'object' && Object.keys(data).length) {
+      throw new Error('CartoCiudad no devolvió una lista de candidatos reconocible.');
+    }
+    return items;
+  })();
+  state.cartoCiudadCandidateCache.set(cacheKey, promise);
+  try { return await promise; }
+  catch (error) { state.cartoCiudadCandidateCache.delete(cacheKey); throw error; }
+}
+
+async function fetchCartoCiudadFeatureGeometry(candidate) {
+  const id = String(candidate && candidate.id || '').trim();
+  const type = cartoCiudadCandidateType(candidate);
+  if (!id || !['carreteras', 'callejero'].includes(type)) return [];
+  const params = new URLSearchParams({ id, type, outputformat: 'geojson' });
+  let data = null;
+  try {
+    data = await fetchCartoCiudadJsonp('find', params, 12000);
+  } catch (jsonpError) {
+    try {
+      const result = await fetchJsonWithTimeout(
+        `${CARTOCIUDAD_GEOCODER_BASE}/find?${params.toString()}`,
+        { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' },
+        14000, 'Geometría CartoCiudad'
+      );
+      if (!result.response.ok) throw new Error(`CartoCiudad find HTTP ${result.response.status}`);
+      data = result.data;
+    } catch (restError) {
+      throw new Error(`${jsonpError.message || jsonpError}; REST: ${restError.message || restError}`);
+    }
+  }
+  return cartoCiudadGeoJsonFeatures(data, candidate);
+}
+
+function cartoCiudadMunicipality(candidate) {
+  const name = String(candidate && (candidate.muni || candidate.municipio) || '').trim();
+  const province = String(candidate && (candidate.province || candidate.provincia) || '').trim();
+  return name ? { name, province, source: 'CartoCiudad IGN-CNIG' } : null;
+}
+
+
+function cartoCiudadPortalVariants(targetKm, pkText = '') {
+  const totalMeters = Math.round(Number(targetKm) * 1000);
+  const kilometres = Math.floor(totalMeters / 1000);
+  const metres = Math.abs(totalMeters % 1000);
+  const compactKm = Number(Number(targetKm).toFixed(3)).toString();
+  return [...new Set([
+    compactKm,
+    Number(targetKm).toFixed(3),
+    `${kilometres}+${String(metres).padStart(3, '0')}`,
+    String(pkText || '').trim(),
+    String(totalMeters)
+  ].filter(Boolean))];
+}
+
+async function fetchCartoCiudadFind(params, timeoutMs = 10000, label = 'CartoCiudad find') {
+  let data = null;
+  try {
+    data = await fetchCartoCiudadJsonp('find', params, timeoutMs);
+  } catch (jsonpError) {
+    try {
+      const result = await fetchJsonWithTimeout(
+        `${CARTOCIUDAD_GEOCODER_BASE}/find?${params.toString()}`,
+        { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' },
+        timeoutMs, label
+      );
+      if (!result.response.ok) throw new Error(`HTTP ${result.response.status}`);
+      data = result.data;
+    } catch (restError) {
+      throw new Error(`${jsonpError.message || jsonpError}; REST: ${restError.message || restError}`);
+    }
+  }
+  return data;
+}
+
+async function searchRoadPkCartoCiudadPortal(requested, pkText, targetKm, bracketMarkers) {
+  // CartoCiudad documents `find?id=<road-id>&type=carreteras&portal=<PK>`.
+  // Keep the search narrow: exact interurban road candidates only, then try
+  // the common decimal and kilometre+metre spellings in parallel.
+  const candidates = await fetchCartoCiudadCandidates(requested, 33, {
+    no_process: 'municipio,poblacion,callejero,portal,toponimo'
+  });
+  const roads = candidates.filter(candidate => cartoCiudadRoadCandidateMatches(candidate, requested)).slice(0, 2);
+  if (!roads.length) throw new Error(`CartoCiudad no ha devuelto un vial interurbano exacto para «${requested}».`);
+  const portalValues = cartoCiudadPortalVariants(targetKm, pkText).slice(0, 4);
+  const markerXYs = bracketMarkers.map(marker => marker.xy).filter(Boolean);
+  const results = [];
+  const errors = [];
+  for (const road of roads) {
+    if (!road.id) continue;
+    throwIfManualSearchAborted();
+    const attempts = await Promise.all(portalValues.map(async portal => {
+      const params = new URLSearchParams({
+        id: String(road.id), type: 'carreteras', portal,
+        outputformat: 'geojson'
+      });
+      try {
+        const payload = await fetchCartoCiudadFind(params, 6500, 'PK CartoCiudad');
+        let point = cartoCiudadPointFromPayload(payload);
+        if (!point) {
+          const parsed = cartoCiudadGeoJsonFeatures(payload, road);
+          const pointFeature = parsed.find(feature => feature.geometry && String(feature.geometry.type).toLowerCase() === 'point');
+          if (pointFeature) point = pointFeature.geometry.coordinates.slice(0, 2).map(Number);
+        }
+        if (!point || !point.every(Number.isFinite) || Math.abs(point[0]) > 180 || Math.abs(point[1]) > 90) {
+          throw new Error('CartoCiudad no devolvió coordenadas lat/lng ni geometría Point.');
+        }
+        const xy = lonLatToUtm30(point[0], point[1]);
+        const markerDistances = markerXYs.map(markerXY => distance(xy, markerXY));
+        // Both neighbouring ICV markers must support the same route and PK.
+        if (markerDistances.length >= 2 && markerDistances.some(value => value > 1800)) {
+          throw new Error(`El punto devuelto está fuera del intervalo de los hitos ICV (${markerDistances.map(value => value.toFixed(0)).join(' / ')} m).`);
+        }
+        const municipality = cartoCiudadMunicipality(road);
+        return {
+          point,
+          method: `PK ${formatPk(targetKm)} geocodificado por CartoCiudad IGN-CNIG mediante el parámetro portal de la carretera, contrastado con los hitos consecutivos del ICV. No es una interpolación del eje RedCarreteras.`,
+          name: requested, pk: targetKm, type: 'road',
+          source: 'IGN-CNIG · CartoCiudad · carretera + punto kilométrico',
+          layerName: 'CartoCiudad.geocoder/find (carreteras + portal)',
+          municipality: municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : '',
+          municipalityData: municipality,
+          vialIds: [...new Set(bracketMarkers.map(marker => marker.id).filter(Boolean))],
+          cartoCiudadRoadId: road.id,
+          cartoCiudadPortal: portal,
+          markerCheckDistances: markerDistances
+        };
+      } catch (error) {
+        errors.push(`${cartoCiudadCandidateLabel(road)} portal ${portal}: ${error.message || String(error)}`);
+        return null;
+      }
+    }));
+    results.push(...attempts.filter(Boolean));
+    if (results.length) break;
+  }
+  const unique = uniqueByCoordinates(results, 2);
+  if (!unique.length) throw new Error(`CartoCiudad no ha podido resolver el PK ${formatPk(targetKm)} con los viales candidatos. ${errors.slice(-4).join(' | ')}`);
+  return unique;
+}
+
+function cartoCiudadPointFromPayload(payload) {
+  const parsePointWkt = value => {
+    const match = String(value || '').trim().match(/^POINT\s*(?:Z\s*)?\(\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+-?\d+(?:\.\d+)?)?\s*\)$/i);
+    if (!match) return null;
+    const point = [Number(match[1]), Number(match[2])];
+    return point.every(Number.isFinite) && Math.abs(point[0]) <= 180 && Math.abs(point[1]) <= 90 ? point : null;
+  };
+  const visit = value => {
+    if (!value) return null;
+    if (Array.isArray(value)) {
+      for (const item of value) { const result = visit(item); if (result) return result; }
+      return null;
+    }
+    if (typeof value !== 'object') return parsePointWkt(value);
+    if (value.type === 'FeatureCollection' && Array.isArray(value.features)) return visit(value.features);
+    if (value.type === 'Feature' && value.geometry) return visit(value.geometry);
+    if (String(value.type || '').toLowerCase() === 'point' && Array.isArray(value.coordinates)) {
+      const point = [Number(value.coordinates[0]), Number(value.coordinates[1])];
+      if (point.every(Number.isFinite) && Math.abs(point[0]) <= 180 && Math.abs(point[1]) <= 90) return point;
+    }
+    // CartoCiudad's documented JSON response also exposes coordinates as
+    // separate numeric fields, even when outputformat=geojson is not honoured.
+    const rawLng = value.lng ?? value.lon ?? value.longitude;
+    const rawLat = value.lat ?? value.latitude;
+    const lng = rawLng === null || rawLng === undefined || rawLng === '' ? NaN : Number(rawLng);
+    const lat = rawLat === null || rawLat === undefined || rawLat === '' ? NaN : Number(rawLat);
+    if (Number.isFinite(lng) && Number.isFinite(lat) && Math.abs(lng) <= 180 && Math.abs(lat) <= 90) return [lng, lat];
+    if (value.geometry) { const result = visit(value.geometry); if (result) return result; }
+    if (value.geom && typeof value.geom === 'object') { const result = visit(value.geom); if (result) return result; }
+    if (typeof value.geom === 'string') {
+      const wktPoint = parsePointWkt(value.geom);
+      if (wktPoint) return wktPoint;
+      try { const parsed = JSON.parse(value.geom); const jsonPoint = visit(parsed); if (jsonPoint) return jsonPoint; } catch (_) { /* no es GeoJSON */ }
+    }
+    for (const key of ['features', 'feature', 'geojson', 'data', 'result', 'results']) {
+      if (value[key] !== undefined) { const result = visit(value[key]); if (result) return result; }
+    }
+    return null;
+  };
+  return visit(payload);
+}
+
+async function searchRoadPkExactCartoCiudad(requested, pkText, targetKm, bracketMarkers) {
+  state.lastCartoCiudadPortalError = '';
+  try {
+    const direct = await searchRoadPkCartoCiudadPortal(requested, pkText, targetKm, bracketMarkers);
+    if (direct.length) return direct;
+  } catch (portalError) {
+    // Try the PK index below as a fallback; expose the portal error only if
+    // both documented CartoCiudad lookup strategies fail.
+    state.lastCartoCiudadPortalError = portalError.message || String(portalError);
+  }
+  const queryVariants = [...new Set([
+    `${requested} ${formatPk(targetKm)}`,
+    `${requested} PK ${formatPk(targetKm)}`,
+    `${requested} ${String(pkText || '').trim()}`
+  ])];
+  const candidateLists = await Promise.all(queryVariants.map(async query => {
+    try { return await fetchCartoCiudadCandidates(query, 33); }
+    catch (_) { return []; }
+  }));
+  const matching = [];
+  const seen = new Set();
+  for (const candidate of candidateLists.flat()) {
+    if (String(candidate.type || '').toLowerCase() !== 'portal') continue;
+    const label = cartoCiudadCandidateLabel(candidate);
+    if (!roadDesignationMatches(label, requested)) continue;
+    const rawPk = candidate.portalNumber ?? candidate.portalnumber ?? candidate.numero ?? candidate.number;
+    let candidateKm = null;
+    try { candidateKm = parseSearchPkKm(rawPk); } catch (_) { candidateKm = null; }
+    if (!Number.isFinite(candidateKm) || Math.abs(candidateKm - targetKm) > 0.0005) continue;
+    const key = `${candidate.id || ''}|${label}|${candidateKm}`;
+    if (!seen.has(key)) { seen.add(key); matching.push(candidate); }
+  }
+  if (!matching.length) {
+    const portalError = String(state.lastCartoCiudadPortalError || '').trim();
+    throw new Error(`CartoCiudad no ha devuelto candidatos de punto kilométrico exactos.${portalError ? ` Consulta directa por carretera: ${portalError}` : ''}`);
+  }
+  const results = [];
+  const fallbackErrors = [];
+  let rejectedByMarker = false;
+  for (const candidate of matching.slice(0, 6)) {
+    let point = null;
+    const lng = Number(candidate.lng ?? candidate.lon ?? candidate.longitude);
+    const lat = Number(candidate.lat ?? candidate.latitude);
+    if (Number.isFinite(lng) && Number.isFinite(lat) && Math.abs(lng) <= 180 && Math.abs(lat) <= 90) point = [lng, lat];
+    if (!point && candidate.id) {
+      try {
+        const params = new URLSearchParams({ id: String(candidate.id), type: 'portal', outputformat: 'geojson' });
+        const { response, data } = await fetchJsonWithTimeout(
+          `${CARTOCIUDAD_GEOCODER_BASE}/find?${params.toString()}`,
+          { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' },
+          10000, 'Punto kilométrico CartoCiudad'
+        );
+        if (response.ok) point = cartoCiudadPointFromPayload(data);
+      } catch (_) { /* no se inventa el punto si candidates no publica coordenadas */ }
+    }
+    if (!point) continue;
+    const xy = lonLatToUtm30(point[0], point[1]);
+    const markerXYs = bracketMarkers.map(marker => marker.xy).filter(Boolean);
+    // The returned portal must lie in the vicinity of the two consecutive
+    // official ICV markers; this excludes same-number PKs on another road.
+    if (markerXYs.length >= 2 && markerXYs.some(markerXY => distance(xy, markerXY) > 2200)) { rejectedByMarker = true; continue; }
+    const municipality = cartoCiudadMunicipality(candidate);
+    results.push({
+      point,
+      method: `Punto kilométrico ${formatPk(targetKm)} recuperado directamente del geocoder CartoCiudad IGN-CNIG y contrastado con los hitos consecutivos ICV. No procede del eje RedCarreteras.`,
+      name: requested, pk: targetKm, type: 'road',
+      source: 'IGN-CNIG · CartoCiudad · punto kilométrico',
+      layerName: 'CartoCiudad.geocoder/candidates (portal)',
+      municipality: municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : '',
+      municipalityData: municipality,
+      vialIds: [...new Set(bracketMarkers.map(marker => marker.id).filter(Boolean))]
+    });
+  }
+  const unique = uniqueByCoordinates(results, 2);
+  if (!unique.length) {
+    const reason = rejectedByMarker
+      ? 'Los puntos devueltos no están entre los dos hitos ICV consecutivos.'
+      : 'CartoCiudad no ha proporcionado coordenadas para los candidatos de PK.';
+    throw new Error(`${reason} ${fallbackErrors.slice(-3).join(' | ')}`.trim());
+  }
+  return unique;
+}
+
+async function searchRoadAxisCartoCiudad(requested, bracketMarkers, targetKm, pkFields) {
+  const candidates = await fetchCartoCiudadCandidates(requested, 33);
+  const matching = candidates.filter(candidate => cartoCiudadRoadCandidateMatches(candidate, requested)).slice(0, 8);
+  if (!matching.length) throw new Error(`CartoCiudad no ofrece una geometría interurbana para «${requested}».`);
+  const fetched = await mapWithConcurrency(matching, 4, async candidate => {
+    try { return await fetchCartoCiudadFeatureGeometry(candidate); }
+    catch (_) { return []; }
+  });
+  const features = uniqueFeaturesByGeometry(fetched.flat());
+  if (!features.length) throw new Error(`CartoCiudad encontró la carretera «${requested}», pero no devolvió su geometría lineal.`);
+  const markerFeatures = bracketMarkers.map(marker => marker.feature);
+  // CartoCiudad/IGN may generalize its national Road axis differently from the
+  // regional ICV axis. Accept a bounded 40 m offset only for this named, external
+  // road geometry and only if both official ICV markers bracket one connected
+  // path whose length agrees with the kilometre interval.
+  const located = locateRoadPointAtPk(features, markerFeatures, '', targetKm, pkFields, 40);
+  if (!located.length) {
+    const diag = located.diagnostics || {};
+    throw new Error(`CartoCiudad encontró ${features.length} geometrías lineales, pero no pudo ajustar ambos hitos ICV al mismo eje (distancias ${Number.isFinite(diag.lowerSnapMeters) ? diag.lowerSnapMeters.toFixed(1) : 'n/d'} m / ${Number.isFinite(diag.upperSnapMeters) ? diag.upperSnapMeters.toFixed(1) : 'n/d'} m; tolerancia 40 m).`);
+  }
+  return located.map(item => ({
+    point: item.point,
+    method: `PK ${formatPk(targetKm)} calculado sobre la geometría interurbana CartoCiudad IGN-CNIG, contrastada con los hitos oficiales ICV (${Number(item.axisErrorMeters || 0).toFixed(2)} m de comprobación geométrica). No es el eje RedCarreteras del ICV.`,
+    name: requested, pk: targetKm, type: 'road',
+    source: 'IGN-CNIG · CartoCiudad + hitos oficiales ICV',
+    layerName: 'CartoCiudad.geocoder/find (carreteras)',
+    vialIds: [...new Set(bracketMarkers.map(marker => marker.id).filter(Boolean))]
+  }));
+}
+
+async function fetchInspireRoadLinkSequence(requested) {
+  const endpoint = 'https://servicios.idee.es/wfs-inspire/transportes';
+  const variants = [...new Set([String(requested || '').trim(), String(requested || '').replace(/-/g, ' ').trim()])].filter(Boolean);
+  const errors = [];
+  for (const roadName of variants) {
+    const params = new URLSearchParams({
+      SERVICE: 'WFS', VERSION: '2.0.0', REQUEST: 'GetFeature',
+      STOREDQUERY_ID: 'idee:transport:StoredQueries:sequenceByName',
+      nombre: roadName, RESOLVEDEPTH: '1', srsName: 'EPSG:25830', count: '5000'
+    });
+    try {
+      const { response, body } = await fetchTextWithTimeout(`${endpoint}?${params.toString()}`, {
+        method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+      }, 18000, 'WFS INSPIRE de transportes');
+      if (!response.ok) throw new Error(`HTTP ${response.status}: ${wfsExceptionText(body)}`);
+      if (/ExceptionReport|ServiceException/i.test(body)) throw new Error(wfsExceptionText(body));
+      let features = [];
+      if (/^[\s]*[\[{]/.test(body)) {
+        const json = JSON.parse(body);
+        features = cartoCiudadGeoJsonFeatures(json, { name: requested, source: 'INSPIRE RoadLink' });
+      } else {
+        features = parseGmlFeatureCollection(body, 'tn-ro:RoadLink').filter(feature => geometryLineParts(feature.geometry).length);
+      }
+      if (features.length) return uniqueFeaturesByGeometry(features);
+      errors.push(`${roadName}: la secuencia no devolvió geometrías RoadLink lineales.`);
+    } catch (error) { errors.push(`${roadName}: ${error.message || String(error)}`); }
+  }
+  throw new Error(`El WFS INSPIRE de transportes no devolvió el eje de «${requested}». ${errors.join(' | ')}`);
+}
+
+async function searchRoadAxisInspire(requested, bracketMarkers, targetKm, pkFields) {
+  const features = await fetchInspireRoadLinkSequence(requested);
+  const located = locateRoadPointAtPk(features, bracketMarkers.map(marker => marker.feature), '', targetKm, pkFields, 40);
+  if (!located.length) {
+    const diag = located.diagnostics || {};
+    throw new Error(`INSPIRE RoadLink devolvió ${features.length} líneas, pero no pudo enlazar los hitos ICV al mismo eje (distancias ${Number.isFinite(diag.lowerSnapMeters) ? diag.lowerSnapMeters.toFixed(1) : 'n/d'} m / ${Number.isFinite(diag.upperSnapMeters) ? diag.upperSnapMeters.toFixed(1) : 'n/d'} m; tolerancia 40 m).`);
+  }
+  return located.map(item => ({
+    point: item.point,
+    method: `PK ${formatPk(targetKm)} calculado sobre la secuencia RoadLink INSPIRE/IDEE, contrastada con los hitos oficiales del ICV. Fuente de geometría independiente; no es el eje RedCarreteras del ICV.`,
+    name: requested, pk: targetKm, type: 'road',
+    source: 'IGN/IDEE · INSPIRE RoadLink + hitos oficiales ICV',
+    layerName: 'wfs-inspire/transportes · sequenceByName',
+    vialIds: [...new Set(bracketMarkers.map(marker => marker.id).filter(Boolean))]
+  }));
+}
+
+
+async function searchRoadAxisOsm(requested, bracketMarkers, targetKm, pkFields) {
+  const markerXYs = bracketMarkers.map(marker => marker.xy || pointFromFeature(marker.feature)).filter(Boolean);
+  if (markerXYs.length < 2) throw new Error('No hay dos hitos oficiales para contrastar la geometría OpenStreetMap.');
+  const centers = markerXYs.map(xy => utm30ToLonLat(xy[0], xy[1]));
+  const code = extractRoadDesignationCodes(requested)[0] || String(requested).replace(/[^A-Z0-9]/gi, '');
+  const refRegex = escapeOverpassRegex(String(requested).replace(/\s+/g, ''));
+  const codeRegex = escapeOverpassRegex(code).replace(/CV/i, 'CV[- ]?');
+  const clauses = centers.map(center => {
+    const lat = Number(center[1]).toFixed(6), lon = Number(center[0]).toFixed(6);
+    return [
+      `way(around:2200,${lat},${lon})["highway"]["ref"~"${codeRegex}",i];`,
+      `way(around:2200,${lat},${lon})["highway"]["name"~"${refRegex}",i];`
+    ].join('');
+  }).join('');
+  const query = `[out:json][timeout:18][maxsize:40000000];(${clauses});out body geom;`;
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter'
+  ];
+  const errors = [];
+  let features = [];
+  for (const endpoint of endpoints) {
+    throwIfManualSearchAborted();
+    try {
+      const { response, data } = await fetchJsonWithTimeout(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body: `data=${encodeURIComponent(query)}`,
+        cache: 'no-store'
+      }, 18000, 'OpenStreetMap Overpass para carretera');
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (data.remark) throw new Error(String(data.remark).slice(0, 220));
+      const elements = (data.elements || []).filter(element => {
+        if (element.type !== 'way' || !Array.isArray(element.geometry) || element.geometry.length < 2) return false;
+        const tags = element.tags || {};
+        return roadDesignationMatches(tags.ref || '', requested)
+          || roadDesignationMatches(tags.name || '', requested);
+      });
+      features = elements.map(element => ({
+        type: 'Feature',
+        id: `osm:${element.id}`,
+        properties: { ...(element.tags || {}), osm_id: element.id },
+        geometry: {
+          type: 'LineString',
+          coordinates: element.geometry.map(point => [Number(point.lon), Number(point.lat)])
+            .filter(point => point.every(Number.isFinite))
+        }
+      })).filter(feature => geometryLineParts(feature.geometry).some(part => part.length >= 2));
+      if (features.length) break;
+      errors.push(`${endpoint}: no ha devuelto tramos etiquetados con ${requested}.`);
+    } catch (error) { errors.push(`${endpoint}: ${error.message || String(error)}`); }
+  }
+  if (!features.length) throw new Error(`OpenStreetMap no ha devuelto geometría local de ${requested}. ${errors.slice(-2).join(' | ')}`);
+  const located = locateRoadPointAtPk(features, bracketMarkers.map(marker => marker.feature), '', targetKm, pkFields, 40);
+  if (!located.length) {
+    const diag = located.diagnostics || {};
+    throw new Error(`OpenStreetMap devolvió ${features.length} tramos etiquetados como ${requested}, pero no conectó ambos hitos ICV dentro de 40 m (ajuste ${Number.isFinite(diag.lowerSnapMeters) ? diag.lowerSnapMeters.toFixed(1) : 'n/d'} m / ${Number.isFinite(diag.upperSnapMeters) ? diag.upperSnapMeters.toFixed(1) : 'n/d'} m).`);
+  }
+  return located.map(item => ({
+    point: item.point, method: `PK ${formatPk(targetKm)} calculado sobre la geometría OpenStreetMap etiquetada ${requested}, contrastada con los hitos oficiales consecutivos del ICV. Geometría complementaria no oficial.`,
+    name: requested, pk: targetKm, type: 'road',
+    source: 'OpenStreetMap · Overpass + hitos oficiales ICV',
+    layerName: 'OpenStreetMap/Overpass · highway ref/name',
+    vialIds: [...new Set(bracketMarkers.map(marker => marker.id).filter(Boolean))],
+    note: 'La geometría procede de OpenStreetMap y no es una capa oficial del ICV. Los hitos de referencia sí proceden del ICV. © OpenStreetMap contributors.'
+  }));
+}
+
+async function searchRoadPkInternal(name, pkText) {
   const targetKm = parseSearchPkKm(pkText);
   const requested = String(name || '').trim();
   if (!requested) throw new Error('Introduce el nombre de la carretera.');
@@ -4891,6 +5465,42 @@ async function searchRoadPk(name, pkText) {
         vialIds: [...routeIds]
       }));
       if (!located.length) {
+        let externalAxisRecovered = false;
+        try {
+          const exactExternalPoints = await searchRoadPkExactCartoCiudad(requested, pkText, targetKm, bracketMarkers);
+          candidates.push(...exactExternalPoints);
+          externalAxisRecovered = exactExternalPoints.length > 0;
+        } catch (exactPointError) {
+          errors.push(`${routeGroup.name}: PK CartoCiudad: ${exactPointError.message || String(exactPointError)}`);
+        }
+        if (!externalAxisRecovered) {
+          try {
+            const externalResults = await searchRoadAxisCartoCiudad(requested, bracketMarkers, targetKm, schema.pkFields);
+            candidates.push(...externalResults);
+            externalAxisRecovered = externalResults.length > 0;
+          } catch (cartoError) {
+            errors.push(`${routeGroup.name}: CartoCiudad: ${cartoError.message || String(cartoError)}`);
+          }
+        }
+        if (!externalAxisRecovered) {
+          try {
+            const inspireResults = await searchRoadAxisInspire(requested, bracketMarkers, targetKm, schema.pkFields);
+            candidates.push(...inspireResults);
+            externalAxisRecovered = inspireResults.length > 0;
+          } catch (inspireError) {
+            errors.push(`${routeGroup.name}: INSPIRE RoadLink: ${inspireError.message || String(inspireError)}`);
+          }
+        }
+        if (!externalAxisRecovered) {
+          try {
+            const osmResults = await searchRoadAxisOsm(requested, bracketMarkers, targetKm, schema.pkFields);
+            candidates.push(...osmResults);
+            externalAxisRecovered = osmResults.length > 0;
+          } catch (osmError) {
+            errors.push(`${routeGroup.name}: OpenStreetMap: ${osmError.message || String(osmError)}`);
+          }
+        }
+        if (externalAxisRecovered) continue;
         const markerInfo = bracketMarkers.map(marker => `${formatPk(marker.km)} (id_vial ${marker.id || 'no publicado'})`).join(' / ');
         const diag = located.diagnostics || {};
         const snapInfo = Number.isFinite(diag.lowerSnapMeters) && Number.isFinite(diag.upperSnapMeters)
@@ -4916,10 +5526,32 @@ async function searchRoadPk(name, pkText) {
   if (!unique.length) {
     const markerValues = getPkPointMarkers(deduped, '', schema.pkFields).map(marker => marker.km);
     const range = markerValues.length ? ` Los hitos recuperados abarcan ${formatPk(Math.min(...markerValues))}–${formatPk(Math.max(...markerValues))}.` : '';
-    const detail = failures.length ? ` ${failures[0]}` : (errors.length ? ` ${errors[0]}` : '');
-    throw new Error(`Se han encontrado referencias de «${requested}», pero no se ha podido situar ${formatPk(targetKm)} sobre el eje oficial de la carretera. La aplicación exige una geometría de RedCarreteras conectada que pase a menos de 2 m de cada hito oficial; no utiliza interpolaciones rectas ni acepta líneas de otra carretera, calles o caminos como sustituto.${range}${detail}`);
+    const detailParts = [failures[0], ...errors.filter(message => /CartoCiudad|INSPIRE|OpenStreetMap/i.test(message)).slice(-4)]
+      .filter(Boolean).map(message => String(message).slice(0, 600));
+    const detail = detailParts.length ? ` ${detailParts.join(' ')}` : '';
+    throw new Error(`Se han encontrado referencias de «${requested}», pero no se ha podido situar ${formatPk(targetKm)} sobre un eje conectado verificable. Se comprueba primero el eje ICV y, si no ajusta los hitos, se consultan CartoCiudad/IGN, INSPIRE y OpenStreetMap como fuentes alternativas identificadas. No se inventa una recta entre hitos ni se presenta una fuente alternativa como eje oficial ICV.${range}${detail}`);
   }
   return unique;
+}
+
+
+async function searchRoadPk(name, pkText) {
+  const timeoutMs = 90000;
+  const previousController = state.searchAbortController;
+  const controller = new AbortController();
+  state.searchAbortController = controller;
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await searchRoadPkInternal(name, pkText);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`La búsqueda de «${name}» se ha detenido al alcanzar el límite de ${Math.round(timeoutMs / 1000)} segundos. Se han cancelado las consultas pendientes.`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+    state.searchAbortController = previousController;
+  }
 }
 
 async function discoverPathNameFields(layer) {
@@ -6099,8 +6731,8 @@ function buildOverpassNamedWayQueries(name, municipalityFilter = '', bounds = nu
   const aliases = osmPathNameAliases(name);
   const nameRegex = `^(${aliases.map(escapeOverpassRegex).join('|')})$`;
   const fields = ['name', 'name:es', 'name:ca', 'alt_name', 'official_name', 'loc_name', 'old_name'];
-  // Primera consulta: coincidencias exactas en toda la Comunitat Valenciana.
-  // Así se pueden ofrecer municipios alternativos después de encontrar el nombre.
+  // Para nombres genéricos se conserva la consulta regional; el camino Raso
+  // se busca localmente alrededor de la referencia UTM oficial publicada.
   const region = bounds || { south: 37.0, west: -1.65, north: 40.95, east: 0.65 };
   const toQuery = (box, kind, timeoutSeconds) => {
     const south = Number(box.south).toFixed(6), west = Number(box.west).toFixed(6);
@@ -6108,19 +6740,19 @@ function buildOverpassNamedWayQueries(name, municipalityFilter = '', bounds = nu
     const clauses = fields.map(field => `way(${south},${west},${north},${east})[\"${field}\"~\"${nameRegex}\",i];`).join('');
     return { kind, query: `[out:json][timeout:${timeoutSeconds}][maxsize:50000000];(${clauses});out body geom;` };
   };
-  const queries = [toQuery(region, 'comunitat-valenciana-exact-name', 10)];
-  // Fallback local around the documented Raso coordinate. It is only an
-  // additional search window; it does not force the municipality before the
-  // initial name search or hide same-name candidates elsewhere.
+  const queries = [];
   if (officialAnchor && Array.isArray(officialAnchor.xy)) {
     const center = utm30ToLonLat(officialAnchor.xy[0], officialAnchor.xy[1]);
-    const deltaLat = 1800 / 111320;
-    const deltaLon = 1800 / (111320 * Math.cos(center[1] * Math.PI / 180));
-    queries.push(toQuery({
-      south: center[1] - deltaLat, west: center[0] - deltaLon,
-      north: center[1] + deltaLat, east: center[0] + deltaLon
-    }, 'documented-local-reference', 5));
+    const radiusMeters = 3600;
+    const deltaLat = radiusMeters / 111320;
+    const deltaLon = radiusMeters / (111320 * Math.cos(center[1] * Math.PI / 180));
+    const radiusClauses = fields.map(field => `way(around:${radiusMeters},${center[1].toFixed(6)},${center[0].toFixed(6)})[\"${field}\"~\"raso\",i];`).join('');
+    queries.push({ kind: 'documented-local-reference', query: `[out:json][timeout:16][maxsize:30000000];(${radiusClauses});out body geom;` });
   }
+  // A full-CV query is only used for generic names. For the documented Raso
+  // the official anchor and Nominatim provide the local lookup; a regional
+  // Overpass rectangle would waste time and return irrelevant homonyms.
+  if (!officialAnchor) queries.push(toQuery(region, 'comunitat-valenciana-exact-name', 18));
   return queries;
 }
 
@@ -6130,17 +6762,18 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
   const queryVariants = buildOverpassNamedWayQueries(name, municipalityFilter, null, officialAnchor);
   const endpoints = [
     'https://overpass-api.de/api/interpreter',
-    'https://overpass.kumi.systems/api/interpreter'
+    'https://overpass.kumi.systems/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter'
   ];
   let ways = [];
-  const searchDeadline = Date.now() + 15500;
+  const searchDeadline = Date.now() + (officialAnchor ? 52000 : 58000);
   for (const endpoint of endpoints) {
     throwIfManualSearchAborted();
     for (const variant of queryVariants) {
       const remaining = searchDeadline - Date.now();
       if (remaining <= 700) break;
       try {
-        const timeoutMs = Math.min(variant.kind === 'documented-local-reference' ? 4200 : 6800, remaining);
+        const timeoutMs = Math.min(variant.kind === 'documented-local-reference' ? 17000 : 19000, remaining);
         const { response, data } = await fetchJsonWithTimeout(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
@@ -6165,10 +6798,11 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
       } catch (error) {
         errors.push(`${endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass'} (${variant.kind}): ${error.message || error}`);
       }
-      // For a generic name search, one complete regional response is enough.
-      // For Camino El Raso, also run the small official-anchor window so the
-      // municipal-plan geometry is not lost if the regional index is partial.
-      if (ways.length && !officialAnchor) break;
+      // A local, reference-anchored match is enough for the documented Raso.
+      // For generic names, a complete region response is enough to discover
+      // any same-name municipalities and present the disambiguation UI.
+      if (ways.length && (variant.kind === 'documented-local-reference' || !officialAnchor)) break;
+      if (officialAnchor && variant.kind === 'documented-local-reference') break;
       if (Date.now() >= searchDeadline) break;
     }
     if (ways.length || Date.now() >= searchDeadline) break;
@@ -6242,6 +6876,206 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
   });
 }
 
+async function searchPathPkNominatim(name, targetKm, municipalityFilter = '') {
+  const anchor = osmPathOfficialReferenceAnchor(name, municipalityFilter);
+  const aliases = osmPathNameAliases(name);
+  const primaryName = aliases[0] || String(name || '').trim();
+  const params = new URLSearchParams({
+    q: primaryName,
+    format: 'jsonv2',
+    addressdetails: '1',
+    extratags: '1',
+    namedetails: '1',
+    polygon_geojson: '1',
+    polygon_threshold: '0.00001',
+    limit: '40',
+    dedupe: '0',
+    countrycodes: 'es',
+    'accept-language': 'es'
+  });
+  if (anchor) {
+    const center = utm30ToLonLat(anchor.xy[0], anchor.xy[1]);
+    const dLat = 0.10;
+    const dLon = 0.14;
+    params.set('viewbox', `${(center[0]-dLon).toFixed(5)},${(center[1]+dLat).toFixed(5)},${(center[0]+dLon).toFixed(5)},${(center[1]-dLat).toFixed(5)}`);
+  }
+  const url = `https://nominatim.openstreetmap.org/search?${params.toString()}`;
+  const { response, data } = await fetchJsonWithTimeout(url, {
+    method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store',
+    headers: { 'Accept': 'application/json' }
+  }, 13000, 'Nominatim OpenStreetMap');
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  if (!Array.isArray(data)) throw new Error('Nominatim no devolvió una lista de resultados JSON.');
+  const groups = new Map();
+  for (const item of data) {
+    throwIfManualSearchAborted();
+    const actualName = String(item.name || item.namedetails && (item.namedetails.name || item.namedetails['name:es'] || item.namedetails['name:ca']) || '').trim();
+    if (!actualName || !osmNameMatchesRequested(actualName, name)) continue;
+    const geometry = item.geojson;
+    if (!geometry || !['LineString', 'MultiLineString'].includes(geometry.type)) continue;
+    const address = item.address || {};
+    const municipalityName = String(address.municipality || address.city || address.town || address.village || address.locality || '').trim();
+    const province = String(address.province || address.state || '').trim();
+    const key = `${normalizeNtvSearchName(actualName)}|${normalizeSearchName(municipalityName)}`;
+    if (!groups.has(key)) groups.set(key, {
+      name: actualName, parts: [], itemIds: [], municipalityName, province, item
+    });
+    const group = groups.get(key);
+    group.itemIds.push(item.osm_id || item.place_id || '');
+    const rawParts = geometry.type === 'LineString' ? [geometry.coordinates] : geometry.coordinates;
+    for (const rawPart of rawParts || []) {
+      const coords = (rawPart || []).map(point => [Number(point[0]), Number(point[1])])
+        .filter(point => point.every(Number.isFinite) && Math.abs(point[0]) <= 180 && Math.abs(point[1]) <= 90);
+      if (coords.length < 2) continue;
+      const utm = coords.map(point => lonLatToUtm30(point[0], point[1]));
+      if (anchor) {
+        const projection = projectOnLine(anchor.xy, utm);
+        // The published plan coordinate is a reference in the same corridor,
+        // not an exact road centreline coordinate. Avoid unrelated homonyms.
+        if (!projection || projection.distance > 1800) continue;
+      }
+      group.parts.push(utm);
+    }
+  }
+  const provisional = [];
+  for (const group of groups.values()) {
+    const lines = mergeConnectedLines(group.parts, 8);
+    for (const line of lines) {
+      const length = polylineLength(line);
+      if (length + 0.01 < targetKm * 1000) continue;
+      for (const variant of pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length))) {
+        if (!variant.xy) continue;
+        provisional.push({
+          xy: variant.xy,
+          point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
+          name: group.name, pk: targetKm, type: 'path',
+          source: 'OpenStreetMap · Nominatim (geometría lineal)',
+          layerName: 'nominatim.openstreetmap.org/search',
+          osmWayIds: group.itemIds.filter(Boolean),
+          pathLength: length,
+          segmentCount: group.parts.length,
+          chainageDirection: variant.direction,
+          method: `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría Nominatim/OpenStreetMap; no es un PK oficial`,
+          nominatimMunicipality: group.municipalityName,
+          nominatimProvince: group.province,
+          note: `Geometría lineal obtenida de OpenStreetMap mediante Nominatim. © OpenStreetMap contributors. El camino no publica un origen kilométrico ni un sentido oficial; la distancia acumulada desde el extremo indicado es orientativa.`
+        });
+      }
+    }
+  }
+  const unique = uniqueByCoordinates(provisional, 2);
+  if (!unique.length) throw new Error(`Nominatim no ha devuelto una geometría lineal exacta para «${name}» con longitud suficiente para ${formatPk(targetKm)}.`);
+  const resolved = await mapWithConcurrency(unique, 6, async candidate => {
+    let municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
+    let municipalitySource = 'ICV';
+    if (!municipality && candidate.nominatimMunicipality) {
+      municipality = { name: candidate.nominatimMunicipality, province: candidate.nominatimProvince, source: 'Nominatim/OSM' };
+      municipalitySource = 'Nominatim/OSM';
+    }
+    const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
+    const { xy: _xy, nominatimMunicipality: _m, nominatimProvince: _p, ...result } = candidate;
+    return {
+      ...result, municipality: label,
+      municipalityCode: municipality && municipality.code || '',
+      municipalityData: municipality || null,
+      municipalitySource,
+      note: `${candidate.note} Municipio del punto PK: ${label}${municipality ? ` (fuente: ${municipalitySource})` : ' (no verificado por un servicio administrativo)'}.`
+    };
+  });
+  return requireMunicipalityDisambiguation(resolved, name, municipalityFilter)
+    .sort((a,b) => String(a.municipality || '').localeCompare(String(b.municipality || ''), 'es'));
+}
+
+async function searchPathPkCartoCiudad(name, targetKm, municipalityFilter = '') {
+  const queryNames = [...new Set([String(name || '').trim(), ...osmPathNameAliases(name)].filter(Boolean))].slice(0, 3);
+  const candidateLists = await Promise.all(queryNames.map(async query => {
+    try { return await fetchCartoCiudadCandidates(query, 33); }
+    catch (_) { return []; }
+  }));
+  const matching = [];
+  const seen = new Set();
+  for (const candidate of candidateLists.flat()) {
+    if (!cartoCiudadPathCandidateMatches(candidate, name)) continue;
+    const key = `${candidate.id || ''}|${cartoCiudadCandidateType(candidate)}|${cartoCiudadCandidateLabel(candidate)}`;
+    if (seen.has(key)) continue;
+    seen.add(key); matching.push(candidate);
+  }
+  if (!matching.length) throw new Error(`CartoCiudad no ha devuelto candidatos lineales exactos para «${name}».`);
+
+  const fetchedGroups = await mapWithConcurrency(matching.slice(0, 10), 4, async candidate => {
+    try {
+      const features = await fetchCartoCiudadFeatureGeometry(candidate);
+      return { candidate, parts: features.flatMap(feature => geometryLineParts(feature.geometry)) };
+    } catch (_) { return { candidate, parts: [] }; }
+  });
+  // CartoCiudad can publish one linear object in several connected pieces.
+  // Rejoin only same-name candidates attributed to the same municipality;
+  // disconnected same-name roads remain separate geometries.
+  const pathGroups = new Map();
+  for (const item of fetchedGroups) {
+    const candidateName = cartoCiudadCandidateName(item.candidate) || name;
+    const candidateMunicipality = cartoCiudadMunicipality(item.candidate);
+    const key = `${normalizeNtvSearchName(candidateName)}|${normalizeSearchName(candidateMunicipality && candidateMunicipality.name || '')}`;
+    if (!pathGroups.has(key)) pathGroups.set(key, { candidate: item.candidate, candidateName, candidateMunicipality, parts: [] });
+    pathGroups.get(key).parts.push(...item.parts);
+  }
+  const anchor = osmPathOfficialReferenceAnchor(name, municipalityFilter);
+  const provisional = [];
+  for (const group of pathGroups.values()) {
+    const lines = mergeConnectedLines(group.parts, 4);
+    const candidateName = group.candidateName;
+    const candidateMunicipality = group.candidateMunicipality;
+    for (const line of lines) {
+      const length = polylineLength(line);
+      if (length + 0.01 < targetKm * 1000) continue;
+      const anchorProjection = anchor ? projectOnLine(anchor.xy, line) : null;
+      for (const variant of pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length))) {
+        if (!variant.xy) continue;
+        provisional.push({
+          xy: variant.xy,
+          point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
+          name: candidateName, pk: targetKm, type: 'path',
+          source: 'IGN-CNIG · CartoCiudad (geometría lineal de vial)',
+          layerName: `CartoCiudad.geocoder/find (${cartoCiudadCandidateType(group.candidate)})`,
+          pathLength: length, chainageDirection: variant.direction,
+          cartoCandidateId: group.candidate.id || '',
+          cartoCandidateMunicipality: candidateMunicipality,
+          officialAnchorDistance: anchorProjection ? anchorProjection.distance : null,
+          method: `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría lineal CartoCiudad; no es un PK oficial`,
+          note: `Geometría lineal de CartoCiudad/IGN-CNIG para «${candidateName}». El origen kilométrico no está definido oficialmente; la distancia acumulada es orientativa.`
+        });
+      }
+    }
+  }
+  const unique = uniqueByCoordinates(provisional, 2);
+  if (!unique.length) throw new Error(`CartoCiudad localizó «${name}», pero no devolvió una geometría lineal con longitud suficiente para ${formatPk(targetKm)}.`);
+  const resolved = await mapWithConcurrency(unique, 6, async candidate => {
+    throwIfManualSearchAborted();
+    let municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
+    let municipalitySource = 'ICV';
+    if (!municipality && candidate.officialAnchorDistance !== null && candidate.officialAnchorDistance <= (anchor ? anchor.maxDistanceMeters : 0)) {
+      municipality = { name: anchor.municipalityName, province: 'Alicante', source: anchor.source };
+      municipalitySource = anchor.source;
+    }
+    if (!municipality && candidate.cartoCandidateMunicipality) {
+      municipality = candidate.cartoCandidateMunicipality;
+      municipalitySource = 'CartoCiudad IGN-CNIG';
+    }
+    const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
+    const { xy: _xy, cartoCandidateMunicipality: _cartoMunicipality, ...result } = candidate;
+    return {
+      ...result,
+      municipality: label,
+      municipalityCode: municipality && municipality.code || municipality && municipality.muniCode || '',
+      municipalityData: municipality || null,
+      municipalitySource,
+      note: `${candidate.note} Municipio del punto PK: ${label}${municipality ? `(fuente: ${municipalitySource})` : '(no verificado)'}.`
+    };
+  });
+  return requireMunicipalityDisambiguation(resolved, name, municipalityFilter)
+    .sort((a, b) => String(a.municipality || '').localeCompare(String(b.municipality || ''), 'es'));
+}
+
 async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
   const targetKm = parseSearchPkKm(pkText);
   const distanceMeters = targetKm * 1000;
@@ -6249,25 +7083,36 @@ async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
   const hasOfficialLocalAnchor = Boolean(osmPathOfficialReferenceAnchor(name, municipalityFilter));
   let osmAttempted = false;
 
-  // For Camino El Raso, try the regional exact-name search first and add a
-  // small local search window around the published municipal-plan reference.
-  // This lets the app discover same-name candidates elsewhere, then ask for
-  // municipality selection only after the name search returns its results.
+  // For a known municipal path (Camino El Raso), query OSM line geometry from
+  // two independent public interfaces: Nominatim geometry and a small Overpass
+  // around-query. These two local requests run concurrently instead of first
+  // spending the timeout on generic CartoCiudad aliases.
   if (hasOfficialLocalAnchor) {
     osmAttempted = true;
+    const checks = await Promise.allSettled([
+      searchPathPkNominatim(name, targetKm, municipalityFilter),
+      searchPathPkOsm(name, targetKm, municipalityFilter),
+      searchPathPkCartoCiudad(name, targetKm, municipalityFilter)
+    ]);
+    const successes = checks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || []);
+    if (successes.length) return uniqueByCoordinates(successes, 2);
+    checks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`OpenStreetMap: ${item.reason && item.reason.message || item.reason}`));
+  }
+
+  // CartoCiudad is useful for interurban roads and municipal callejero lines,
+  // but it is not treated as an authoritative database of rural tracks.
+  if (!hasOfficialLocalAnchor) {
     try {
-      const osmResults = await searchPathPkOsm(name, targetKm, municipalityFilter);
-      if (osmResults.length) return osmResults;
-    } catch (error) {
-      sourceErrors.push(`OpenStreetMap (consulta local acotada): ${error.message || String(error)}`);
-    }
+      const cartoResults = await searchPathPkCartoCiudad(name, targetKm, municipalityFilter);
+      if (cartoResults.length) return cartoResults;
+    } catch (error) { sourceErrors.push(`CartoCiudad IGN-CNIG: ${error.message || String(error)}`); }
   }
 
   throwIfManualSearchAborted();
-  try {
-    const cv05Results = await searchPathPkCv05(name, targetKm, municipalityFilter);
-    if (cv05Results.length) return cv05Results;
-  } catch (error) { sourceErrors.push(`CV05: ${error.message || String(error)}`); }
+  // The published GetCapabilities response of the current 0101_BCV05 WFS does
+  // not announce CV05ComuRed. Do not waste the user's search time retrying
+  // guessed typenames; the ICV WFS path is still checked below.
+  sourceErrors.push('CV05ComuRed: el servicio 0101_BCV05 no publica una capa lineal consultable con ese nombre.');
 
   let layer = null;
   try { layer = await discoverPathsLayer(); }
@@ -6372,7 +7217,7 @@ async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
 }
 
 async function searchPathPk(name, pkText, municipalityFilter = '') {
-  const timeoutMs = 24000;
+  const timeoutMs = 90000;
   const previousController = state.searchAbortController;
   const controller = new AbortController();
   state.searchAbortController = controller;

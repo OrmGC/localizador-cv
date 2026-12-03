@@ -1,37 +1,38 @@
-# Localizador CV · V54
+# Localizador CV · V55
 
-V54 parte de la versión final V53 y conserva `app.js` en la raíz del proyecto. Esta versión se centra en dos fallos comunicados en las pruebas reales: la consulta de tramos de la CV-70 estaba mezclando geometrías con el mismo `id_vial` pero alejadas de los hitos PK, y la búsqueda de caminos requería conocer el municipio antes de buscar y podía dejar peticiones externas activas después del timeout.
+V55 parte de la versión final V54 y mantiene `app.js` en la raíz. Refuerza la localización de PK de carretera con fuentes cartográficas nacionales y OpenStreetMap, y amplía la búsqueda de caminos nombrados sin exigir el municipio antes de buscar.
 
-## Cambios de V54
+## Cambios de V55
 
-### CV-70 · geometrías del eje
+### Carreteras y PK
 
-- Las geometrías recuperadas por `id_vial` se contrastan ahora con las coordenadas UTM de los hitos oficiales antes de incorporarlas al grafo del eje.
-- Se descartan del cálculo los tramos que estén fuera del corredor espacial local de los hitos. Un `id_vial` coincidente ya no basta para considerar una geometría como perteneciente al eje en esa ubicación.
-- Las consultas espaciales se filtran también en el cliente, por si el WFS devuelve entidades fuera del BBOX solicitado.
-- El mensaje de diagnóstico informa de registros lineales recibidos por `id_vial`, registros devueltos por los corredores espaciales, tramos locales aceptados, geometrías alejadas descartadas, radio de búsqueda y distancia de la geometría descartada más próxima.
-- Se mantiene la validación estricta: para interpolar el PK, los hitos deben poder ajustarse al mismo eje conectado a menos de 2 m. No se dibujan rectas entre hitos ni se aceptan otras vías como sustituto.
+- Se mantiene la consulta oficial del ICV a `CatalogoViarioCV.PKs` y `CatalogoViarioCV.RedCarreteras`.
+- Si el eje ICV no consigue ajustar los hitos consecutivos, se prueba el geocoder oficial CartoCiudad del IGN-CNIG.
+- CartoCiudad se consulta mediante `candidates` para encontrar el identificador de la carretera y `find` con `id`, `type=carreteras` y el parámetro `portal` para resolver directamente el punto kilométrico. Se prueban las notaciones `12.5`, `12.500`, `12+500` y la entrada original.
+- El lector del resultado CartoCiudad admite GeoJSON Point, campos JSON `lat`/`lng` y geometría WKT `POINT(...)`.
+- Si no se obtiene el PK directo, se consulta la geometría lineal de CartoCiudad; después, la secuencia ordenada de `RoadLink` del WFS INSPIRE Transportes y, por último, los tramos OSM locales etiquetados con el código de carretera.
+- Las geometrías externas se contrastan con los dos hitos oficiales ICV. No se inventan conexiones ni se presenta una fuente alternativa como eje oficial ICV. Los resultados identifican su proveedor.
+- El WFS ICV continúa usando el filtro local de geometrías por distancia a los hitos, para evitar que un `id_vial` repetido incorpore segmentos de otros puntos del trazado.
 
-### Caminos · búsqueda antes de elegir municipio
+### Caminos y selección municipal
 
-- Se elimina el campo que exigía escribir el término municipal antes de buscar.
-- La búsqueda se realiza primero por nombre exacto. Los candidatos solo se muestran si el servicio municipal del ICV ha podido verificar su municipio.
-- Si el mismo topónimo devuelve candidatos en varios municipios, la interfaz muestra después del resultado un selector de municipio. Tras elegirlo, presenta las orientaciones/trazados correspondientes.
-- Para «Camino del Raso» / «Camino El Raso» se conserva la referencia UTM publicada en el Plan Municipal de Rojales. La búsqueda Overpass regional detecta otros posibles homónimos y añade una consulta local alrededor de esa referencia si la respuesta regional es parcial.
-- Las vías residenciales de OpenStreetMap solo se admiten para el Camino El Raso cuando la geometría pasa cerca de la referencia municipal; no se convierten en caminos todas las calles con ese nombre.
-- OpenStreetMap se identifica como fuente complementaria no oficial. Un PK geométrico de camino no se presenta como PK oficial.
+- La búsqueda se realiza primero por nombre, sin exigir un municipio de entrada.
+- CartoCiudad, Nominatim y Overpass pueden devolver candidatos de distintos municipios; el municipio se verifica después sobre el punto calculado y solo entonces se ofrece el selector cuando hay homónimos.
+- Para «Camino El Raso» / «Camino del Raso» se usa como referencia de control el punto UTM publicado en el Plan Municipal de Rojales. La referencia sirve para acotar y validar geometrías, no para sustituir una geometría lineal.
+- Nominatim, Overpass y CartoCiudad se consultan en paralelo para el Camino El Raso. Overpass prueba tres instancias públicas con una consulta local alrededor de la referencia municipal.
+- OpenStreetMap se etiqueta como fuente complementaria no oficial. Se incluye atribución `© OpenStreetMap contributors`. El PK de un camino es una distancia geométrica orientativa desde una orientación, ya que el Nomenclátor no publica origen y sentido oficiales.
 
-### Tiempos de espera
+### Límites de espera
 
-- La búsqueda completa de caminos tiene un límite de 24 segundos.
-- El límite global cancela las peticiones `fetch` que sigan activas, en vez de limitarse a dejar de esperar su resultado.
-- Las consultas Overpass tienen un límite propio y se prueban ventanas regional/local sin dejar la búsqueda indefinidamente activa.
+- Las búsquedas de carreteras y caminos tienen un límite global de 90 segundos y cancelan las peticiones pendientes al alcanzarlo.
+- Las consultas Overpass tienen un límite acumulado de 52 segundos para la búsqueda local del Camino El Raso y 58 segundos para búsquedas regionales de otros nombres.
+- Las llamadas individuales mantienen límites propios; se evita que queden peticiones `fetch` trabajando después de cancelar la búsqueda.
 
 ## Archivos y caché
 
-- `index.html` carga `app.js?v=54` y `styles.css?v=54`.
-- Los manifiestos usan `start_url` con `?v=54`.
-- El service worker utiliza `localizador-cv-shell-v54` y elimina las cachés anteriores al activarse.
+- `index.html` carga `app.js?v=55` y `styles.css?v=55`.
+- Los manifiestos usan `start_url` con `?v=55`.
+- El service worker utiliza `localizador-cv-shell-v55` y elimina las cachés anteriores al activarse.
 - El archivo JavaScript se llama `app.js` y permanece en la raíz.
 
 ## Pruebas ejecutadas
@@ -39,11 +40,19 @@ V54 parte de la versión final V53 y conserva `app.js` en la raíz del proyecto.
 - `node --check app.js`
 - `node --check test.js`
 - `node test.js`
-- Pruebas sintéticas heredadas de carreteras, PK, topología, clases de camino, geometrías GML 2D/3D y aliases del Camino El Raso.
-- Comprobaciones de fuente para el filtro espacial de tramos por distancia a los hitos, cancelación de peticiones, búsqueda de topónimos sin campo municipal previo y selector de municipio posterior a resultados.
+- Pruebas sintéticas heredadas de carreteras, PK, topología, clases de camino, GML 2D/3D y alias del Camino El Raso.
+- Pruebas del parser CartoCiudad con las tres variantes de respuesta: `lat`/`lng`, WKT `POINT(...)` y GeoJSON Point.
+- Comprobaciones de los límites temporales, la cancelación, la consulta CartoCiudad `find` con el parámetro `portal` y el fallback OSM para ejes viarios.
 
-Estas pruebas son locales/sintéticas. No equivalen a una consulta en directo al WFS del ICV ni a Overpass. No se afirma que la geometría real del eje de la CV-70 ya supere la validación de 2 m ni que OpenStreetMap esté devolviendo en directo la geometría del Camino El Raso. La confirmación final requiere probar la PWA publicada contra los servicios cartográficos reales.
+Estas pruebas son locales/sintéticas; no equivalen a una consulta en directo a CartoCiudad, INSPIRE, Overpass, Nominatim o al WFS del ICV. Desde el entorno de creación no se ha podido resolver DNS de dichos servicios. No se afirma que la CV-70 PK 12+500 o el Camino El Raso estén ya confirmados en los servicios reales. La comprobación final debe hacerse desde el navegador del usuario.
+
+## Fuentes cartográficas externas
+
+- **ICV:** `https://terramapas.icv.gva.es/0901_Viarias` — hitos PK y eje de carreteras de referencia.
+- **CartoCiudad IGN-CNIG:** `https://www.cartociudad.es/geocoder/api/geocoder/candidates` y `/find` — búsqueda de carreteras, viales y puntos kilométricos.
+- **INSPIRE Transportes / IDEE:** `https://servicios.idee.es/wfs-inspire/transportes` — stored query `idee:transport:StoredQueries:sequenceByName` con `RESOLVEDEPTH=1` para recuperar geometrías `tn-ro:RoadLink`.
+- **OpenStreetMap:** Nominatim `https://nominatim.openstreetmap.org/search` y Overpass — fuente complementaria para geometrías de caminos y carreteras etiquetadas.
 
 ## Instalación
 
-Sustituye los archivos del repositorio de GitHub Pages por los 17 archivos de este ZIP, manteniéndolos en la raíz. Conserva el nombre `app.js` y sustituye especialmente `index.html`, `styles.css`, los dos manifiestos y `sw.js`. Cierra y vuelve a abrir la PWA; si conserva la interfaz anterior, borra los datos del sitio en Chrome Android.
+Sustituye los 17 archivos del repositorio GitHub Pages por los de este ZIP, manteniéndolos en la raíz. Conserva el nombre `app.js` y sustituye especialmente `index.html`, `styles.css`, los dos manifiestos y `sw.js`. Cierra y vuelve a abrir la PWA; si conserva la interfaz anterior, borra los datos del sitio en Chrome Android.

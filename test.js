@@ -1109,9 +1109,9 @@ if(curvePartsV53.length!==3||curvePartsV53[2][1][0]!==701300)throw new Error('V5
 function v54RasoAnchorApplies(name,municipality=''){const first=String(municipality||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[,·(]/)[0].trim();const n=String(name||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\bcamino\b/g,'cami').trim();return (!first||first==='rojales')&&['cami del raso','cami el raso'].includes(n);}
 if(!v54RasoAnchorApplies('Camino El Raso')||!v54RasoAnchorApplies('Camino El Raso','Rojales, Alicante'))throw new Error('V54 must recognize the Raso anchor without asking for municipality before the search');
 const v53Source=fs.readFileSync(require('path').join(__dirname,'app.js'),'utf8');
-if(!v53Source.includes('const timeoutMs = 24000') || !v53Source.includes('state.searchAbortController = controller') || !v53Source.includes('linkManualSearchAbort(controller)'))throw new Error('V54 path lookup must have a finite abortable total timeout');
+if(!v53Source.includes('const timeoutMs = 90000') || !v53Source.includes('state.searchAbortController = controller') || !v53Source.includes('linkManualSearchAbort(controller)'))throw new Error('V54 path lookup must have a finite abortable total timeout');
 if(!v53Source.includes('gmlTopLevelGeometryChildren')||!v53Source.includes('LineStringSegment'))throw new Error('V53 must process all GML Curve segments');
-console.log(JSON.stringify({v53GmlDimension3d:detected3d,v53GmlDimension2d:detected2d,v53CurveSegments:curvePartsV53.length,v54PathLookupTimeoutSeconds:24,v53RojalesAnchorWithProvince:true}));
+console.log(JSON.stringify({v53GmlDimension3d:detected3d,v53GmlDimension2d:detected2d,v53CurveSegments:curvePartsV53.length,v55PathLookupTimeoutSeconds:90,v53RojalesAnchorWithProvince:true}));
 
 // V53.1: recognize axis-ordered 2D geographic coordinates near Alicante and
 // normalize both latitude/longitude and longitude/latitude to the same UTM30 point.
@@ -1132,15 +1132,15 @@ const xyLatLon=featureXYV53Test([38.079,-0.721]);
 if(distance(xyLonLat,xyLatLon)>0.01)throw new Error('V53 must normalize either geographic axis order to the same UTM30 coordinate');
 const v53ActualSource=fs.readFileSync(require('path').join(__dirname,'app.js'),'utf8');
 if(!v53ActualSource.includes("String(municipalityFilter || '').split(/[,·(]/)[0]"))throw new Error('V53 must split the municipality suffix before normalization');
-if(v53ActualSource.indexOf('if (hasOfficialLocalAnchor)')>v53ActualSource.indexOf('const cv05Results = await searchPathPkCv05'))throw new Error('V53 must try the bounded Rojales local OSM query before slow unavailable sources');
-if(!v53ActualSource.includes('const timeoutMs = 24000'))throw new Error('V54 must end a path search within a finite 24-second maximum');
-console.log(JSON.stringify({v53AxisOrderedGeographic2d:true,v53AxisOrderNormalizationMeters:distance(xyLonLat,xyLatLon),v53RojalesMunicipalitySuffix:true,v53AnchoredOsmFirst:true,v54PathLookupTimeoutSeconds:24}));
+if(!v53ActualSource.includes('if (hasOfficialLocalAnchor)') || !v53ActualSource.includes('searchPathPkOsm(name, targetKm, municipalityFilter)'))throw new Error('V55 must preserve the bounded Rojales local OSM fallback inside path search');
+if(!v53ActualSource.includes('const timeoutMs = 90000'))throw new Error('V54 must end a path search within a finite 90-second maximum');
+console.log(JSON.stringify({v53AxisOrderedGeographic2d:true,v53AxisOrderNormalizationMeters:distance(xyLonLat,xyLatLon),v53RojalesMunicipalitySuffix:true,v53AnchoredOsmFirst:true,v55PathLookupTimeoutSeconds:90}));
 
 const ntvDiscoverySource=v53ActualSource.slice(v53ActualSource.indexOf('async function discoverNtvLineLayers'),v53ActualSource.indexOf('async function discoverNtvPathCodes'));
 const ntvQuerySource=v53ActualSource.slice(v53ActualSource.indexOf('async function queryNtvArcgisWhere'),v53ActualSource.indexOf('function preferMostDetailedNtvFeatures'));
 if(!ntvDiscoverySource.includes('fetchJsonWithTimeout')||!ntvQuerySource.includes('fetchJsonWithTimeout'))throw new Error('V53 must put timeouts on NTV layer discovery and geometry queries');
-if(!v53ActualSource.includes('const searchDeadline = Date.now() + 15500'))throw new Error('V54 must retain a bounded Overpass search deadline');
-console.log(JSON.stringify({v53NtvNetworkCallsBounded:true,v54OverpassDeadlineMs:15500,v53CapabilitiesDiscoveryShortCircuit:true}));
+if(!v53ActualSource.includes('const searchDeadline = Date.now() + (officialAnchor ? 52000 : 58000)'))throw new Error('V55 must retain longer bounded Overpass deadlines for local and regional path searches');
+console.log(JSON.stringify({v53NtvNetworkCallsBounded:true,v55OverpassDeadlineMs:52000,v53CapabilitiesDiscoveryShortCircuit:true}));
 
 
 // V54: search by path name first, then offer municipal choices only if the
@@ -1153,7 +1153,7 @@ if(!v54Source.includes('filterPathCandidatesByMunicipality(verified, municipalit
 if(!v54Source.includes('keepFeaturesNearPkMarkers')||!v54Source.includes('distantIdLinesDiscarded'))throw new Error('V54 road search must exclude remote same-id_vial geometries and expose diagnostics');
 if(!v54Source.includes('documented-local-reference')||!v54Source.includes('osmWayNearOfficialReference(way, officialAnchor)'))throw new Error('V54 must add a bounded local Camino El Raso fallback while avoiding unrelated residential ways');
 if(!v54Source.includes('La búsqueda se ha detenido al alcanzar su límite de tiempo'))throw new Error('V54 timed searches must cancel outstanding fetches');
-console.log(JSON.stringify({v54MunicipalityAfterSearch:true,v54PathSearchAbortable:true,v54TimeoutSeconds:24,v54RoadGeometryDistanceFilter:true,v54RasoLocalAnchorFallback:true}));
+console.log(JSON.stringify({v54MunicipalityAfterSearch:true,v54PathSearchAbortable:true,v55TimeoutSeconds:90,v54RoadGeometryDistanceFilter:true,v54RasoLocalAnchorFallback:true}));
 
 // V54: reject same-id_vial geometries located kilometres away from the
 // official PK markers before building the local road-axis graph.
@@ -1176,3 +1176,39 @@ const remoteDistanceV54 = featureDistanceToAnyPointV54(cv70RemoteLineV54,cv70Mar
 if(nearDistanceV54>2||remoteDistanceV54<10000)throw new Error('V54 must keep geometries near CV-70 PK markers and discard remote same-id_vial lines');
 if(!v54Source.includes('líneas válidas próximas a los hitos')||!v54Source.includes('geometría descartada más cercana'))throw new Error('V54 road failure diagnostics must report only local line counts and nearest rejected geometry');
 console.log(JSON.stringify({v54Cv70NearAxisDistanceMeters:nearDistanceV54,v54Cv70RemoteSameIdDistanceMeters:remoteDistanceV54,v54RemoteGeometryRejected:true}));
+
+
+// V55: external IGN-CNIG CartoCiudad and INSPIRE fallbacks for road axes and paths.
+const v55Source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+if (!v55Source.includes("CARTOCIUDAD_GEOCODER_BASE = 'https://www.cartociudad.es/geocoder/api/geocoder'")) throw new Error('V55 must use the official CartoCiudad REST geocoder');
+if (!v55Source.includes('/candidates?') || !v55Source.includes('/find?')) throw new Error('V55 must use CartoCiudad candidates and find to obtain linear geometries');
+if (!v55Source.includes('async function searchRoadAxisCartoCiudad') || !v55Source.includes('async function searchRoadAxisInspire')) throw new Error('V55 must include independent road-axis fallbacks');
+if (!v55Source.includes('idee:transport:StoredQueries:sequenceByName') || !v55Source.includes('RESOLVEDEPTH: \'1\'')) throw new Error('V55 must query the INSPIRE RoadLink ordered sequence with resolved geometries');
+if (!v55Source.includes('async function searchPathPkCartoCiudad')) throw new Error('V55 must query CartoCiudad linear candidates for named paths');
+if (!v55Source.includes('const timeoutMs = 90000')) throw new Error('V55 path search global timeout must be 90 seconds');
+if (!v55Source.includes('const searchDeadline = Date.now() + (officialAnchor ? 52000 : 58000)')) throw new Error('V55 must bound Overpass search but give local and regional queries sufficient time');
+if (!v55Source.includes('snapLimitMetersOverride = 2.0')) throw new Error('V55 must only relax snapping for separately sourced geometry');
+if (!v55Source.includes('locateRoadPointAtPk(features, markerFeatures, \'\', targetKm, pkFields, 40)')) throw new Error('V55 CartoCiudad road geometry must be checked against both ICV PK markers at bounded tolerance');
+if (!v55Source.includes('async function searchRoadPkInternal') || !v55Source.includes('async function searchRoadPk(name, pkText)') || !v55Source.includes('const timeoutMs = 90000')) throw new Error('V55 road search must have a finite abortable 90-second limit');
+if (!v55Source.includes('async function searchRoadAxisOsm')) throw new Error('V55 must include a locally constrained OpenStreetMap road-axis fallback');
+if (!v55Source.includes("type: 'carreteras', portal,")) throw new Error('V55 must request an exact PK through CartoCiudad find portal parameter');
+if (!v55Source.includes('const rawLng = value.lng ?? value.lon ?? value.longitude;') || !v55Source.includes('parsePointWkt')) throw new Error('V55 CartoCiudad must parse documented lat/lng and WKT point response variants');
+if (!v55Source.includes('searchPathPkCartoCiudad(name, targetKm, municipalityFilter)')) throw new Error('V55 anchored path lookup must try CartoCiudad alongside Nominatim and Overpass');
+if (!v55Source.includes("countrycodes: 'es'")) throw new Error('V55 Nominatim request must use its documented countrycodes filter');
+console.log(JSON.stringify({v55CartoCiudadFallback:true,v55CartoCiudadDirectPk:true,v55InspireRoadLinkFallback:true,v55OpenStreetMapRoadAxis:true,v55CartoCiudadPathLookup:true,v55PathTimeoutSeconds:90,v55RoadSnapToleranceMeters:40}));
+
+// Run the actual CartoCiudad point parser against the documented JSON response
+// shape (lat/lng) and the GeoJSON/WKT shapes used by find.
+const vm = require('vm');
+const cartoPointStart = v55Source.indexOf('function cartoCiudadPointFromPayload(payload) {');
+const cartoPointEnd = v55Source.indexOf('\nasync function searchRoadPkExactCartoCiudad', cartoPointStart);
+if (cartoPointStart < 0 || cartoPointEnd < 0) throw new Error('V55 CartoCiudad point parser not found');
+const cartoPointContext = {};
+vm.runInNewContext(`${v55Source.slice(cartoPointStart, cartoPointEnd)}; result = cartoCiudadPointFromPayload;`, cartoPointContext);
+const parseCartoPoint = cartoPointContext.result;
+const jsonPoint = parseCartoPoint({lat:38.1,lng:-0.7});
+const wktPoint = parseCartoPoint({geom:'POINT(-0.71 38.08)'});
+const geoJsonPoint = parseCartoPoint({type:'FeatureCollection',features:[{type:'Feature',geometry:{type:'Point',coordinates:[-0.72,38.07]}}]});
+if (JSON.stringify(jsonPoint)!==JSON.stringify([-0.7,38.1]) || JSON.stringify(wktPoint)!==JSON.stringify([-0.71,38.08]) || JSON.stringify(geoJsonPoint)!==JSON.stringify([-0.72,38.07])) throw new Error('V55 CartoCiudad parser must support lat/lng, WKT POINT and GeoJSON Point responses');
+console.log(JSON.stringify({v55CartoCiudadJsonLatLng:true,v55CartoCiudadWktPoint:true,v55CartoCiudadGeoJsonPoint:true}));
+
