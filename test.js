@@ -1212,3 +1212,52 @@ const geoJsonPoint = parseCartoPoint({type:'FeatureCollection',features:[{type:'
 if (JSON.stringify(jsonPoint)!==JSON.stringify([-0.7,38.1]) || JSON.stringify(wktPoint)!==JSON.stringify([-0.71,38.08]) || JSON.stringify(geoJsonPoint)!==JSON.stringify([-0.72,38.07])) throw new Error('V55 CartoCiudad parser must support lat/lng, WKT POINT and GeoJSON Point responses');
 console.log(JSON.stringify({v55CartoCiudadJsonLatLng:true,v55CartoCiudadWktPoint:true,v55CartoCiudadGeoJsonPoint:true}));
 
+
+// V56: add the IGN-CNIG national "Caminos y sendas" layer and correct its
+// native Web Mercator coordinates before checking municipal membership.
+const v56Source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+if (!v56Source.includes('https://certiserviciosgis.ign.es/servicios/rest/services/RT/igr_rt_viario/MapServer/7/query')) throw new Error('V56 must query the IGN-CNIG Caminos y sendas layer 7');
+for (const field of ['Vial_Nombre','Vial_Nombre_alt','Vial_id','Clase']) if (!v56Source.includes(field)) throw new Error(`V56 must query IGN path field ${field}`);
+if (!v56Source.includes("f: 'json'")) throw new Error('V56 must use ArcGIS JSON to retain the response spatialReference');
+if (!v56Source.includes('function transportPathCoordinateToUtm30')) throw new Error('V56 must normalize IGN Web Mercator and UTM geometries');
+if (!v56Source.includes('function municipalityAtPointIgn')) throw new Error('V56 must have an IGN official municipality boundary fallback');
+if (!v56Source.includes('MapServer/15/query')) throw new Error('V56 must query the IGN municipal polygon layer');
+if (!v56Source.includes("preferredMunicipality = ''")) throw new Error('V56 must prefer the requested municipality only among spatially intersecting polygons');
+if (!v56Source.includes("'El Raso'")) throw new Error('V56 must allow the documented short toponym alias El Raso');
+if (!v56Source.includes("searchPathPkIgnTransport(name, targetKm, municipalityFilter)")) throw new Error('V56 must include the national IGN path network in the search flow');
+if (!v56Source.includes('const token = tokens.sort((a, b) => b.length - a.length)[0] || normalized;')) throw new Error('V56 must generate a dynamic toponym token instead of hard-coding RASO');
+console.log(JSON.stringify({v56IgnCaminosLayer7:true,v56DynamicNameToken:true,v56ArcgisJsonSpatialReference:true,v56IgnMunicipalFallback:true,v56RojalesPreferredWhenPolygonMatches:true}));
+
+// Execute the actual V56 coordinate converter against the municipal plan point
+// represented in Web Mercator (the native CRS advertised by the IGN layer).
+const lonLatStart = v56Source.indexOf('function lonLatToUtm30(lon, lat) {');
+const lonLatEnd = v56Source.indexOf('\nfunction utm30ToLonLat', lonLatStart);
+const featureXYStart = v56Source.indexOf('function featureXY(coord) {');
+const featureXYEnd = v56Source.indexOf('\nfunction getProperty', featureXYStart);
+const converterStart = v56Source.indexOf('function transportPathCoordinateToUtm30', featureXYEnd);
+const converterEnd = v56Source.indexOf('\nfunction ignPathFeatureToGeoJson', converterStart);
+if ([lonLatStart,lonLatEnd,featureXYStart,featureXYEnd,converterStart,converterEnd].some(index => index < 0)) throw new Error('V56 coordinate conversion functions were not found');
+const converterContext = {};
+vm.runInNewContext(`${v56Source.slice(lonLatStart, lonLatEnd)}\n${v56Source.slice(featureXYStart, featureXYEnd)}\n${v56Source.slice(converterStart, converterEnd)}; result = transportPathCoordinateToUtm30;`, converterContext);
+const convertTransportCoordinate = converterContext.result;
+const webMercatorRaso = convertTransportCoordinate([-77688.57851457386, 4587908.246464242], {wkid:3857});
+const utmRaso = convertTransportCoordinate([701967.57, 4214976.65], {wkid:25830});
+if (Math.hypot(webMercatorRaso[0]-701967.57, webMercatorRaso[1]-4214976.65) > 2) throw new Error(`V56 must convert IGN Web Mercator to Rojales UTM anchor, got ${webMercatorRaso}`);
+if (Math.hypot(utmRaso[0]-701967.57, utmRaso[1]-4214976.65) > 0.001) throw new Error('V56 must preserve already-normalized UTM coordinates');
+console.log(JSON.stringify({v56WebMercatorToUtmAnchorMeters:Math.hypot(webMercatorRaso[0]-701967.57, webMercatorRaso[1]-4214976.65),v56UtmPassThrough:true}));
+
+// V56 parser integration: an ArcGIS REST feature in EPSG:102100 must become
+// a valid UTM LineString before it is measured against the Rojales reference.
+const ignParserContext = {};
+const ignFeatureParserStart = v56Source.indexOf('function ignPathFeatureToGeoJson(');
+const ignFeatureParserEnd = v56Source.indexOf('\nasync function queryIgnCaminosLayer', ignFeatureParserStart);
+if (ignFeatureParserStart < 0 || ignFeatureParserEnd < 0) throw new Error('V56 IGN ArcGIS feature parser not found');
+vm.runInNewContext(`${v56Source.slice(lonLatStart, lonLatEnd)}\n${v56Source.slice(featureXYStart, featureXYEnd)}\n${v56Source.slice(converterStart, converterEnd)}\n${v56Source.slice(ignFeatureParserStart, ignFeatureParserEnd)}; result = ignPathFeatureToGeoJson;`, ignParserContext);
+const parseIgnFeature = ignParserContext.result;
+const parsedIgn = parseIgnFeature({
+  attributes:{OBJECTID:42,Vial_id:'R-42',Vial_Nombre:'El Raso',Clase:'Camino'},
+  geometry:{paths:[[[-77688.57851457386,4587908.246464242,12],[-77600,4587950,14]]],spatialReference:{wkid:102100}}
+},0,{wkid:3857});
+if (!parsedIgn || parsedIgn.geometry.type!=='LineString' || Math.hypot(parsedIgn.geometry.coordinates[0][0]-701967.57,parsedIgn.geometry.coordinates[0][1]-4214976.65)>2) throw new Error('V56 must transform ArcGIS 3D Web Mercator path geometries into UTM correctly');
+if (parsedIgn.properties.Vial_Nombre!=='El Raso') throw new Error('V56 must preserve IGN path attributes for toponym matching');
+console.log(JSON.stringify({v56ArcgisFeatureGeometryConverted:true,v56IgnPathNamePreserved:true}));

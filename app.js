@@ -6274,12 +6274,50 @@ function representativePointForFeature(feature) {
   return pointAlongLine(longest, polylineLength(longest) / 2);
 }
 
-async function municipalityAtPoint(point) {
+const IGN_MUNICIPALITY_QUERY_URL = 'https://certiserviciosgis.ign.es/servicios/rest/services/signa/Unidades_Administrativas/MapServer/15/query';
+
+function municipalityNameMatchesPreferred(name, preferredMunicipality) {
+  const preferred = normalizeSearchName(preferredMunicipality || '');
+  return Boolean(preferred && normalizeSearchName(name || '') === preferred);
+}
+
+async function municipalityAtPointIgn(point, preferredMunicipality = '') {
+  // IGN SignA stores its municipal polygons in ETRS89 geographic coordinates.
+  // Transform the point locally and query in the layer's native CRS rather
+  // than relying on an ArcGIS on-the-fly transform from UTM.
+  const lonLat = utm30ToLonLat(point[0], point[1]);
+  const params = new URLSearchParams({
+    where: '1=1',
+    geometry: JSON.stringify({ x: lonLat[0], y: lonLat[1], spatialReference: { wkid: 4258 } }),
+    geometryType: 'esriGeometryPoint',
+    inSR: '4258',
+    spatialRel: 'esriSpatialRelIntersects',
+    outFields: 'codine,nombre,provincia',
+    returnGeometry: 'false',
+    f: 'json'
+  });
+  const { response, data } = await fetchJsonWithTimeout(`${IGN_MUNICIPALITY_QUERY_URL}?${params.toString()}`, {
+    method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+  }, 6500, 'Consulta de municipios IGN-CNIG');
+  if (!response.ok || data.error) throw new Error(data.error && data.error.message || `IGN municipios HTTP ${response.status}`);
+  const records = (data.features || []).map(feature => feature.attributes || {}).filter(attributes => attributes.nombre);
+  const attributes = records.find(record => municipalityNameMatchesPreferred(record.nombre, preferredMunicipality)) || records[0];
+  if (!attributes) return null;
+  return {
+    code: String(attributes.codine || '').trim(),
+    name: String(attributes.nombre || '').trim(),
+    valencianName: String(attributes.nombre || '').trim(),
+    province: String(attributes.provincia || '').trim(),
+    source: 'IGN-CNIG · Registro Central de Cartografía'
+  };
+}
+
+async function municipalityAtPoint(point, preferredMunicipality = '') {
   if (!Array.isArray(point) || point.length < 2) return null;
-  // Cache only near-identical points: coarse snapping could reuse the wrong
-  // municipality when a path runs close to a municipal boundary.
-  const cacheKey = `${point[0].toFixed(2)},${point[1].toFixed(2)}`;
+  const preferred = String(preferredMunicipality || '').trim();
+  const cacheKey = `${point[0].toFixed(2)},${point[1].toFixed(2)}|${normalizeSearchName(preferred)}`;
   if (state.municipalityCache.has(cacheKey)) return state.municipalityCache.get(cacheKey);
+
   const params = new URLSearchParams({
     where: '1=1',
     geometry: JSON.stringify({ x: point[0], y: point[1], spatialReference: { wkid: 25830 } }),
@@ -6291,30 +6329,56 @@ async function municipalityAtPoint(point) {
     returnExceededLimitFeatures: 'false',
     f: 'json'
   });
-  let response, data;
+  let municipalityIcv = null;
+  let municipalityIgn = null;
+  let icvError = null;
+  let ignError = null;
   try {
-    ({ response, data } = await fetchJsonWithTimeout(`${MUNICIPALITY_QUERY_URL}?${params.toString()}`, {
+    const { response, data } = await fetchJsonWithTimeout(`${MUNICIPALITY_QUERY_URL}?${params.toString()}`, {
       method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-    }, 5500, 'Consulta de municipio ICV'));
+    }, 5500, 'Consulta de municipio ICV');
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (data.error) throw new Error(data.error.message || 'error del servicio');
+    const records = (data.features || []).map(feature => feature.attributes || {}).filter(attributes => attributes.nom_mun_cas || attributes.nom_mun_val);
+    const attributes = records.find(record => municipalityNameMatchesPreferred(record.nom_mun_cas || record.nom_mun_val, preferred)) || records[0];
+    if (attributes) municipalityIcv = {
+      code: String(attributes.cod_ine_mun || '').trim(),
+      name: String(attributes.nom_mun_cas || attributes.nom_mun_val || '').trim(),
+      valencianName: String(attributes.nom_mun_val || '').trim(),
+      province: String(attributes.provincia || '').trim(),
+      comarca: String(attributes.comarca || '').trim(),
+      source: 'ICV · delimitaciones municipales'
+    };
   } catch (error) {
-    throw new Error(`No se ha podido consultar el servicio de municipios del ICV: ${error.message || 'conexión o CORS'}`);
+    icvError = error;
   }
-  if (!response.ok) throw new Error(`El servicio de municipios respondió HTTP ${response.status}.`);
-  if (data.error) throw new Error(data.error.message || 'El servicio de municipios del ICV devolvió un error.');
-  const attributes = data.features && data.features[0] && data.features[0].attributes;
-  if (!attributes) return null;
-  const municipality = {
-    code: String(attributes.cod_ine_mun || '').trim(),
-    name: String(attributes.nom_mun_cas || attributes.nom_mun_val || '').trim(),
-    valencianName: String(attributes.nom_mun_val || '').trim(),
-    province: String(attributes.provincia || '').trim(),
-    comarca: String(attributes.comarca || '').trim()
-  };
-  if (!municipality.name) return null;
-  state.municipalityCache.set(cacheKey, municipality);
-  return municipality;
-}
 
+  // For a path tied to a published municipal reference, cross-check with the
+  // IGN Register of Administrative Units even when ICV has returned a name.
+  // If Rojales is actually among the official polygons intersecting this
+  // point, prefer it; never infer Rojales from distance alone.
+  if (preferred || !municipalityIcv) {
+    try { municipalityIgn = await municipalityAtPointIgn(point, preferred); }
+    catch (error) { ignError = error; }
+  }
+
+  let municipality = null;
+  if (preferred && municipalityNameMatchesPreferred(municipalityIgn && municipalityIgn.name, preferred)) {
+    municipality = municipalityIgn;
+  } else if (preferred && municipalityNameMatchesPreferred(municipalityIcv && municipalityIcv.name, preferred)) {
+    municipality = municipalityIcv;
+  } else {
+    municipality = municipalityIcv || municipalityIgn;
+  }
+  if (!municipality && icvError && ignError) {
+    throw new Error(`No se han podido verificar los límites municipales en ICV ni IGN: ${icvError.message}; ${ignError.message}`);
+  }
+  if (municipality && municipality.name) {
+    state.municipalityCache.set(cacheKey, municipality);
+    return municipality;
+  }
+  return null;
+}
 async function mapWithConcurrency(items, limit, mapper) {
   const results = new Array(items.length);
   let next = 0;
@@ -6627,18 +6691,17 @@ function osmPathNameAliases(name) {
     raw.replace(/^Camino\b/i, 'Camí').replace(/^Camins?\b/i, 'Camí'),
     raw.replace(/^Camí\b/i, 'Camino')
   ];
-  // El Plan de Actuación Municipal de Rojales (edición 2025) denomina este
-  // mismo vial «Camino El Raso» y aporta un punto de referencia UTM. Se trata
-  // como variante local documentada, no como coincidencia difusa.
-  if (/^cami(?:no)? del raso$/i.test(normalizeNtvSearchName(raw))) {
-    aliases.push('Camino El Raso', 'Camí El Raso', 'Camí del Raso');
+  // El Plan Municipal de Rojales (2025) registra el mismo vial como
+  // «Camino El Raso». La capa nacional puede conservar el topónimo corto.
+  const normalized = normalizeNtvSearchName(raw);
+  if (/^cami(?:no)?\s+del\s+raso$/i.test(normalized)) {
+    aliases.push('Camino El Raso', 'Camí El Raso', 'Camí del Raso', 'El Raso');
   }
-  if (/^cami(?:no)? el raso$/i.test(normalizeNtvSearchName(raw))) {
-    aliases.push('Camino del Raso', 'Camí del Raso', 'Camí El Raso');
+  if (/^cami(?:no)?\s+el\s+raso$/i.test(normalized)) {
+    aliases.push('Camino del Raso', 'Camí del Raso', 'Camí El Raso', 'El Raso');
   }
   return [...new Set(aliases.map(value => String(value || '').trim()).filter(Boolean))];
 }
-
 function osmNameMatchesRequested(actual, requestedName) {
   return osmPathNameAliases(requestedName).some(alias => ntvSearchNameMatches(actual, alias));
 }
@@ -7076,6 +7139,272 @@ async function searchPathPkCartoCiudad(name, targetKm, municipalityFilter = '') 
     .sort((a, b) => String(a.municipality || '').localeCompare(String(b.municipality || ''), 'es'));
 }
 
+// IGN-CNIG national reference transport network: layer 7 is explicitly
+// classified as "Caminos y sendas" and publishes Vial_Nombre, Vial_Nombre_alt,
+// Vial_id, Clase and line geometry. It supplements local ICV and OSM sources.
+const IGN_CAMINOS_LAYER_QUERY = 'https://certiserviciosgis.ign.es/servicios/rest/services/RT/igr_rt_viario/MapServer/7/query';
+
+function pathFeatureNamesFromProperties(props) {
+  return [...new Set([
+    getProperty(props, ['Vial_Nombre', 'vial_nombre', 'nombre_vial', 'name']),
+    getProperty(props, ['Vial_Nombre_alt', 'vial_nombre_alt', 'nombre_alternativo', 'alt_name'])
+  ].filter(Boolean).map(value => String(value).trim()).filter(Boolean))];
+}
+
+function pathFeatureMatchesRequestedName(props, requestedName, officialAnchor = null) {
+  const names = pathFeatureNamesFromProperties(props);
+  if (names.some(candidate => osmNameMatchesRequested(candidate, requestedName))) return true;
+  // The Rojales municipal emergency plan names this way "Camino El Raso".
+  // Some national transport records may keep only the local short label
+  // "El Raso"; allow that alias only when the feature is anchored at the
+  // published municipal reference coordinate.
+  if (officialAnchor && /raso/i.test(requestedName)) {
+    return names.some(candidate => /^el\s+raso$/i.test(normalizeSearchName(candidate))
+      || /^raso$/i.test(normalizeSearchName(candidate)));
+  }
+  return false;
+}
+
+function transportPathCoordinateToUtm30(coord, spatialReference = null) {
+  if (!Array.isArray(coord) || coord.length < 2) return null;
+  const x = Number(coord[0]);
+  const y = Number(coord[1]);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+
+  const wkid = Number(spatialReference && (spatialReference.latestWkid || spatialReference.wkid || spatialReference.latestWkid));
+  // ArcGIS layer 7 is natively EPSG:3857. Its GeoJSON endpoint may return
+  // coordinates in Web Mercator even when an outSR is requested. Detect the
+  // projected range as well as the declared WKID before measuring distances.
+  const looksWebMercator = Math.abs(x) < 450000 && y > 3500000 && y < 6000000;
+  if ([3857, 102100, 102113].includes(wkid) || looksWebMercator) {
+    const radius = 6378137;
+    const lon = x / radius * 180 / Math.PI;
+    const lat = (2 * Math.atan(Math.exp(y / radius)) - Math.PI / 2) * 180 / Math.PI;
+    return lonLatToUtm30(lon, lat);
+  }
+
+  // UTM zone 30 coordinates used in the Comunitat Valenciana.
+  const looksUtm30 = x >= 400000 && x <= 900000 && y >= 3500000 && y <= 5500000;
+  if (looksUtm30 || [25830, 23030, 32630].includes(wkid)) return [x, y];
+
+  // Geographic GeoJSON / ETRS89. featureXY also handles latitude-longitude
+  // axis order from services that honor EPSG axis definitions.
+  if ([4326, 4258, 4269, 0].includes(wkid) || (Math.abs(x) <= 180 && Math.abs(y) <= 90)) {
+    return featureXY([x, y]);
+  }
+  return featureXY([x, y]);
+}
+
+function ignPathFeatureToGeoJson(feature, index, fallbackSpatialReference = null) {
+  if (!feature || !feature.geometry) return null;
+  const properties = feature.properties || feature.attributes || {};
+  const geometry = feature.geometry;
+  const spatialReference = geometry.spatialReference || feature.spatialReference || fallbackSpatialReference;
+  let parts = [];
+  if (Array.isArray(geometry.paths)) parts = geometry.paths;
+  else parts = geometryLineParts(geometry);
+  parts = parts.map(part => part.map(coord => transportPathCoordinateToUtm30(coord, spatialReference)).filter(Boolean))
+    .filter(part => part.length >= 2);
+  if (!parts.length) return null;
+  return {
+    type: 'Feature',
+    id: feature.id ?? feature.properties?.OBJECTID ?? feature.attributes?.OBJECTID ?? index,
+    properties,
+    geometry: parts.length === 1
+      ? { type: 'LineString', coordinates: parts[0] }
+      : { type: 'MultiLineString', coordinates: parts }
+  };
+}
+async function queryIgnCaminosLayer(name, officialAnchor, exactNameOnly = true) {
+  const normalized = normalizeSearchName(name).toUpperCase();
+  const tokens = normalized.split(' ').filter(token => token.length >= 4 && !['CAMINO','CAMINOS','CAMI','CAMINS','SENDA','SENDAS','PISTA'].includes(token));
+  const token = tokens.sort((a, b) => b.length - a.length)[0] || normalized;
+  const nameWhere = `Clase = 'Camino' AND (UPPER(Vial_Nombre) LIKE '%${escapeArcgisSqlLiteral(token)}%' OR UPPER(Vial_Nombre_alt) LIKE '%${escapeArcgisSqlLiteral(token)}%')`;
+  const params = new URLSearchParams({
+    where: exactNameOnly ? nameWhere : "Clase = 'Camino'",
+    outFields: 'id_tramo,OBJECTID,CCAA,Provincia,Vial_id,Vial_Nombre,Vial_Nombre_alt,Titular,Clase,Situacion,Estadofis,Firme,Fuente,SHAPE_Length',
+    returnGeometry: 'true',
+    outSR: '25830',
+    resultRecordCount: '2000',
+    returnExceededLimitFeatures: 'true',
+    returnZ: 'false',
+    returnM: 'false',
+    orderByFields: 'OBJECTID',
+    f: 'json'
+  });
+  if (officialAnchor) {
+    params.set('geometry', JSON.stringify({
+      x: officialAnchor.xy[0], y: officialAnchor.xy[1], spatialReference: { wkid: 25830 }
+    }));
+    params.set('geometryType', 'esriGeometryPoint');
+    params.set('inSR', '25830');
+    params.set('spatialRel', 'esriSpatialRelIntersects');
+    params.set('distance', exactNameOnly ? '5000' : '2500');
+    params.set('units', 'esriSRUnit_Meter');
+  } else {
+    // For ordinary searches, use a distinctive toponym token globally.
+    params.set('where', nameWhere);
+  }
+  const { response, data } = await fetchJsonWithTimeout(`${IGN_CAMINOS_LAYER_QUERY}?${params.toString()}`, {
+    method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+  }, 16000, 'Red de caminos y sendas IGN-CNIG');
+  if (!response.ok) throw new Error(`IGN Caminos y sendas HTTP ${response.status}`);
+  if (data.error) throw new Error(data.error.message || 'El servicio IGN de caminos devolvió un error.');
+  const features = (data.features || []).map((feature, index) => ignPathFeatureToGeoJson(feature, index, data.spatialReference || null)).filter(Boolean);
+  return features;
+}
+
+function addReferenceChainageCandidates(line, anchor, distanceMeters) {
+  const projection = anchor ? projectOnLine(anchor.xy, line) : null;
+  if (!projection || projection.distance > anchor.maxDistanceMeters) return [];
+  const total = polylineLength(line);
+  const output = [];
+  const distanceLabel = `${Math.round(distanceMeters).toLocaleString('es-ES')} m`;
+  const forward = pointAlongLine(line, projection.along + distanceMeters);
+  if (forward) output.push({
+    xy: forward,
+    direction: `${distanceLabel} desde la referencia documental hacia el segundo extremo`
+  });
+  const reverseDistance = (total - projection.along) + distanceMeters;
+  const backward = pointAlongLine(line.slice().reverse(), reverseDistance);
+  if (backward) output.push({
+    xy: backward,
+    direction: `${distanceLabel} desde la referencia documental hacia el primer extremo`
+  });
+  return output;
+}
+
+function pathCandidateMunicipalityRank(candidate) {
+  const municipality = normalizeSearchName(candidate && candidate.municipalityData && candidate.municipalityData.name || candidate && candidate.municipality || '');
+  return municipality === 'rojales' ? 0 : 1;
+}
+
+function prioritizeVerifiedMunicipalCandidates(candidates) {
+  return (candidates || []).slice().sort((a, b) => {
+    const municipalityRank = pathCandidateMunicipalityRank(a) - pathCandidateMunicipalityRank(b);
+    if (municipalityRank) return municipalityRank;
+    const sourceRank = (String(a.source || '').includes('IGN-CNIG') ? 0 : 1)
+      - (String(b.source || '').includes('IGN-CNIG') ? 0 : 1);
+    if (sourceRank) return sourceRank;
+    return Number(a.officialAnchorDistance ?? Infinity) - Number(b.officialAnchorDistance ?? Infinity);
+  });
+}
+
+async function searchPathPkIgnTransport(name, targetKm, municipalityFilter = '') {
+  const anchor = osmPathOfficialReferenceAnchor(name, municipalityFilter);
+  let features = [];
+  try {
+    features = await queryIgnCaminosLayer(name, anchor, true);
+  } catch (error) {
+    throw new Error(`IGN Caminos y sendas: ${error.message || String(error)}`);
+  }
+  features = features.filter(feature => {
+    const props = feature.properties || {};
+    const classValue = normalizeSearchName(getProperty(props, ['Clase', 'class']) || 'Camino');
+    if (classValue && classValue !== 'camino') return false;
+    return pathFeatureMatchesRequestedName(props, name, anchor);
+  });
+
+  // If the national feature is not named in its attributes, a second local
+  // query may identify it by class and geometry. Accept only the nearest
+  // Camino within 120 m of the municipal plan's reference point and label
+  // the source/identity as a spatial municipal reference, not a name match.
+  let spatialReferenceFallback = false;
+  if (!features.length && anchor) {
+    const nearby = await queryIgnCaminosLayer(name, anchor, false);
+    const ranked = nearby.map(feature => {
+      const parts = geometryLineParts(feature.geometry);
+      let best = Infinity;
+      for (const part of parts) {
+        const line = part.map(coord => transportPathCoordinateToUtm30(coord)).filter(Boolean);
+        if (line.length < 2) continue;
+        const projection = projectOnLine(anchor.xy, line);
+        if (projection && projection.distance < best) best = projection.distance;
+      }
+      return { feature, distance: best };
+    }).filter(item => Number.isFinite(item.distance) && item.distance <= (anchor ? anchor.maxDistanceMeters : 120))
+      .sort((a, b) => a.distance - b.distance);
+    if (ranked.length) {
+      features = [ranked[0].feature];
+      spatialReferenceFallback = true;
+    }
+  }
+  if (!features.length) throw new Error(`El servicio IGN Caminos y sendas no ha devuelto una geometría lineal de «${name}» próxima a la referencia cartográfica disponible.`);
+
+  const groups = new Map();
+  for (const feature of features) {
+    const props = feature.properties || {};
+    const names = pathFeatureNamesFromProperties(props);
+    const actualName = names.find(candidate => osmNameMatchesRequested(candidate, name)) || name;
+    const vialId = String(getProperty(props, ['Vial_id', 'id_tramo', 'OBJECTID']) || feature.id || '').trim();
+    const groupKey = `${vialId}|${normalizeSearchName(actualName)}`;
+    if (!groups.has(groupKey)) groups.set(groupKey, { vialId, name: actualName, features: [], parts: [] });
+    const group = groups.get(groupKey);
+    group.features.push(feature);
+    group.parts.push(...geometryLineParts(feature.geometry).map(part => part.map(coord => transportPathCoordinateToUtm30(coord)).filter(Boolean)).filter(part => part.length >= 2));
+  }
+
+  const provisional = [];
+  for (const group of groups.values()) {
+    const lines = mergeConnectedLines(group.parts, 12);
+    for (const line of lines) {
+      const length = polylineLength(line);
+      if (length + 0.01 < targetKm * 1000) continue;
+      const anchorProjection = anchor ? projectOnLine(anchor.xy, line) : null;
+      if (anchor && (!anchorProjection || anchorProjection.distance > anchor.maxDistanceMeters)) continue;
+      const candidates = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
+      // A municipal plan gives a documented point on this named road, but it
+      // does not define PK 0. Therefore also show two explicit orientation
+      // choices measured from that reference point when it lies on the IGN line.
+      if (anchor) candidates.push(...addReferenceChainageCandidates(line, anchor, targetKm * 1000));
+      for (const variant of candidates) {
+        if (!variant.xy) continue;
+        provisional.push({
+          xy: variant.xy,
+          point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
+          name: name,
+          officialFeatureName: group.name,
+          pk: targetKm,
+          type: 'path',
+          source: spatialReferenceFallback
+            ? 'IGN-CNIG · Caminos y sendas · geometría contrastada con referencia municipal'
+            : 'IGN-CNIG · Red de Transportes · Caminos y sendas',
+          layerName: 'RT/igr_rt_viario/MapServer/7 · Caminos y sendas',
+          vialId: group.vialId,
+          pathLength: length,
+          segmentCount: group.features.length,
+          chainageDirection: variant.direction,
+          officialAnchorDistance: anchorProjection ? anchorProjection.distance : null,
+          method: variant.direction.includes('referencia documental')
+            ? `Distancia geométrica de ${formatPk(targetKm)} desde el punto de referencia publicado por el Ayuntamiento de Rojales; no es un PK oficial`
+            : `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría lineal IGN-CNIG; no es un PK oficial`,
+          note: `${spatialReferenceFallback ? 'La geometría IGN-CNIG se ha identificado por su proximidad a la referencia municipal, aunque el nombre del atributo no coincide. ' : `Nombre de la vía en IGN: ${group.name}. `}${anchorProjection ? `El trazado pasa a ${anchorProjection.distance.toFixed(1)} m de la coordenada publicada para el Camino El Raso en el Plan Municipal de Rojales. ` : ''}La capa IGN Caminos y sendas proporciona geometría lineal independiente. No publica origen ni sentido kilométrico oficial; las distancias desde cada extremo o desde la referencia municipal son orientativas.`,
+          municipalityReference: anchor ? anchor.source : ''
+        });
+      }
+    }
+  }
+  const unique = uniqueByCoordinates(provisional, 2);
+  if (!unique.length) throw new Error(`IGN Caminos y sendas localizó referencias de «${name}», pero ninguna línea conectada y próxima a la referencia permite medir ${formatPk(targetKm)}.`);
+
+  const resolved = await mapWithConcurrency(unique, 6, async candidate => {
+    throwIfManualSearchAborted();
+    let municipality = await municipalityAtPoint(candidate.xy, anchor && anchor.municipalityName || '').catch(() => null);
+    const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
+    const { xy: _xy, ...result } = candidate;
+    return {
+      ...result,
+      municipality: label,
+      municipalityCode: municipality && municipality.code || '',
+      municipalityData: municipality || null,
+      municipalitySource: municipality ? municipality.source || 'ICV/IGN · delimitaciones municipales' : '',
+      note: `${candidate.note} Municipio del punto PK: ${label}${municipality ? ` (verificado mediante ${municipality.source || 'un polígono municipal oficial'}).` : ' (no verificado por un servicio administrativo).'}`
+    };
+  });
+  const filtered = requireMunicipalityDisambiguation(resolved, name, municipalityFilter);
+  return prioritizeVerifiedMunicipalCandidates(filtered);
+}
+
 async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
   const targetKm = parseSearchPkKm(pkText);
   const distanceMeters = targetKm * 1000;
@@ -7090,22 +7419,30 @@ async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
   if (hasOfficialLocalAnchor) {
     osmAttempted = true;
     const checks = await Promise.allSettled([
+      searchPathPkIgnTransport(name, targetKm, municipalityFilter),
       searchPathPkNominatim(name, targetKm, municipalityFilter),
       searchPathPkOsm(name, targetKm, municipalityFilter),
       searchPathPkCartoCiudad(name, targetKm, municipalityFilter)
     ]);
-    const successes = checks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || []);
+    const successes = prioritizeVerifiedMunicipalCandidates(
+      checks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || [])
+    );
     if (successes.length) return uniqueByCoordinates(successes, 2);
-    checks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`OpenStreetMap: ${item.reason && item.reason.message || item.reason}`));
+    checks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Fuentes externas de caminos: ${item.reason && item.reason.message || item.reason}`));
   }
 
   // CartoCiudad is useful for interurban roads and municipal callejero lines,
   // but it is not treated as an authoritative database of rural tracks.
   if (!hasOfficialLocalAnchor) {
-    try {
-      const cartoResults = await searchPathPkCartoCiudad(name, targetKm, municipalityFilter);
-      if (cartoResults.length) return cartoResults;
-    } catch (error) { sourceErrors.push(`CartoCiudad IGN-CNIG: ${error.message || String(error)}`); }
+    const externalPathChecks = await Promise.allSettled([
+      searchPathPkIgnTransport(name, targetKm, municipalityFilter),
+      searchPathPkCartoCiudad(name, targetKm, municipalityFilter)
+    ]);
+    const externalPathResults = prioritizeVerifiedMunicipalCandidates(
+      externalPathChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || [])
+    );
+    if (externalPathResults.length) return uniqueByCoordinates(externalPathResults, 2);
+    externalPathChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Fuente externa de caminos: ${item.reason && item.reason.message || item.reason}`));
   }
 
   throwIfManualSearchAborted();

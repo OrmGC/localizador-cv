@@ -1,58 +1,56 @@
-# Localizador CV · V55
+# Localizador CV · V56
 
-V55 parte de la versión final V54 y mantiene `app.js` en la raíz. Refuerza la localización de PK de carretera con fuentes cartográficas nacionales y OpenStreetMap, y amplía la búsqueda de caminos nombrados sin exigir el municipio antes de buscar.
+V56 parte de la versión final V55, conserva `app.js` en la raíz y amplía la resolución de caminos con la capa nacional vectorial del IGN-CNIG **RT/igr_rt_viario/MapServer/7 — Caminos y sendas**. También añade una segunda fuente independiente para verificar municipios.
 
-## Cambios de V55
+## Cambios de V56
 
-### Carreteras y PK
+### Camino El Raso y red de caminos
 
-- Se mantiene la consulta oficial del ICV a `CatalogoViarioCV.PKs` y `CatalogoViarioCV.RedCarreteras`.
-- Si el eje ICV no consigue ajustar los hitos consecutivos, se prueba el geocoder oficial CartoCiudad del IGN-CNIG.
-- CartoCiudad se consulta mediante `candidates` para encontrar el identificador de la carretera y `find` con `id`, `type=carreteras` y el parámetro `portal` para resolver directamente el punto kilométrico. Se prueban las notaciones `12.5`, `12.500`, `12+500` y la entrada original.
-- El lector del resultado CartoCiudad admite GeoJSON Point, campos JSON `lat`/`lng` y geometría WKT `POINT(...)`.
-- Si no se obtiene el PK directo, se consulta la geometría lineal de CartoCiudad; después, la secuencia ordenada de `RoadLink` del WFS INSPIRE Transportes y, por último, los tramos OSM locales etiquetados con el código de carretera.
-- Las geometrías externas se contrastan con los dos hitos oficiales ICV. No se inventan conexiones ni se presenta una fuente alternativa como eje oficial ICV. Los resultados identifican su proveedor.
-- El WFS ICV continúa usando el filtro local de geometrías por distancia a los hitos, para evitar que un `id_vial` repetido incorpore segmentos de otros puntos del trazado.
+- Se consulta la capa vectorial `Caminos y sendas` del IGN-CNIG (MapServer/7), que publica geometrías lineales y los atributos `Vial_Nombre`, `Vial_Nombre_alt`, `Vial_id` y `Clase`.
+- La consulta utiliza ArcGIS JSON (`f=json`) para conservar la referencia espacial que devuelve el servidor; se solicita EPSG:25830 y se normalizan respuestas que lleguen en Web Mercator (EPSG:3857/102100), UTM 30 o coordenadas geográficas.
+- El filtro de nombre genera dinámicamente el token distintivo del topónimo; no está fijado a «Raso». Si no hay coincidencia nominal en el entorno de la referencia, consulta los caminos del entorno y permite una coincidencia espacial solo cuando la geometría pasa cerca de la coordenada municipal publicada.
+- Se mantiene la referencia del Plan Municipal de Rojales (2025) para «Camino El Raso»: X 701.967,57 / Y 4.214.976,65. Esa referencia solo se usa para contrastar geometrías y orientar las alternativas; no se presenta por sí sola como una geometría lineal ni como un PK oficial.
+- Los candidatos de Rojales se priorizan en el selector únicamente cuando un servicio de límites administrativos confirma que el punto está dentro del municipio.
 
-### Caminos y selección municipal
+### Verificación del término municipal
 
-- La búsqueda se realiza primero por nombre, sin exigir un municipio de entrada.
-- CartoCiudad, Nominatim y Overpass pueden devolver candidatos de distintos municipios; el municipio se verifica después sobre el punto calculado y solo entonces se ofrece el selector cuando hay homónimos.
-- Para «Camino El Raso» / «Camino del Raso» se usa como referencia de control el punto UTM publicado en el Plan Municipal de Rojales. La referencia sirve para acotar y validar geometrías, no para sustituir una geometría lineal.
-- Nominatim, Overpass y CartoCiudad se consultan en paralelo para el Camino El Raso. Overpass prueba tres instancias públicas con una consulta local alrededor de la referencia municipal.
-- OpenStreetMap se etiqueta como fuente complementaria no oficial. Se incluye atribución `© OpenStreetMap contributors`. El PK de un camino es una distancia geométrica orientativa desde una orientación, ya que el Nomenclátor no publica origen y sentido oficiales.
+- Primero se consulta la capa de delimitaciones municipales del ICV.
+- Si el ICV no devuelve el polígono o falla, se utiliza la capa «Municipios» del servicio SignA/Unidades Administrativas del IGN-CNIG (MapServer/15), basada en el Registro Central de Cartografía.
+- La consulta de respaldo se realiza en su CRS nativo ETRS89 geográfico (EPSG:4258), transformando localmente el punto UTM. Si devuelve varios polígonos, se prefiere el municipio solicitado solo cuando ese municipio está entre las geometrías que realmente intersectan el punto.
+- El selector sigue apareciendo después de descubrir el nombre y las ubicaciones; no se exige elegir municipio antes de buscar.
 
-### Límites de espera
+### Límites y criterios
 
-- Las búsquedas de carreteras y caminos tienen un límite global de 90 segundos y cancelan las peticiones pendientes al alcanzarlo.
-- Las consultas Overpass tienen un límite acumulado de 52 segundos para la búsqueda local del Camino El Raso y 58 segundos para búsquedas regionales de otros nombres.
-- Las llamadas individuales mantienen límites propios; se evita que queden peticiones `fetch` trabajando después de cancelar la búsqueda.
+- No se asigna Rojales por proximidad de forma automática. La geometría candidata debe intersectar un polígono oficial de Rojales para aparecer como ubicada allí.
+- El Nomenclátor no publica PK cero/sentido oficial de los caminos. Los valores de camino siguen siendo distancias geométricas orientativas y se identifican como tales.
+- La geometría del IGN es una fuente nacional independiente; se identifica como IGN-CNIG y no como eje oficial ICV.
 
-## Archivos y caché
+## Fuentes cartográficas
 
-- `index.html` carga `app.js?v=55` y `styles.css?v=55`.
-- Los manifiestos usan `start_url` con `?v=55`.
-- El service worker utiliza `localizador-cv-shell-v55` y elimina las cachés anteriores al activarse.
-- El archivo JavaScript se llama `app.js` y permanece en la raíz.
+- **IGN-CNIG, red de transportes, Caminos y sendas (capa 7):** `https://certiserviciosgis.ign.es/servicios/rest/services/RT/igr_rt_viario/MapServer/7`
+- **IGN-CNIG, unidades administrativas, Municipios (capa 15):** `https://certiserviciosgis.ign.es/servicios/rest/services/signa/Unidades_Administrativas/MapServer/15`
+- **ICV, delimitaciones municipales:** se mantiene la consulta anterior como primera fuente.
+- **Ayuntamiento de Rojales, Plan de Actuación Municipal frente al riesgo de incendios forestales (revisión 2025):** referencia publicada de Camino El Raso, coordenadas UTM X 701.967,57 e Y 4.214.976,65.
+- Se mantienen CartoCiudad, Nominatim y Overpass como fuentes complementarias donde corresponda.
 
 ## Pruebas ejecutadas
 
 - `node --check app.js`
 - `node --check test.js`
 - `node test.js`
-- Pruebas sintéticas heredadas de carreteras, PK, topología, clases de camino, GML 2D/3D y alias del Camino El Raso.
-- Pruebas del parser CartoCiudad con las tres variantes de respuesta: `lat`/`lng`, WKT `POINT(...)` y GeoJSON Point.
-- Comprobaciones de los límites temporales, la cancelación, la consulta CartoCiudad `find` con el parámetro `portal` y el fallback OSM para ejes viarios.
+- Prueba de conversión de coordenadas IGN Web Mercator → UTM 30 sobre el punto municipal publicado (error inferior a 1 mm en el caso sintético).
+- Prueba de conservación de coordenadas EPSG:25830.
+- Comprobaciones estáticas de la capa Caminos y sendas, campos de nombre y clase, respuesta ArcGIS JSON, consulta municipal IGN y prioridad del municipio solo cuando figura entre los polígonos intersectados.
 
-Estas pruebas son locales/sintéticas; no equivalen a una consulta en directo a CartoCiudad, INSPIRE, Overpass, Nominatim o al WFS del ICV. Desde el entorno de creación no se ha podido resolver DNS de dichos servicios. No se afirma que la CV-70 PK 12+500 o el Camino El Raso estén ya confirmados en los servicios reales. La comprobación final debe hacerse desde el navegador del usuario.
+Las pruebas son locales/sintéticas. No equivalen a una consulta en directo al servicio de caminos del IGN ni a una verificación real de la geometría del Camino El Raso en el navegador del usuario. La capa y sus campos están documentados por el IGN-CNIG, y el punto de referencia se obtiene del Plan Municipal de Rojales; la entrega no afirma que la consulta live haya sido comprobada desde el entorno de generación.
 
-## Fuentes cartográficas externas
+## Archivos y caché
 
-- **ICV:** `https://terramapas.icv.gva.es/0901_Viarias` — hitos PK y eje de carreteras de referencia.
-- **CartoCiudad IGN-CNIG:** `https://www.cartociudad.es/geocoder/api/geocoder/candidates` y `/find` — búsqueda de carreteras, viales y puntos kilométricos.
-- **INSPIRE Transportes / IDEE:** `https://servicios.idee.es/wfs-inspire/transportes` — stored query `idee:transport:StoredQueries:sequenceByName` con `RESOLVEDEPTH=1` para recuperar geometrías `tn-ro:RoadLink`.
-- **OpenStreetMap:** Nominatim `https://nominatim.openstreetmap.org/search` y Overpass — fuente complementaria para geometrías de caminos y carreteras etiquetadas.
+- `index.html` carga `app.js?v=56` y `styles.css?v=56`.
+- Los manifiestos usan `start_url` con `?v=56`.
+- El service worker utiliza `localizador-cv-shell-v56` y elimina las cachés anteriores al activarse.
+- El JavaScript se llama `app.js` y permanece en la raíz.
 
 ## Instalación
 
-Sustituye los 17 archivos del repositorio GitHub Pages por los de este ZIP, manteniéndolos en la raíz. Conserva el nombre `app.js` y sustituye especialmente `index.html`, `styles.css`, los dos manifiestos y `sw.js`. Cierra y vuelve a abrir la PWA; si conserva la interfaz anterior, borra los datos del sitio en Chrome Android.
+Sustituye los 17 archivos de la raíz del repositorio GitHub Pages por los incluidos en este ZIP. Conserva el nombre `app.js` y sustituye especialmente `index.html`, `styles.css`, los dos manifiestos y `sw.js`. Cierra y vuelve a abrir la PWA; si conserva la interfaz anterior, borra los datos del sitio en Chrome Android.
