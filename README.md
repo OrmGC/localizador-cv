@@ -1,54 +1,73 @@
-# Localizador CV · V56
+# Localizador CV · V57
 
-V56 parte de la versión final V55, conserva `app.js` en la raíz y amplía la resolución de caminos con la capa nacional vectorial del IGN-CNIG **RT/igr_rt_viario/MapServer/7 — Caminos y sendas**. También añade una segunda fuente independiente para verificar municipios.
+V57 parte de la versión final V56 y conserva `app.js` en la raíz. Esta versión corrige la identificación del Camino El Raso con varias referencias documentales distribuidas a lo largo de su trazado, en lugar de depender de una única coordenada del PAM de Rojales.
 
-## Cambios de V56
+## Cambios de V57
 
-### Camino El Raso y red de caminos
+### Camino El Raso: referencias oficiales y datum explícito
 
-- Se consulta la capa vectorial `Caminos y sendas` del IGN-CNIG (MapServer/7), que publica geometrías lineales y los atributos `Vial_Nombre`, `Vial_Nombre_alt`, `Vial_id` y `Clase`.
-- La consulta utiliza ArcGIS JSON (`f=json`) para conservar la referencia espacial que devuelve el servidor; se solicita EPSG:25830 y se normalizan respuestas que lleguen en Web Mercator (EPSG:3857/102100), UTM 30 o coordenadas geográficas.
-- El filtro de nombre genera dinámicamente el token distintivo del topónimo; no está fijado a «Raso». Si no hay coincidencia nominal en el entorno de la referencia, consulta los caminos del entorno y permite una coincidencia espacial solo cuando la geometría pasa cerca de la coordenada municipal publicada.
-- Se mantiene la referencia del Plan Municipal de Rojales (2025) para «Camino El Raso»: X 701.967,57 / Y 4.214.976,65. Esa referencia solo se usa para contrastar geometrías y orientar las alternativas; no se presenta por sí sola como una geometría lineal ni como un PK oficial.
-- Los candidatos de Rojales se priorizan en el selector únicamente cuando un servicio de límites administrativos confirma que el punto está dentro del municipio.
+El Decreto 36/2010 publica los puntos UTM 3, 4 y 5, pero su descripción literaria no especifica el datum geodésico. Para no descartar el camino por un desplazamiento de datum, V57 mantiene dos interpretaciones de cada punto: coordenadas UTM tal como aparecen publicadas (si ya estaban en ETRS89) y coordenadas transformadas de ED50/UTM30 a ETRS89/UTM30. La transformación ED50→ETRS89 está calculada con la operación geodésica disponible en PROJ, con precisión nominal de 2 m. Cada interpretación dispone de un umbral de 120 m y solo se usa como referencia para contrastar una geometría lineal obtenida de IGN, OSM, Nominatim, CartoCiudad o NTV. No se conectan entre sí los puntos del decreto ni se fabrica una línea a partir de ellos.
 
-### Verificación del término municipal
+El mismo decreto describe que el camino continúa hacia Guardamar después del punto 5. Por eso el anclaje conocido se conserva al consultar Rojales o Guardamar, pero no se fuerza para otros municipios con un topónimo homónimo. Los puntos legales se asocian como referencias de Rojales, pero el municipio del punto calculado se comprueba siempre con los polígonos administrativos. Si el usuario elige expresamente Rojales o Guardamar, esa selección tiene prioridad como municipio que se comprueba; no se fuerza el resultado si el punto cae fuera de su polígono.
 
-- Primero se consulta la capa de delimitaciones municipales del ICV.
-- Si el ICV no devuelve el polígono o falla, se utiliza la capa «Municipios» del servicio SignA/Unidades Administrativas del IGN-CNIG (MapServer/15), basada en el Registro Central de Cartografía.
-- La consulta de respaldo se realiza en su CRS nativo ETRS89 geográfico (EPSG:4258), transformando localmente el punto UTM. Si devuelve varios polígonos, se prefiere el municipio solicitado solo cuando ese municipio está entre las geometrías que realmente intersectan el punto.
-- El selector sigue apareciendo después de descubrir el nombre y las ubicaciones; no se exige elegir municipio antes de buscar.
+### Camino El Raso: varias referencias oficiales
 
-### Límites y criterios
+Se utiliza como punto principal de control la referencia municipal del **Plan de Actuación Municipal frente al riesgo de incendios forestales de Rojales, revisión 2025**: UTM 30N X 701.967,57 / Y 4.214.976,65.
 
-- No se asigna Rojales por proximidad de forma automática. La geometría candidata debe intersectar un polígono oficial de Rojales para aparecer como ubicada allí.
-- El Nomenclátor no publica PK cero/sentido oficial de los caminos. Los valores de camino siguen siendo distancias geométricas orientativas y se identifican como tales.
-- La geometría del IGN es una fuente nacional independiente; se identifica como IGN-CNIG y no como eje oficial ICV.
+Además, se incorporan tres puntos descritos expresamente en el **Decreto 36/2010**, Plan Rector de Uso y Gestión del Parque Natural de las Lagunas de La Mata y Torrevieja, que conectan con el Camino del Raso o se sitúan en su trazado:
 
-## Fuentes cartográficas
+- Punto 3: X 701.147 / Y 4.213.408.
+- Punto 4: X 701.463 / Y 4.213.658.
+- Punto 5: X 701.607 / Y 4.213.727.
 
-- **IGN-CNIG, red de transportes, Caminos y sendas (capa 7):** `https://certiserviciosgis.ign.es/servicios/rest/services/RT/igr_rt_viario/MapServer/7`
-- **IGN-CNIG, unidades administrativas, Municipios (capa 15):** `https://certiserviciosgis.ign.es/servicios/rest/services/signa/Unidades_Administrativas/MapServer/15`
-- **ICV, delimitaciones municipales:** se mantiene la consulta anterior como primera fuente.
-- **Ayuntamiento de Rojales, Plan de Actuación Municipal frente al riesgo de incendios forestales (revisión 2025):** referencia publicada de Camino El Raso, coordenadas UTM X 701.967,57 e Y 4.214.976,65.
-- Se mantienen CartoCiudad, Nominatim y Overpass como fuentes complementarias donde corresponda.
+La referencia municipal del PAM tiene un umbral de 300 m. Cada interpretación de los puntos del Decreto tiene un umbral de 120 m. Estos umbrales sirven solo para identificar una geometría cartográfica próxima; no se utilizan para dibujar una carretera ficticia ni para asignar el municipio sin comprobación espacial.
+
+### Búsqueda en fuentes cartográficas
+
+- **IGN-CNIG · Caminos y sendas (MapServer/7):** la consulta sigue buscando por `Vial_Nombre`, `Vial_Nombre_alt` y `Clase`. Los resultados se contrastan con todas las referencias anteriores, y la selección por proximidad ya no depende únicamente de la coordenada del PAM.
+- **OpenStreetMap / Overpass:** las consultas locales se centran alrededor de todas las referencias documentales. Los caminos se agrupan por el topónimo solicitado aunque cambie la etiqueta entre «El Raso» y «Camino El Raso».
+- **Nominatim y CartoCiudad:** para la búsqueda anclada del Camino El Raso se da prioridad al topónimo corto «El Raso» y a las variantes completas. Las geometrías de un mismo nombre no se dividen por el municipio textual devuelto por el geocodificador. El término municipal del punto candidato se obtiene después, mediante las delimitaciones administrativas.
+- **Nomenclátor Toponímic Valencià:** si devuelve una geometría lineal para el nombre, también se contrasta con las referencias documentales antes de generar alternativas.
+
+### Cálculo del PK orientativo
+
+Como los caminos no publican un PK cero ni un sentido oficial, el valor de 0,500 sigue siendo una distancia geométrica orientativa. V57 calcula alternativas a 500 metros en los dos sentidos desde cada referencia documental que se proyecta dentro de su tolerancia sobre la geometría lineal. También conserva las orientaciones desde los extremos de la línea. Cada resultado identifica su fuente y la referencia utilizada.
+
+### Municipio
+
+El municipio se resuelve para cada punto calculado mediante las capas administrativas del ICV y, como respaldo, el Registro Central de Cartografía del IGN-CNIG (SignA, MapServer/15). Rojales solo se selecciona cuando el polígono municipal oficial intersecta el punto. La búsqueda se hace primero por el nombre del camino; el selector municipal aparece después de descubrir las ubicaciones disponibles.
+
+### Agrupación geométrica
+
+Los fragmentos con alias o identificadores de tramo distintos se consideran candidatos del mismo topónimo, pero solo se unen cuando sus extremos presentan continuidad geométrica dentro de la tolerancia de conexión. Los componentes desconectados permanecen separados y se contrastan individualmente con las referencias oficiales.
+
+## Fuentes cartográficas y documentales
+
+- IGN-CNIG, red de transportes, Caminos y sendas (capa 7): `https://certiserviciosgis.ign.es/servicios/rest/services/RT/igr_rt_viario/MapServer/7`
+- IGN-CNIG, unidades administrativas, Municipios (capa 15): `https://certiserviciosgis.ign.es/servicios/rest/services/signa/Unidades_Administrativas/MapServer/15`
+- ICV, delimitaciones municipales: servicio de delimitaciones utilizado en versiones anteriores.
+- Ayuntamiento de Rojales, Plan de Actuación Municipal frente al riesgo de incendios forestales, revisión 2025 (tabla de caminos municipales; Camino El Raso).
+- Decreto 36/2010, Plan Rector de Uso y Gestión del Parque Natural de las Lagunas de La Mata y Torrevieja (descripción del trazado y puntos de enlace del Camino del Raso).
+- OpenStreetMap, Nominatim, Overpass y CartoCiudad se mantienen como fuentes complementarias. Su geometría se identifica por su procedencia y no se presenta como eje oficial ICV.
 
 ## Pruebas ejecutadas
 
 - `node --check app.js`
 - `node --check test.js`
 - `node test.js`
-- Prueba de conversión de coordenadas IGN Web Mercator → UTM 30 sobre el punto municipal publicado (error inferior a 1 mm en el caso sintético).
-- Prueba de conservación de coordenadas EPSG:25830.
-- Comprobaciones estáticas de la capa Caminos y sendas, campos de nombre y clase, respuesta ArcGIS JSON, consulta municipal IGN y prioridad del municipio solo cuando figura entre los polígonos intersectados.
+- Prueba sintética que confirma la referencia PAM de Rojales y las dos interpretaciones de datum de los tres puntos de control del Decreto 36/2010 (siete referencias en total).
+- Prueba sintética que proyecta líneas con coordenadas publicadas o transformadas ED50→ETRS89 sobre los puntos de control legales incluso cuando la referencia PAM no es el punto más cercano.
+- Prueba sintética que genera candidatos a 500 m en ambos sentidos desde las referencias que intersectan la línea.
+- Comprobación estática de que Overpass consulta alrededor de todas las referencias documentales y de que los segmentos con alias distintos se agrupan por el topónimo solicitado.
+- Las pruebas históricas de carreteras, PK, conversión GML, CRS, cartografía IGN, municipio y CartoCiudad siguen pasando.
 
-Las pruebas son locales/sintéticas. No equivalen a una consulta en directo al servicio de caminos del IGN ni a una verificación real de la geometría del Camino El Raso en el navegador del usuario. La capa y sus campos están documentados por el IGN-CNIG, y el punto de referencia se obtiene del Plan Municipal de Rojales; la entrega no afirma que la consulta live haya sido comprobada desde el entorno de generación.
+**Limitación de verificación:** estas pruebas son locales y sintéticas. No equivalen a una consulta en directo del servicio IGN, ICV, Overpass, Nominatim o CartoCiudad. La V57 mejora la lógica de selección y el uso de referencias documentales, pero no afirma que las fuentes externas hayan devuelto en vivo la geometría del Camino El Raso durante la generación del paquete. La interpretación del datum del Decreto se conserva en las dos variantes, pues el texto legal no permite elegir una sola de forma concluyente.
 
 ## Archivos y caché
 
-- `index.html` carga `app.js?v=56` y `styles.css?v=56`.
-- Los manifiestos usan `start_url` con `?v=56`.
-- El service worker utiliza `localizador-cv-shell-v56` y elimina las cachés anteriores al activarse.
+- `index.html` carga `app.js?v=57` y `styles.css?v=57`.
+- Los manifiestos usan `start_url` con `?v=57`.
+- El service worker utiliza `localizador-cv-shell-v57` y elimina las cachés anteriores al activarse.
 - El JavaScript se llama `app.js` y permanece en la raíz.
 
 ## Instalación

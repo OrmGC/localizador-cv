@@ -6184,6 +6184,7 @@ function requireMunicipalityDisambiguation(candidates, name, municipalityFilter 
 }
 
 async function searchPathPkNtv(name, targetKm, municipalityFilter = '') {
+  const anchor = osmPathOfficialReferenceAnchor(name, municipalityFilter);
   const features = await fetchNtvNamedPlaces(name);
   const accepted = features.filter(feature => {
     const props = feature.properties || {};
@@ -6229,7 +6230,10 @@ async function searchPathPkNtv(name, targetKm, municipalityFilter = '') {
       if (length > 0) lengths.push(length);
       if (distanceMeters > length + 0.01) continue;
       const sourceLayer = group.sourceLayer;
+      const referenceProjection = anchor ? bestPathReferenceProjection(line, anchor) : null;
+      if (anchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
       const lineVariants = pathChainagePointsFromBothEnds(line, Math.min(distanceMeters, length));
+      if (anchor) lineVariants.push(...addReferenceChainageCandidates(line, anchor, distanceMeters));
       for (const variant of lineVariants) {
         const xy = variant.xy;
         if (!xy) continue;
@@ -6237,6 +6241,7 @@ async function searchPathPkNtv(name, targetKm, municipalityFilter = '') {
           xy, point: utm30ToLonLat(xy[0], xy[1]),
           method: `PK geométrico medido ${variant.direction.toLowerCase()}; el Nomenclàtor no publica un PK cero oficial`,
           chainageDirection: variant.direction,
+          referenceMunicipality: variant.referenceMunicipality || '',
           name: group.name, pk: targetKm, type: 'path', source: `ICV · Nomenclàtor Toponímic Valencià (ArcGIS REST · ${sourceLayer})`,
           layerName: sourceLayer, pathLength: length, segmentCount: group.features.length,
           note: 'El Nomenclàtor no define un origen ni un sentido oficial para el PK del camino. Se ofrecen las dos orientaciones de la misma geometría; selecciona el extremo que corresponda a tu referencia. La distancia es acumulada sobre la línea y no es un PK oficial.'
@@ -6250,7 +6255,7 @@ async function searchPathPkNtv(name, targetKm, municipalityFilter = '') {
     throw new Error(`El Nomenclátor reconoce «${name}» en una capa lineal, pero ninguna geometría alcanza el PK ${formatPk(targetKm)}. Longitud máxima recuperada: ${(longest / 1000).toFixed(2)} km.`);
   }
   const resolved = await mapWithConcurrency(unique, 2, async candidate => {
-    const municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
+    const municipality = await municipalityAtPoint(candidate.xy, municipalityFilter || candidate.referenceMunicipality || (anchor && anchor.municipalityName) || '').catch(() => null);
     const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
     const { xy: _xy, ...result } = candidate;
     return {
@@ -6707,21 +6712,92 @@ function osmNameMatchesRequested(actual, requestedName) {
 }
 
 function osmPathOfficialReferenceAnchor(name, municipalityFilter = '') {
-  // El plan municipal identifica expresamente «Camino El Raso» y aporta un
-  // punto UTM. Esta referencia se usa para contrastar candidatos después de
-  // buscar el topónimo, no para obligar a introducir Rojales antes de buscar.
+  // Referencia municipal PAM IF 2025 y puntos de control del Decreto 36/2010
+  // que sitúa expresamente sobre el Camino del Raso. La búsqueda se hace
+  // primero por nombre; estas referencias sirven para identificar la línea
+  // correcta y generar candidatos orientativos, nunca para dibujarla.
   const municipality = normalizeSearchName(String(municipalityFilter || '').split(/[,·(]/)[0]).trim();
   const normalizedName = normalizeNtvSearchName(name);
-  if ((!municipality || municipality === 'rojales')
+  // El tramo legal descrito pasa por Rojales y continúa después hacia Guardamar.
+  // Se conservan las mismas referencias en ambos municipios; para cualquier
+  // otro municipio homónimo se desactiva el anclaje local de Rojales.
+  if ((!municipality || municipality === 'rojales' || municipality.startsWith('rojales ')
+      || municipality === 'guardamar' || municipality.startsWith('guardamar '))
     && ['cami del raso', 'cami el raso'].includes(normalizedName)) {
+    const pamSource = 'Plan de Actuación Municipal frente al riesgo de incendios forestales de Rojales, revisión 2025';
+    const decreeSource = 'Decreto 36/2010, Plan Rector de Uso y Gestión del Parque Natural de las Lagunas de La Mata y Torrevieja';
+    // El Decreto 36/2010 publica UTM, pero el texto no identifica el datum.
+    // Se contemplan dos interpretaciones: coordenadas tal como aparecen
+    // publicadas (si ya eran ETRS89) y transformación ED50/UTM30 -> ETRS89/UTM30
+    // (si el levantamiento se hizo en el datum histórico). Son controles para
+    // reconocer líneas existentes, nunca vértices para fabricar una geometría.
+    const legalReferences = [
+      { raw: [701147, 4213408], etrs89FromEd50: [701035.155, 4213198.979], point: 'Punto 3 del trazado legal del Camino del Raso' },
+      { raw: [701463, 4213658], etrs89FromEd50: [701351.156, 4213448.976], point: 'Punto 4 del trazado legal del Camino del Raso' },
+      { raw: [701607, 4213727], etrs89FromEd50: [701495.156, 4213517.974], point: 'Punto 5 de enlace con el Camino del Raso' }
+    ];
+    const referencePoints = legalReferences.flatMap(item => [
+      {
+        xy: item.raw, maxDistanceMeters: 120,
+        label: `${item.point} (coordenada UTM publicada; datum no especificado)`,
+        source: decreeSource, referenceMunicipality: 'Rojales'
+      },
+      {
+        xy: item.etrs89FromEd50, maxDistanceMeters: 120,
+        label: `${item.point} (interpretación ED50→ETRS89/UTM30)`,
+        source: `${decreeSource}; transformación geodésica aproximada de ED50 a ETRS89`,
+        referenceMunicipality: 'Rojales'
+      }
+    ]);
     return {
       xy: [701967.57, 4214976.65],
-      maxDistanceMeters: 250,
+      maxDistanceMeters: 300,
       municipalityName: 'Rojales',
-      source: 'Plan de Actuación Municipal frente al riesgo de incendios forestales de Rojales, revisión 2025'
+      source: pamSource,
+      referencePoints
     };
   }
   return null;
+}
+
+function pathReferencePoints(anchor) {
+  if (!anchor || !Array.isArray(anchor.xy)) return [];
+  const references = [{
+    xy: anchor.xy,
+    maxDistanceMeters: Number(anchor.maxDistanceMeters) || 250,
+    label: 'Referencia municipal PAM IF 2025',
+    source: anchor.source || '',
+    municipalityName: anchor.municipalityName || ''
+  }, ...(Array.isArray(anchor.referencePoints) ? anchor.referencePoints : [])];
+  const unique = new Map();
+  for (const reference of references) {
+    if (!Array.isArray(reference.xy) || reference.xy.length < 2) continue;
+    const key = `${Number(reference.xy[0]).toFixed(2)},${Number(reference.xy[1]).toFixed(2)}`;
+    if (!unique.has(key)) unique.set(key, {
+      ...reference,
+      xy: [Number(reference.xy[0]), Number(reference.xy[1])],
+      maxDistanceMeters: Number(reference.maxDistanceMeters) || Number(anchor.maxDistanceMeters) || 250
+    });
+  }
+  return [...unique.values()];
+}
+
+function pathLineReferenceProjections(line, anchor) {
+  if (!Array.isArray(line) || line.length < 2 || !anchor) return [];
+  return pathReferencePoints(anchor).map(reference => {
+    const projection = projectOnLine(reference.xy, line);
+    if (!projection) return null;
+    return {
+      ...projection,
+      reference,
+      withinLimit: projection.distance <= reference.maxDistanceMeters
+    };
+  }).filter(Boolean).sort((a, b) => a.distance - b.distance);
+}
+
+function bestPathReferenceProjection(line, anchor) {
+  const projections = pathLineReferenceProjections(line, anchor);
+  return projections.find(item => item.withinLimit) || projections[0] || null;
 }
 
 function osmWayNearOfficialReference(way, anchor) {
@@ -6729,8 +6805,8 @@ function osmWayNearOfficialReference(way, anchor) {
   const coords = way.geometry.map(point => [Number(point.lon), Number(point.lat)])
     .filter(point => point.every(Number.isFinite)).map(point => lonLatToUtm30(point[0], point[1]));
   if (coords.length < 2) return false;
-  const projection = projectOnLine(anchor.xy, coords);
-  return Boolean(projection && projection.distance <= anchor.maxDistanceMeters);
+  const projection = bestPathReferenceProjection(coords, anchor);
+  return Boolean(projection && projection.withinLimit);
 }
 
 function osmNamedWayPathEligible(way, requestedName, allowDocumentedResidential = false) {
@@ -6805,12 +6881,12 @@ function buildOverpassNamedWayQueries(name, municipalityFilter = '', bounds = nu
   };
   const queries = [];
   if (officialAnchor && Array.isArray(officialAnchor.xy)) {
-    const center = utm30ToLonLat(officialAnchor.xy[0], officialAnchor.xy[1]);
-    const radiusMeters = 3600;
-    const deltaLat = radiusMeters / 111320;
-    const deltaLon = radiusMeters / (111320 * Math.cos(center[1] * Math.PI / 180));
-    const radiusClauses = fields.map(field => `way(around:${radiusMeters},${center[1].toFixed(6)},${center[0].toFixed(6)})[\"${field}\"~\"raso\",i];`).join('');
-    queries.push({ kind: 'documented-local-reference', query: `[out:json][timeout:16][maxsize:30000000];(${radiusClauses});out body geom;` });
+    const radiusMeters = 3000;
+    const radiusClauses = pathReferencePoints(officialAnchor).map(reference => {
+      const center = utm30ToLonLat(reference.xy[0], reference.xy[1]);
+      return fields.map(field => `way(around:${radiusMeters},${center[1].toFixed(6)},${center[0].toFixed(6)})[\"${field}\"~\"raso\",i];`).join('');
+    }).join('');
+    queries.push({ kind: 'documented-local-reference', query: `[out:json][timeout:20][maxsize:50000000];(${radiusClauses});out body geom;` });
   }
   // A full-CV query is only used for generic names. For the documented Raso
   // the official anchor and Nominatim provide the local lookup; a regional
@@ -6879,8 +6955,11 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
     const tags = way.tags || {};
     const actualName = [tags.name, tags['name:es'], tags['name:ca'], tags.alt_name, tags.official_name, tags.loc_name, tags.old_name]
       .filter(Boolean).find(candidate => osmNameMatchesRequested(candidate, name)) || name;
-    const key = normalizeNtvSearchName(actualName);
-    if (!groups.has(key)) groups.set(key, { name: actualName, ways: [], parts: [] });
+    // Camino El Raso puede aparecer como «El Raso», «Camino El Raso» o
+    // «Camino del Raso». Agrupar por la consulta normalizada evita separar
+    // fragmentos contiguos solo porque cambie la etiqueta de un tramo.
+    const key = normalizeNtvSearchName(name);
+    if (!groups.has(key)) groups.set(key, { name, ways: [], parts: [] });
     const group = groups.get(key);
     group.ways.push(way);
     const coords = way.geometry.map(point => [Number(point.lon), Number(point.lat)])
@@ -6894,8 +6973,12 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
     for (const line of lines) {
       const length = polylineLength(line);
       if (length + 0.01 < targetKm * 1000) continue;
+      const referenceProjection = officialAnchor ? bestPathReferenceProjection(line, officialAnchor) : null;
+      if (officialAnchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
       const anchorProjection = officialAnchor ? projectOnLine(officialAnchor.xy, line) : null;
-      for (const variant of pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length))) {
+      const chainageVariants = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
+      if (officialAnchor) chainageVariants.push(...addReferenceChainageCandidates(line, officialAnchor, targetKm * 1000));
+      for (const variant of chainageVariants) {
         if (!variant.xy) continue;
         provisional.push({
           xy: variant.xy,
@@ -6909,8 +6992,11 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
           pathLength: length,
           segmentCount: group.ways.length,
           chainageDirection: variant.direction,
-          officialAnchorDistance: anchorProjection ? anchorProjection.distance : null,
-          method: `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría OpenStreetMap; no es un PK oficial`,
+          officialAnchorDistance: referenceProjection ? referenceProjection.distance : (anchorProjection ? anchorProjection.distance : null),
+          referenceMunicipality: variant.referenceMunicipality || '',
+          method: variant.direction.includes('referencia documental')
+            ? `Distancia geométrica de ${formatPk(targetKm)} desde ${variant.referenceLabel || 'una referencia documental del Camino El Raso'}; no es un PK oficial`
+            : `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría OpenStreetMap; no es un PK oficial`,
           note: `Geometría complementaria de OpenStreetMap para el topónimo «${group.name}». ${anchorProjection && anchorProjection.distance <= officialAnchor.maxDistanceMeters ? `El trazado pasa a ${anchorProjection.distance.toFixed(1)} m de la referencia publicada por el ${officialAnchor.source}. ` : ''}El municipio se resuelve después de localizar el nombre. No procede de una capa oficial ICV; el camino no publica un origen kilométrico ni un sentido oficial, por lo que la distancia es orientativa.`
         });
       }
@@ -6920,7 +7006,8 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
   if (!unique.length) throw new Error(`OpenStreetMap ha encontrado coincidencias con «${name}», pero ninguna geometría conectada alcanza ${formatPk(targetKm)}.`);
   const resolved = await mapWithConcurrency(unique, 6, async candidate => {
     throwIfManualSearchAborted();
-    const municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
+    const anchor = osmPathOfficialReferenceAnchor(name, municipalityFilter);
+    const municipality = await municipalityAtPoint(candidate.xy, municipalityFilter || candidate.referenceMunicipality || (anchor && anchor.municipalityName) || '').catch(() => null);
     const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
     const { xy: _xy, ...result } = candidate;
     return {
@@ -6942,7 +7029,7 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
 async function searchPathPkNominatim(name, targetKm, municipalityFilter = '') {
   const anchor = osmPathOfficialReferenceAnchor(name, municipalityFilter);
   const aliases = osmPathNameAliases(name);
-  const primaryName = aliases[0] || String(name || '').trim();
+  const primaryName = anchor ? 'El Raso' : (aliases[0] || String(name || '').trim());
   const params = new URLSearchParams({
     q: primaryName,
     format: 'jsonv2',
@@ -6979,7 +7066,7 @@ async function searchPathPkNominatim(name, targetKm, municipalityFilter = '') {
     const address = item.address || {};
     const municipalityName = String(address.municipality || address.city || address.town || address.village || address.locality || '').trim();
     const province = String(address.province || address.state || '').trim();
-    const key = `${normalizeNtvSearchName(actualName)}|${normalizeSearchName(municipalityName)}`;
+    const key = normalizeNtvSearchName(name);
     if (!groups.has(key)) groups.set(key, {
       name: actualName, parts: [], itemIds: [], municipalityName, province, item
     });
@@ -6992,10 +7079,10 @@ async function searchPathPkNominatim(name, targetKm, municipalityFilter = '') {
       if (coords.length < 2) continue;
       const utm = coords.map(point => lonLatToUtm30(point[0], point[1]));
       if (anchor) {
-        const projection = projectOnLine(anchor.xy, utm);
-        // The published plan coordinate is a reference in the same corridor,
-        // not an exact road centreline coordinate. Avoid unrelated homonyms.
-        if (!projection || projection.distance > 1800) continue;
+        const projection = bestPathReferenceProjection(utm, anchor);
+        // The legal route coordinates are supplementary controls for the same
+        // named path; use the nearest control point, not just the PAM point.
+        if (!projection || projection.distance > 2200) continue;
       }
       group.parts.push(utm);
     }
@@ -7006,7 +7093,11 @@ async function searchPathPkNominatim(name, targetKm, municipalityFilter = '') {
     for (const line of lines) {
       const length = polylineLength(line);
       if (length + 0.01 < targetKm * 1000) continue;
-      for (const variant of pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length))) {
+      const referenceProjection = anchor ? bestPathReferenceProjection(line, anchor) : null;
+      if (anchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
+      const chainageVariants = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
+      if (anchor) chainageVariants.push(...addReferenceChainageCandidates(line, anchor, targetKm * 1000));
+      for (const variant of chainageVariants) {
         if (!variant.xy) continue;
         provisional.push({
           xy: variant.xy,
@@ -7018,7 +7109,11 @@ async function searchPathPkNominatim(name, targetKm, municipalityFilter = '') {
           pathLength: length,
           segmentCount: group.parts.length,
           chainageDirection: variant.direction,
-          method: `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría Nominatim/OpenStreetMap; no es un PK oficial`,
+          referenceMunicipality: variant.referenceMunicipality || '',
+          officialAnchorDistance: referenceProjection ? referenceProjection.distance : null,
+          method: variant.direction.includes('referencia documental')
+            ? `Distancia geométrica de ${formatPk(targetKm)} desde ${variant.referenceLabel || 'una referencia documental del Camino El Raso'}; no es un PK oficial`
+            : `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría Nominatim/OpenStreetMap; no es un PK oficial`,
           nominatimMunicipality: group.municipalityName,
           nominatimProvince: group.province,
           note: `Geometría lineal obtenida de OpenStreetMap mediante Nominatim. © OpenStreetMap contributors. El camino no publica un origen kilométrico ni un sentido oficial; la distancia acumulada desde el extremo indicado es orientativa.`
@@ -7029,9 +7124,9 @@ async function searchPathPkNominatim(name, targetKm, municipalityFilter = '') {
   const unique = uniqueByCoordinates(provisional, 2);
   if (!unique.length) throw new Error(`Nominatim no ha devuelto una geometría lineal exacta para «${name}» con longitud suficiente para ${formatPk(targetKm)}.`);
   const resolved = await mapWithConcurrency(unique, 6, async candidate => {
-    let municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
+    let municipality = await municipalityAtPoint(candidate.xy, municipalityFilter || candidate.referenceMunicipality || (anchor && anchor.municipalityName) || '').catch(() => null);
     let municipalitySource = 'ICV';
-    if (!municipality && candidate.nominatimMunicipality) {
+    if (!municipality && !anchor && candidate.nominatimMunicipality) {
       municipality = { name: candidate.nominatimMunicipality, province: candidate.nominatimProvince, source: 'Nominatim/OSM' };
       municipalitySource = 'Nominatim/OSM';
     }
@@ -7050,7 +7145,8 @@ async function searchPathPkNominatim(name, targetKm, municipalityFilter = '') {
 }
 
 async function searchPathPkCartoCiudad(name, targetKm, municipalityFilter = '') {
-  const queryNames = [...new Set([String(name || '').trim(), ...osmPathNameAliases(name)].filter(Boolean))].slice(0, 3);
+  const anchorForQueries = osmPathOfficialReferenceAnchor(name, municipalityFilter);
+  const queryNames = [...new Set([...(anchorForQueries ? ['El Raso', 'Camino El Raso', 'Camino del Raso', 'Camí del Raso'] : []), String(name || '').trim(), ...osmPathNameAliases(name)].filter(Boolean))].slice(0, anchorForQueries ? 5 : 3);
   const candidateLists = await Promise.all(queryNames.map(async query => {
     try { return await fetchCartoCiudadCandidates(query, 33); }
     catch (_) { return []; }
@@ -7078,7 +7174,7 @@ async function searchPathPkCartoCiudad(name, targetKm, municipalityFilter = '') 
   for (const item of fetchedGroups) {
     const candidateName = cartoCiudadCandidateName(item.candidate) || name;
     const candidateMunicipality = cartoCiudadMunicipality(item.candidate);
-    const key = `${normalizeNtvSearchName(candidateName)}|${normalizeSearchName(candidateMunicipality && candidateMunicipality.name || '')}`;
+    const key = normalizeNtvSearchName(name);
     if (!pathGroups.has(key)) pathGroups.set(key, { candidate: item.candidate, candidateName, candidateMunicipality, parts: [] });
     pathGroups.get(key).parts.push(...item.parts);
   }
@@ -7091,8 +7187,12 @@ async function searchPathPkCartoCiudad(name, targetKm, municipalityFilter = '') 
     for (const line of lines) {
       const length = polylineLength(line);
       if (length + 0.01 < targetKm * 1000) continue;
+      const referenceProjection = anchor ? bestPathReferenceProjection(line, anchor) : null;
+      if (anchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
       const anchorProjection = anchor ? projectOnLine(anchor.xy, line) : null;
-      for (const variant of pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length))) {
+      const chainageVariants = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
+      if (anchor) chainageVariants.push(...addReferenceChainageCandidates(line, anchor, targetKm * 1000));
+      for (const variant of chainageVariants) {
         if (!variant.xy) continue;
         provisional.push({
           xy: variant.xy,
@@ -7103,8 +7203,11 @@ async function searchPathPkCartoCiudad(name, targetKm, municipalityFilter = '') 
           pathLength: length, chainageDirection: variant.direction,
           cartoCandidateId: group.candidate.id || '',
           cartoCandidateMunicipality: candidateMunicipality,
-          officialAnchorDistance: anchorProjection ? anchorProjection.distance : null,
-          method: `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría lineal CartoCiudad; no es un PK oficial`,
+          officialAnchorDistance: referenceProjection ? referenceProjection.distance : (anchorProjection ? anchorProjection.distance : null),
+          referenceMunicipality: variant.referenceMunicipality || '',
+          method: variant.direction.includes('referencia documental')
+            ? `Distancia geométrica de ${formatPk(targetKm)} desde ${variant.referenceLabel || 'una referencia documental del Camino El Raso'}; no es un PK oficial`
+            : `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría lineal CartoCiudad; no es un PK oficial`,
           note: `Geometría lineal de CartoCiudad/IGN-CNIG para «${candidateName}». El origen kilométrico no está definido oficialmente; la distancia acumulada es orientativa.`
         });
       }
@@ -7114,13 +7217,13 @@ async function searchPathPkCartoCiudad(name, targetKm, municipalityFilter = '') 
   if (!unique.length) throw new Error(`CartoCiudad localizó «${name}», pero no devolvió una geometría lineal con longitud suficiente para ${formatPk(targetKm)}.`);
   const resolved = await mapWithConcurrency(unique, 6, async candidate => {
     throwIfManualSearchAborted();
-    let municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
+    let municipality = await municipalityAtPoint(candidate.xy, municipalityFilter || candidate.referenceMunicipality || (anchor && anchor.municipalityName) || '').catch(() => null);
     let municipalitySource = 'ICV';
     if (!municipality && candidate.officialAnchorDistance !== null && candidate.officialAnchorDistance <= (anchor ? anchor.maxDistanceMeters : 0)) {
       municipality = { name: anchor.municipalityName, province: 'Alicante', source: anchor.source };
       municipalitySource = anchor.source;
     }
-    if (!municipality && candidate.cartoCandidateMunicipality) {
+    if (!municipality && !anchor && candidate.cartoCandidateMunicipality) {
       municipality = candidate.cartoCandidateMunicipality;
       municipalitySource = 'CartoCiudad IGN-CNIG';
     }
@@ -7255,23 +7358,37 @@ async function queryIgnCaminosLayer(name, officialAnchor, exactNameOnly = true) 
 }
 
 function addReferenceChainageCandidates(line, anchor, distanceMeters) {
-  const projection = anchor ? projectOnLine(anchor.xy, line) : null;
-  if (!projection || projection.distance > anchor.maxDistanceMeters) return [];
+  if (!anchor) return [];
   const total = polylineLength(line);
+  if (!total || !Number.isFinite(distanceMeters) || distanceMeters < 0) return [];
   const output = [];
   const distanceLabel = `${Math.round(distanceMeters).toLocaleString('es-ES')} m`;
-  const forward = pointAlongLine(line, projection.along + distanceMeters);
-  if (forward) output.push({
-    xy: forward,
-    direction: `${distanceLabel} desde la referencia documental hacia el segundo extremo`
-  });
-  const reverseDistance = (total - projection.along) + distanceMeters;
-  const backward = pointAlongLine(line.slice().reverse(), reverseDistance);
-  if (backward) output.push({
-    xy: backward,
-    direction: `${distanceLabel} desde la referencia documental hacia el primer extremo`
-  });
-  return output;
+  for (const match of pathLineReferenceProjections(line, anchor).filter(item => item.withinLimit)) {
+    const reference = match.reference;
+    const referenceLabel = reference.label || 'referencia documental';
+    const forward = pointAlongLine(line, match.along + distanceMeters);
+    if (forward) output.push({
+      xy: forward,
+      direction: `${distanceLabel} desde la referencia documental hacia el segundo extremo`,
+      referenceLabel,
+      referenceSource: reference.source || anchor.source || '',
+      referenceMunicipality: reference.municipalityName || ''
+    });
+    const reverseDistance = (total - match.along) + distanceMeters;
+    const backward = pointAlongLine(line.slice().reverse(), reverseDistance);
+    if (backward) output.push({
+      xy: backward,
+      direction: `${distanceLabel} desde la referencia documental hacia el primer extremo`,
+      referenceLabel,
+      referenceSource: reference.source || anchor.source || '',
+      referenceMunicipality: reference.municipalityName || ''
+    });
+  }
+  const unique = [];
+  for (const candidate of output) {
+    if (!unique.some(old => distance(old.xy, candidate.xy) <= 2)) unique.push(candidate);
+  }
+  return unique;
 }
 
 function pathCandidateMunicipalityRank(candidate) {
@@ -7302,7 +7419,16 @@ async function searchPathPkIgnTransport(name, targetKm, municipalityFilter = '')
     const props = feature.properties || {};
     const classValue = normalizeSearchName(getProperty(props, ['Clase', 'class']) || 'Camino');
     if (classValue && classValue !== 'camino') return false;
-    return pathFeatureMatchesRequestedName(props, name, anchor);
+    if (!pathFeatureMatchesRequestedName(props, name, anchor)) return false;
+    if (anchor) {
+      const hasDocumentedControl = geometryLineParts(feature.geometry).some(part => {
+        const line = part.map(coord => transportPathCoordinateToUtm30(coord)).filter(Boolean);
+        const projection = line.length >= 2 ? bestPathReferenceProjection(line, anchor) : null;
+        return Boolean(projection && projection.withinLimit);
+      });
+      if (!hasDocumentedControl) return false;
+    }
+    return true;
   });
 
   // If the national feature is not named in its attributes, a second local
@@ -7314,18 +7440,22 @@ async function searchPathPkIgnTransport(name, targetKm, municipalityFilter = '')
     const nearby = await queryIgnCaminosLayer(name, anchor, false);
     const ranked = nearby.map(feature => {
       const parts = geometryLineParts(feature.geometry);
-      let best = Infinity;
-      for (const part of parts) {
+      const projections = parts.map(part => {
         const line = part.map(coord => transportPathCoordinateToUtm30(coord)).filter(Boolean);
-        if (line.length < 2) continue;
-        const projection = projectOnLine(anchor.xy, line);
-        if (projection && projection.distance < best) best = projection.distance;
-      }
-      return { feature, distance: best };
-    }).filter(item => Number.isFinite(item.distance) && item.distance <= (anchor ? anchor.maxDistanceMeters : 120))
+        return line.length >= 2 ? bestPathReferenceProjection(line, anchor) : null;
+      }).filter(Boolean);
+      const best = projections.filter(item => item.withinLimit).sort((a, b) => a.distance - b.distance)[0] || null;
+      return { feature, referenceProjection: best, distance: best ? best.distance : Infinity };
+    }).filter(item => Number.isFinite(item.distance))
       .sort((a, b) => a.distance - b.distance);
     if (ranked.length) {
-      features = [ranked[0].feature];
+      const nearestDistance = ranked[0].distance;
+      const nearestVialId = String(getProperty(ranked[0].feature.properties || ranked[0].feature.attributes || {}, ['Vial_id']) || '').trim();
+      features = ranked.filter(item => {
+        const properties = item.feature.properties || item.feature.attributes || {};
+        const vialId = String(getProperty(properties, ['Vial_id']) || '').trim();
+        return (nearestVialId && vialId === nearestVialId) || item.distance <= nearestDistance + 25;
+      }).map(item => item.feature);
       spatialReferenceFallback = true;
     }
   }
@@ -7337,9 +7467,14 @@ async function searchPathPkIgnTransport(name, targetKm, municipalityFilter = '')
     const names = pathFeatureNamesFromProperties(props);
     const actualName = names.find(candidate => osmNameMatchesRequested(candidate, name)) || name;
     const vialId = String(getProperty(props, ['Vial_id', 'id_tramo', 'OBJECTID']) || feature.id || '').trim();
-    const groupKey = `${vialId}|${normalizeSearchName(actualName)}`;
-    if (!groups.has(groupKey)) groups.set(groupKey, { vialId, name: actualName, features: [], parts: [] });
+    // Un mismo camino puede estar fragmentado por tramos con distintos Vial_id
+    // o etiquetas alternativas. Se agrupa por el topónimo solicitado y solo
+    // se unen líneas que realmente conectan; los componentes aislados siguen
+    // separados y deben pasar el contraste con los puntos documentales.
+    const groupKey = normalizeNtvSearchName(name);
+    if (!groups.has(groupKey)) groups.set(groupKey, { vialIds: new Set(), name: actualName, features: [], parts: [] });
     const group = groups.get(groupKey);
+    if (vialId) group.vialIds.add(vialId);
     group.features.push(feature);
     group.parts.push(...geometryLineParts(feature.geometry).map(part => part.map(coord => transportPathCoordinateToUtm30(coord)).filter(Boolean)).filter(part => part.length >= 2));
   }
@@ -7350,12 +7485,13 @@ async function searchPathPkIgnTransport(name, targetKm, municipalityFilter = '')
     for (const line of lines) {
       const length = polylineLength(line);
       if (length + 0.01 < targetKm * 1000) continue;
+      const referenceProjection = anchor ? bestPathReferenceProjection(line, anchor) : null;
+      if (anchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
       const anchorProjection = anchor ? projectOnLine(anchor.xy, line) : null;
-      if (anchor && (!anchorProjection || anchorProjection.distance > anchor.maxDistanceMeters)) continue;
       const candidates = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
-      // A municipal plan gives a documented point on this named road, but it
-      // does not define PK 0. Therefore also show two explicit orientation
-      // choices measured from that reference point when it lies on the IGN line.
+      // PAM IF 2025 y Decreto 36/2010 fijan varias referencias a lo largo del
+      // camino. Probar cada una permite obtener candidatos en Rojales aunque
+      // el fragmento más próximo al punto PAM se publique en otro municipio.
       if (anchor) candidates.push(...addReferenceChainageCandidates(line, anchor, targetKm * 1000));
       for (const variant of candidates) {
         if (!variant.xy) continue;
@@ -7370,15 +7506,16 @@ async function searchPathPkIgnTransport(name, targetKm, municipalityFilter = '')
             ? 'IGN-CNIG · Caminos y sendas · geometría contrastada con referencia municipal'
             : 'IGN-CNIG · Red de Transportes · Caminos y sendas',
           layerName: 'RT/igr_rt_viario/MapServer/7 · Caminos y sendas',
-          vialId: group.vialId,
+          vialId: [...group.vialIds].join(', '),
           pathLength: length,
           segmentCount: group.features.length,
           chainageDirection: variant.direction,
-          officialAnchorDistance: anchorProjection ? anchorProjection.distance : null,
+          officialAnchorDistance: referenceProjection ? referenceProjection.distance : (anchorProjection ? anchorProjection.distance : null),
+          referenceMunicipality: variant.referenceMunicipality || '',
           method: variant.direction.includes('referencia documental')
             ? `Distancia geométrica de ${formatPk(targetKm)} desde el punto de referencia publicado por el Ayuntamiento de Rojales; no es un PK oficial`
             : `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría lineal IGN-CNIG; no es un PK oficial`,
-          note: `${spatialReferenceFallback ? 'La geometría IGN-CNIG se ha identificado por su proximidad a la referencia municipal, aunque el nombre del atributo no coincide. ' : `Nombre de la vía en IGN: ${group.name}. `}${anchorProjection ? `El trazado pasa a ${anchorProjection.distance.toFixed(1)} m de la coordenada publicada para el Camino El Raso en el Plan Municipal de Rojales. ` : ''}La capa IGN Caminos y sendas proporciona geometría lineal independiente. No publica origen ni sentido kilométrico oficial; las distancias desde cada extremo o desde la referencia municipal son orientativas.`,
+          note: `${spatialReferenceFallback ? 'La geometría IGN-CNIG se ha identificado por su proximidad a referencias documentales del Camino El Raso, aunque el nombre del atributo no coincide. ' : `Nombre de la vía en IGN: ${group.name}. `}${referenceProjection ? `El trazado pasa a ${referenceProjection.distance.toFixed(1)} m de «${referenceProjection.reference.label || 'una referencia documental'}» (${referenceProjection.reference.source || anchor.source}). ` : ''}${anchorProjection ? `Distancia a la referencia PAM IF 2025: ${anchorProjection.distance.toFixed(1)} m. ` : ''}La capa IGN Caminos y sendas proporciona geometría lineal independiente. No publica origen ni sentido kilométrico oficial; las distancias desde cada extremo o desde las referencias documentales son orientativas.`,
           municipalityReference: anchor ? anchor.source : ''
         });
       }
@@ -7389,7 +7526,7 @@ async function searchPathPkIgnTransport(name, targetKm, municipalityFilter = '')
 
   const resolved = await mapWithConcurrency(unique, 6, async candidate => {
     throwIfManualSearchAborted();
-    let municipality = await municipalityAtPoint(candidate.xy, anchor && anchor.municipalityName || '').catch(() => null);
+    let municipality = await municipalityAtPoint(candidate.xy, municipalityFilter || candidate.referenceMunicipality || (anchor && anchor.municipalityName) || '').catch(() => null);
     const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
     const { xy: _xy, ...result } = candidate;
     return {

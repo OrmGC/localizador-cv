@@ -1261,3 +1261,78 @@ const parsedIgn = parseIgnFeature({
 if (!parsedIgn || parsedIgn.geometry.type!=='LineString' || Math.hypot(parsedIgn.geometry.coordinates[0][0]-701967.57,parsedIgn.geometry.coordinates[0][1]-4214976.65)>2) throw new Error('V56 must transform ArcGIS 3D Web Mercator path geometries into UTM correctly');
 if (parsedIgn.properties.Vial_Nombre!=='El Raso') throw new Error('V56 must preserve IGN path attributes for toponym matching');
 console.log(JSON.stringify({v56ArcgisFeatureGeometryConverted:true,v56IgnPathNamePreserved:true}));
+
+// V57: Camino El Raso is checked against the municipal PAM reference and
+// three legally described points on the path (Decreto 36/2010). Every source
+// must use all references for matching and for the 500 m chainage candidates.
+const v57Source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+for (const token of [
+  'function pathReferencePoints(anchor)',
+  'function pathLineReferenceProjections(line, anchor)',
+  'function bestPathReferenceProjection(line, anchor)',
+  'Punto 3 del trazado legal del Camino del Raso',
+  'Punto 4 del trazado legal del Camino del Raso',
+  'Punto 5 de enlace con el Camino del Raso',
+  'Decreto 36/2010',
+  'interpretación ED50→ETRS89/UTM30',
+  '701035.155, 4213198.979',
+  'referenceProjection.withinLimit',
+  'referenceMunicipality: variant.referenceMunicipality',
+  'const groupKey = normalizeNtvSearchName(name)'
+]) {
+  if (!v57Source.includes(token)) throw new Error(`V57 missing expected multi-reference path fix: ${token}`);
+}
+if (!v57Source.includes('pathReferencePoints(officialAnchor).map(reference =>')) throw new Error('V57 Overpass search must cover all documented Camino El Raso references');
+if (!v57Source.includes('pathReferencePoints(anchor)')) throw new Error('V57 must expose the full documented reference chain');
+
+const v57NormStart = v57Source.indexOf('function normalizeNtvSearchName(value) {');
+const v57NormEnd = v57Source.indexOf('\nconst NTV_GENERIC_TOKENS', v57NormStart);
+const v57AnchorStart = v57Source.indexOf('function osmPathOfficialReferenceAnchor(name, municipalityFilter = \'\') {');
+const v57AnchorEnd = v57Source.indexOf('\nfunction osmWayNearOfficialReference', v57AnchorStart);
+const v57ChainageStart = v57Source.indexOf('function addReferenceChainageCandidates(line, anchor, distanceMeters) {');
+const v57ChainageEnd = v57Source.indexOf('\nfunction pathCandidateMunicipalityRank', v57ChainageStart);
+if ([v57NormStart,v57NormEnd,v57AnchorStart,v57AnchorEnd,v57ChainageStart,v57ChainageEnd].some(i => i < 0)) throw new Error('V57 reference helper functions could not be located for unit tests');
+function normalizeLayerTextV57(value) { return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim(); }
+function normalizeSearchNameV57(value) { return normalizeLayerTextV57(value).replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' '); }
+function polylineLengthV57(coords) { return coords.slice(1).reduce((sum, point, index) => sum + distance(coords[index], point), 0); }
+const v57Ctx = {
+  normalizeSearchName: normalizeSearchNameV57,
+  projectOnLine,
+  distance,
+  polylineLength: polylineLengthV57,
+  pointAlongLine
+};
+vm.runInNewContext(
+  `${v57Source.slice(v57NormStart,v57NormEnd)}\n${v57Source.slice(v57AnchorStart,v57AnchorEnd)}\n${v57Source.slice(v57ChainageStart,v57ChainageEnd)}\nresult={osmPathOfficialReferenceAnchor,pathReferencePoints,pathLineReferenceProjections,bestPathReferenceProjection,addReferenceChainageCandidates};`,
+  v57Ctx
+);
+const v57Helpers = v57Ctx.result;
+const v57Anchor = v57Helpers.osmPathOfficialReferenceAnchor('Camino El Raso');
+if (!v57Anchor || v57Anchor.municipalityName !== 'Rojales') throw new Error('V57 must preserve the municipal Rojales reference for Camino El Raso');
+const v57Refs = v57Helpers.pathReferencePoints(v57Anchor);
+if (v57Refs.length !== 7) throw new Error(`V57 should expose the PAM reference plus six coordinate interpretations of the three legal control points, got ${v57Refs.length}`);
+const v57GuardamarAnchor = v57Helpers.osmPathOfficialReferenceAnchor('Camino El Raso', 'Guardamar del Segura');
+const v57OtherMunicipalityAnchor = v57Helpers.osmPathOfficialReferenceAnchor('Camino El Raso', 'Torrevieja');
+if (!v57GuardamarAnchor || v57OtherMunicipalityAnchor) throw new Error('V57 should retain the Raso reference for its documented continuation in Guardamar, but not force it on other homonymous municipalities');
+if (!v57Refs.some(item => /ED50→ETRS89/.test(item.label)) || !v57Refs.slice(1).every(item => /Rojales/.test(item.referenceMunicipality || ''))) throw new Error('V57 must include ED50/ETRS89 alternatives and mark the legal Rojales controls');
+if (!v57Source.includes("const primaryName = anchor ? 'El Raso'")) throw new Error('V57 Nominatim search must prioritize the documented short name El Raso');
+// Synthetic connected line through the documented control points and PAM point.
+// This tests matching and chainage behaviour only; it is not represented as a
+// real road geometry or as live verification of the IGN service.
+const v57SyntheticLine = [
+  [701147,4213408], [701463,4213658], [701607,4213727],
+  [701967.57,4214976.65], [702600,4215200]
+];
+const v57Best = v57Helpers.bestPathReferenceProjection(v57SyntheticLine, v57Anchor);
+if (!v57Best || !v57Best.withinLimit || v57Best.distance > 0.01) throw new Error('V57 must match the path through a legally documented point even when the primary PAM anchor is not the nearest control');
+const v57SyntheticEd50TransformedLine = [
+  [701035.155,4213198.979], [701351.156,4213448.976],
+  [701495.156,4213517.974], [701967.57,4214976.65], [702600,4215200]
+];
+const v57BestEd50 = v57Helpers.bestPathReferenceProjection(v57SyntheticEd50TransformedLine, v57Anchor);
+if (!v57BestEd50 || !v57BestEd50.withinLimit || v57BestEd50.distance > 0.01) throw new Error('V57 must also match the ED50-transformed interpretation of the legal control points');
+if (!v57Source.includes('municipalityFilter || candidate.referenceMunicipality')) throw new Error('V57 must prioritize an explicitly selected municipality when resolving its point candidates');
+const v57Chainage = v57Helpers.addReferenceChainageCandidates(v57SyntheticLine, v57Anchor, 500);
+if (v57Chainage.length < 2) throw new Error(`V57 must derive 500 m candidates from all matching reference points, got ${v57Chainage.length}`);
+if (!v57Chainage.some(item => /Punto 3|Punto 4|Punto 5/.test(item.referenceLabel))) throw new Error('V57 chainage must retain legal-decree reference provenance');
+console.log(JSON.stringify({v57RojalesAnchor:true,v57ReferencePoints:v57Refs.length,v57LegalControlProjectionMeters:v57Best.distance,v57DocumentedChainageCandidates:v57Chainage.length,v57AliasSegmentGrouping:true}));
