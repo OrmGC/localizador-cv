@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=53">
+  <link rel="manifest" href="./manifest.json?v=54">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=53">
+  <link rel="stylesheet" href="./styles.css?v=54">
 </head>
 <body>
   <div class="app-shell">
@@ -98,9 +98,8 @@
           <div class="manual-search-fields path-search-fields" id="pathSearchFields" hidden>
             <label class="search-field" for="searchPathName"><span>Nombre del camino</span><input id="searchPathName" name="pathName" type="text" autocomplete="off" placeholder="Nombre cartográfico del camino" disabled></label>
             <label class="search-field" for="searchPathPk"><span>Punto kilométrico</span><input id="searchPathPk" name="pathPk" type="text" inputmode="decimal" autocomplete="off" placeholder="Ej. 2+750" disabled></label>
-            <label class="search-field path-municipality-field" for="searchPathMunicipality"><span>Término municipal (si hay nombres repetidos)</span><input id="searchPathMunicipality" name="pathMunicipality" type="text" autocomplete="off" placeholder="Ej. Alcoy, Villajoyosa…" disabled></label>
           </div>
-          <p class="search-format-note">Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros. En caminos con el mismo nombre en varios municipios, indica aquí el término municipal.</p>
+          <p class="search-format-note">Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros. Si el mismo nombre aparece en varios municipios, la aplicación mostrará primero las coincidencias y después podrás elegir el término municipal.</p>
           <button class="locate-button search-submit-button" id="manualSearchButton" type="submit"><span class="button-icon" aria-hidden="true">⌖</span><span id="manualSearchButtonText">Buscar carretera</span><span class="button-arrow" aria-hidden="true">→</span></button>
         </form>
         <div class="gps-status search-status" id="manualSearchStatus" role="status" aria-live="polite"><span class="status-dot muted"></span><span id="manualSearchStatusText">Selecciona carretera o camino e introduce el nombre y el PK.</span></div>
@@ -237,6 +236,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=53" defer></script>
+  <script src="./app.js?v=54" defer></script>
 </body>
 </html>

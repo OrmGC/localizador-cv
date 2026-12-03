@@ -46,6 +46,7 @@ const state = {
   searchCandidates: [],
   searchBusy: false,
   searchRequestId: 0,
+  searchAbortController: null,
   municipalityCache: new Map()
 };
 
@@ -1004,23 +1005,41 @@ async function fetchWfs(typeName, bbox, maxFeatures = CONFIG.maxFeatures) {
   throw new Error(`No se pudo consultar ${typeName}. ${errors.join(' | ')}`);
 }
 
+function linkManualSearchAbort(controller) {
+  const external = state.searchAbortController && state.searchAbortController.signal;
+  if (!external) return () => {};
+  if (external.aborted) { controller.abort(); return () => {}; }
+  const abort = () => controller.abort();
+  external.addEventListener('abort', abort, { once: true });
+  return () => external.removeEventListener('abort', abort);
+}
+
+function throwIfManualSearchAborted() {
+  if (state.searchAbortController && state.searchAbortController.signal.aborted) {
+    throw new Error('La búsqueda se ha detenido al alcanzar su límite de tiempo. Puedes volver a intentarlo.');
+  }
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 12000, label = 'Consulta externa') {
   const controller = new AbortController();
+  const unlink = linkManualSearchAbort(controller);
   const timeoutId = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (error) {
     if (controller.signal.aborted || (error && error.name === 'AbortError')) {
-      throw new Error(`${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
+      const manualAbort = state.searchAbortController && state.searchAbortController.signal.aborted;
+      throw new Error(manualAbort ? 'La búsqueda se ha detenido al alcanzar su límite de tiempo.' : `${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
     }
     throw error;
   } finally {
-    clearTimeout(timeoutId);
+    clearTimeout(timeoutId); unlink();
   }
 }
 
 async function fetchTextWithTimeout(url, options = {}, timeoutMs = 12000, label = 'Consulta externa') {
   const controller = new AbortController();
+  const unlink = linkManualSearchAbort(controller);
   const timeoutId = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
   try {
     const response = await fetch(url, { ...options, signal: controller.signal });
@@ -1028,16 +1047,18 @@ async function fetchTextWithTimeout(url, options = {}, timeoutMs = 12000, label 
     return { response, body };
   } catch (error) {
     if (controller.signal.aborted || (error && error.name === 'AbortError')) {
-      throw new Error(`${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
+      const manualAbort = state.searchAbortController && state.searchAbortController.signal.aborted;
+      throw new Error(manualAbort ? 'La búsqueda se ha detenido al alcanzar su límite de tiempo.' : `${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
     }
     throw error;
   } finally {
-    clearTimeout(timeoutId);
+    clearTimeout(timeoutId); unlink();
   }
 }
 
 async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 12000, label = 'Consulta externa') {
   const controller = new AbortController();
+  const unlink = linkManualSearchAbort(controller);
   const timeoutId = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
   try {
     const response = await fetch(url, { ...options, signal: controller.signal });
@@ -1045,11 +1066,12 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 12000, label 
     return { response, data };
   } catch (error) {
     if (controller.signal.aborted || (error && error.name === 'AbortError')) {
-      throw new Error(`${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
+      const manualAbort = state.searchAbortController && state.searchAbortController.signal.aborted;
+      throw new Error(manualAbort ? 'La búsqueda se ha detenido al alcanzar su límite de tiempo.' : `${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
     }
     throw error;
   } finally {
-    clearTimeout(timeoutId);
+    clearTimeout(timeoutId); unlink();
   }
 }
 
@@ -4683,6 +4705,33 @@ function bboxAroundPointFeatures(features, paddingMeters = 1800) {
   };
 }
 
+function featureDistanceToAnyPoint(feature, points) {
+  const parts = geometryLineParts(feature && feature.geometry)
+    .map(part => (part || []).map(featureXY).filter(Boolean))
+    .filter(part => part.length >= 2);
+  if (!parts.length) return Infinity;
+  let best = Infinity;
+  for (const point of points || []) {
+    if (!Array.isArray(point) || point.length < 2) continue;
+    for (const part of parts) {
+      const projection = projectOnLine(point, part);
+      if (projection && projection.distance < best) best = projection.distance;
+    }
+  }
+  return best;
+}
+
+function keepFeaturesNearPkMarkers(features, markers, maximumDistanceMeters) {
+  const points = (markers || []).map(marker => marker.xy || pointFromFeature(marker.feature)).filter(Boolean);
+  const accepted = [], rejected = [];
+  for (const feature of features || []) {
+    const nearest = featureDistanceToAnyPoint(feature, points);
+    if (nearest <= maximumDistanceMeters) accepted.push(feature);
+    else rejected.push({ feature, nearestDistance: nearest });
+  }
+  return { accepted, rejected };
+}
+
 function roadFeatureMatchesRoute(feature, requested, routeGroup, routeIds) {
   const props = feature && feature.properties || {};
   const id = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
@@ -4754,8 +4803,18 @@ async function searchRoadPk(name, pkText) {
       }
 
       const routeIds = new Set(bracketMarkers.map(marker => marker.id).filter(Boolean));
+      const expectedMeters = exact.length ? 0 : (upper.km - lower.km) * 1000;
+      // The ICV model says PK points and road axes are both EPSG:25830. A
+      // global id_vial response must therefore also be spatially compatible
+      // with the two official markers. Do not mix same-ID geometry from an
+      // unrelated/displaced component several kilometres away.
+      const localCorridorRadius = Math.max(1800, Math.min(3500, expectedMeters * 2.25 + 250));
       let lineFeatures = [];
-      // Recuperación por cada identificador de los hitos extremos.
+      let idLinesReturned = 0;
+      let distantIdLinesDiscarded = 0;
+      let nearestDiscardedGeometryMeters = Infinity;
+      // Recuperación por id_vial, pero reteniendo únicamente los tramos que
+      // están en el entorno geométrico de los hitos 12+000 / 13+000.
       for (const vialId of routeIds) {
         const seeds = bracketMarkers.filter(marker => marker.id === vialId).map(marker => marker.feature);
         try {
@@ -4763,31 +4822,44 @@ async function searchRoadPk(name, pkText) {
             'CatalogoViarioCV.RedCarreteras', vialId, 10000, seeds,
             { verifySpatial: true, paddingMeters: 1800 }
           );
-          lineFeatures.push(...recovered.filter(feature => geometryLineParts(feature.geometry).length));
+          const lineOnly = recovered.filter(feature => geometryLineParts(feature.geometry).length);
+          idLinesReturned += lineOnly.length;
+          const local = keepFeaturesNearPkMarkers(lineOnly, bracketMarkers, localCorridorRadius);
+          lineFeatures.push(...local.accepted);
+          distantIdLinesDiscarded += local.rejected.length;
+          for (const item of local.rejected) nearestDiscardedGeometryMeters = Math.min(nearestDiscardedGeometryMeters, item.nearestDistance);
         } catch (lineError) {
           errors.push(`${routeGroup.name}: no se pudo recuperar el eje por id_vial ${vialId} (${lineError.message}).`);
         }
       }
 
-      // Recuperación espacial del corredor completo: puede haber varios
-      // tramos con otros id_vial entre los dos hitos. Se prueban ventanas
-      // crecientes, pero nunca se usan calles ni caminos como sustituto.
+      // Recuperación espacial local. El filtro espacial del servidor se valida
+      // también en el cliente porque algunas variantes del WFS pueden ignorar
+      // el CRS del BBOX. Se aceptan tramos de clase oficial carretera cercanos
+      // a los hitos aunque hayan cambiado de id_vial entre divisiones del eje.
       const markerFeatures = bracketMarkers.map(marker => marker.feature);
-      for (const paddingMeters of [350, 1200, 2500]) {
+      let corridorLinesReturned = 0;
+      for (const paddingMeters of [450, 1400, 2600]) {
+        throwIfManualSearchAborted();
         const bbox = bboxAroundPointFeatures(markerFeatures, paddingMeters);
         if (!bbox) break;
         try {
           const corridor = await fetchWfs('CatalogoViarioCV.RedCarreteras', bbox, 10000);
-          const corridorLines = corridor.filter(feature => {
+          corridorLinesReturned += corridor.filter(feature => geometryLineParts(feature.geometry).length).length;
+          const local = keepFeaturesNearPkMarkers(corridor, bracketMarkers, Math.max(paddingMeters + 150, localCorridorRadius));
+          for (const item of local.rejected) nearestDiscardedGeometryMeters = Math.min(nearestDiscardedGeometryMeters, item.nearestDistance);
+          const corridorLines = local.accepted.filter(feature => {
             if (!geometryLineParts(feature.geometry).length) return false;
             const props = feature.properties || {};
             const classification = catalogSegmentClass(props);
             if (classification.kind === 'street' || classification.kind === 'path') return false;
             const id = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
-            // Admitir: tramo con id de los hitos, nombre/placa de la carretera
-            // o clase oficial de carretera dentro del corredor. La validación
-            // espacial de ambos hitos (<=2m) se realiza después.
-            return (id && routeIds.has(id))
+            // El paso por ambos hitos oficiales en <=2 m y la continuidad
+            // entre ellos se comprueban en locateRoadPointAtPk. En el corredor
+            // solo se incorporan líneas oficiales clasificadas como carretera
+            // o con el identificador/designación de la vía solicitada.
+            return classification.kind === 'road'
+              || (id && routeIds.has(id))
               || roadFeatureMatchesRoute(feature, requested, routeGroup, routeIds);
           });
           lineFeatures.push(...corridorLines);
@@ -4802,10 +4874,15 @@ async function searchRoadPk(name, pkText) {
         }
       }
 
-      const usableLines = uniqueFeaturesByGeometry(lineFeatures).filter(feature => {
+      const localResult = keepFeaturesNearPkMarkers(
+        uniqueFeaturesByGeometry(lineFeatures), bracketMarkers, localCorridorRadius
+      );
+      const usableLines = localResult.accepted.filter(feature => {
         const classification = catalogSegmentClass(feature.properties || {});
         return classification.kind !== 'street' && classification.kind !== 'path';
       });
+      distantIdLinesDiscarded += localResult.rejected.length;
+      for (const item of localResult.rejected) nearestDiscardedGeometryMeters = Math.min(nearestDiscardedGeometryMeters, item.nearestDistance);
       const located = locateRoadPointAtPk(usableLines, bracketMarkers.map(marker => marker.feature), '', targetKm, schema.pkFields);
       located.forEach(item => candidates.push({
         point: item.point, method: item.method, name: routeGroup.name,
@@ -4822,10 +4899,13 @@ async function searchRoadPk(name, pkText) {
         const topologyInfo = Number.isFinite(diag.graphComponents)
           ? ` La red quedó en ${diag.graphComponents} componentes; se ajustaron ${diag.endpointSnapCount || 0} extremos hasta ${diag.connectionToleranceMeters || 4} m (ajuste máximo ${Number(diag.maxEndpointSnapMeters || 0).toFixed(2)} m).`
           : '';
-        const coordinateInfo = diag.axisBounds && diag.lowerMarkerXY && diag.upperMarkerXY
-          ? ` Coordenadas UTM30 de los hitos: ${diag.lowerMarkerXY.join(', ')} / ${diag.upperMarkerXY.join(', ')}; extensión del eje recuperado: X ${Math.round(diag.axisBounds.minX)}–${Math.round(diag.axisBounds.maxX)}, Y ${Math.round(diag.axisBounds.minY)}–${Math.round(diag.axisBounds.maxY)}.`
+        const coordinateInfo = diag.lowerMarkerXY && diag.upperMarkerXY
+          ? ` Coordenadas UTM30 de los hitos: ${diag.lowerMarkerXY.join(', ')} / ${diag.upperMarkerXY.join(', ')}; ${diag.axisBounds ? `extensión del eje recuperado: X ${Math.round(diag.axisBounds.minX)}–${Math.round(diag.axisBounds.maxX)}, Y ${Math.round(diag.axisBounds.minY)}–${Math.round(diag.axisBounds.maxY)}.` : 'no se recuperó ninguna geometría lineal local tras descartar las líneas alejadas.'}`
           : '';
-        failures.push(`${routeGroup.name}: hitos candidatos ${markerInfo}; se consultó el corredor espacial incluyendo tramos intermedios y se recuperaron ${usableLines.length} líneas válidas.${snapInfo}${topologyInfo}${coordinateInfo} No se sustituyó el eje por una línea entre hitos ni por otra vía.`);
+        const rejectedInfo = Number.isFinite(nearestDiscardedGeometryMeters)
+          ? ` La geometría descartada más cercana estaba a ${nearestDiscardedGeometryMeters.toFixed(2)} m de los hitos.`
+          : '';
+        failures.push(`${routeGroup.name}: hitos candidatos ${markerInfo}; se consultó el corredor espacial incluyendo tramos intermedios y se recuperaron ${usableLines.length} líneas válidas próximas a los hitos. Registros por id_vial: ${idLinesReturned}; líneas recibidas por consultas de corredor: ${corridorLinesReturned}; geometrías distantes descartadas: ${distantIdLinesDiscarded}; radio de búsqueda local: ${Math.round(localCorridorRadius)} m.${snapInfo}${topologyInfo}${coordinateInfo}${rejectedInfo} No se sustituyó el eje por una línea entre hitos ni por otra vía.`);
       }
     } catch (error) {
       failures.push(`${routeGroup.name}: ${error.message}`);
@@ -5459,23 +5539,16 @@ function requireMunicipalityDisambiguation(candidates, name, municipalityFilter 
     }
     return filtered;
   }
-  const unverified = source.some(candidate => !isVerified(candidate));
-  if (unverified) {
-    throw new Error(`El ICV no ha podido verificar el término municipal del punto para «${name}». No se mostrarán ubicaciones sin municipio comprobado; revisa la conexión cartográfica y repite la búsqueda.`);
+  // First search by toponym across the available coverage, then return only
+  // candidates whose municipality has been verified. The UI presents the
+  // municipality choices after this result set is known; it must not request
+  // a municipality before discovering the path name.
+  const verified = source.filter(isVerified);
+  if (!verified.length) {
+    throw new Error(`El ICV no ha podido verificar el término municipal de ninguna coincidencia de «${name}». No se mostrarán ubicaciones sin municipio comprobado; revisa la conexión cartográfica y repite la búsqueda.`);
   }
-  const filtered = filterPathCandidatesByMunicipality(source, municipalityFilter);
-  const municipalities = [...new Set(filtered.map(candidate => {
-    const code = String(candidate.municipalityCode || '').trim();
-    const label = String(candidate.municipalityData && (candidate.municipalityData.name || candidate.municipalityData.valencianName)
-      || String(candidate.municipality || '').split('·')[0]).trim();
-    return code || normalizeSearchName(label) || 'municipio-no-verificado';
-  }))];
-  if (municipalities.length > 1) {
-    const labels = [...new Set(filtered.map(candidate => String(candidate.municipality || '').trim()).filter(Boolean))];
-    const list = labels.length ? labels.join('; ') : 'varios municipios';
-    throw new Error(`El camino «${name}» tiene coincidencias exactas en más de un término municipal (${list}). Para evitar mostrar un camino de otra localidad, escribe el término municipal en el campo opcional y repite la búsqueda.`);
-  }
-  return filtered;
+  return filterPathCandidatesByMunicipality(verified, municipalityFilter)
+    .sort((a, b) => String(a.municipality || '').localeCompare(String(b.municipality || ''), 'es'));
 }
 
 async function searchPathPkNtv(name, targetKm, municipalityFilter = '') {
@@ -5938,16 +6011,18 @@ function osmNameMatchesRequested(actual, requestedName) {
   return osmPathNameAliases(requestedName).some(alias => ntvSearchNameMatches(actual, alias));
 }
 
-function osmPathOfficialReferenceAnchor(name, municipalityFilter) {
-  // Split the raw input before normalization: normalizeSearchName removes
-  // commas and parentheses, so normalizing first would turn "Rojales, Alicante"
-  // into "rojales alicante" and prevent the documented local anchor from matching.
+function osmPathOfficialReferenceAnchor(name, municipalityFilter = '') {
+  // El plan municipal identifica expresamente «Camino El Raso» y aporta un
+  // punto UTM. Esta referencia se usa para contrastar candidatos después de
+  // buscar el topónimo, no para obligar a introducir Rojales antes de buscar.
   const municipality = normalizeSearchName(String(municipalityFilter || '').split(/[,·(]/)[0]).trim();
   const normalizedName = normalizeNtvSearchName(name);
-  if (municipality === 'rojales' && ['cami del raso', 'cami el raso'].includes(normalizedName)) {
+  if ((!municipality || municipality === 'rojales')
+    && ['cami del raso', 'cami el raso'].includes(normalizedName)) {
     return {
       xy: [701967.57, 4214976.65],
       maxDistanceMeters: 250,
+      municipalityName: 'Rojales',
       source: 'Plan de Actuación Municipal frente al riesgo de incendios forestales de Rojales, revisión 2025'
     };
   }
@@ -6020,62 +6095,52 @@ async function municipalityBoundsByName(municipalityFilter) {
   };
 }
 
-function buildOverpassNamedWayQueries(name, municipalityFilter, bounds = null, officialAnchor = null) {
+function buildOverpassNamedWayQueries(name, municipalityFilter = '', bounds = null, officialAnchor = null) {
   const aliases = osmPathNameAliases(name);
   const nameRegex = `^(${aliases.map(escapeOverpassRegex).join('|')})$`;
   const fields = ['name', 'name:es', 'name:ca', 'alt_name', 'official_name', 'loc_name', 'old_name'];
-  let bbox = null;
-  let kind = 'municipal-bbox';
+  // Primera consulta: coincidencias exactas en toda la Comunitat Valenciana.
+  // Así se pueden ofrecer municipios alternativos después de encontrar el nombre.
+  const region = bounds || { south: 37.0, west: -1.65, north: 40.95, east: 0.65 };
+  const toQuery = (box, kind, timeoutSeconds) => {
+    const south = Number(box.south).toFixed(6), west = Number(box.west).toFixed(6);
+    const north = Number(box.north).toFixed(6), east = Number(box.east).toFixed(6);
+    const clauses = fields.map(field => `way(${south},${west},${north},${east})[\"${field}\"~\"${nameRegex}\",i];`).join('');
+    return { kind, query: `[out:json][timeout:${timeoutSeconds}][maxsize:50000000];(${clauses});out body geom;` };
+  };
+  const queries = [toQuery(region, 'comunitat-valenciana-exact-name', 10)];
+  // Fallback local around the documented Raso coordinate. It is only an
+  // additional search window; it does not force the municipality before the
+  // initial name search or hide same-name candidates elsewhere.
   if (officialAnchor && Array.isArray(officialAnchor.xy)) {
-    // The municipal plan publishes a precise reference for Camino El Raso.
-    // Query a small local window around that point instead of asking Overpass
-    // to resolve a municipality relation or loading the whole municipality.
     const center = utm30ToLonLat(officialAnchor.xy[0], officialAnchor.xy[1]);
-    const deltaLat = 1200 / 111320;
-    const deltaLon = 1200 / (111320 * Math.cos(center[1] * Math.PI / 180));
-    bbox = { south: center[1] - deltaLat, west: center[0] - deltaLon, north: center[1] + deltaLat, east: center[0] + deltaLon };
-    kind = 'municipal-anchor-window';
-  } else if (bounds) {
-    bbox = bounds;
+    const deltaLat = 1800 / 111320;
+    const deltaLon = 1800 / (111320 * Math.cos(center[1] * Math.PI / 180));
+    queries.push(toQuery({
+      south: center[1] - deltaLat, west: center[0] - deltaLon,
+      north: center[1] + deltaLat, east: center[0] + deltaLon
+    }, 'documented-local-reference', 5));
   }
-  if (bbox) {
-    const south = Number(bbox.south).toFixed(6), west = Number(bbox.west).toFixed(6);
-    const north = Number(bbox.north).toFixed(6), east = Number(bbox.east).toFixed(6);
-    const clauses = fields.map(field => `way(${south},${west},${north},${east})["${field}"~"${nameRegex}",i];`).join('');
-    return [{ kind, query: `[out:json][timeout:10];(${clauses});out body geom;` }];
-  }
-  const areaClauses = fields.map(field => `way(area.searchArea)["${field}"~"${nameRegex}",i];`).join('');
-  return [{ kind: 'area', query: `[out:json][timeout:10];rel["boundary"="administrative"]["name"~"^${escapeOverpassRegex(municipalityFilter)}$",i]->.municipality;map_to_area.municipality->.searchArea;(${areaClauses});out body geom;` }];
+  return queries;
 }
 
 async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
-  if (!municipalityFilter) {
-    throw new Error('La búsqueda cartográfica complementaria de OpenStreetMap requiere que se indique el término municipal para evitar homónimos.');
-  }
   const errors = [];
   const officialAnchor = osmPathOfficialReferenceAnchor(name, municipalityFilter);
-  let bounds = null;
-  // The municipal reference is more precise than a whole-area relation lookup;
-  // use it directly for this documented local name and avoid an unnecessary
-  // network request that used to leave the search running indefinitely.
-  if (!officialAnchor) {
-    try { bounds = await municipalityBoundsByName(municipalityFilter); }
-    catch (error) { errors.push(`Límite municipal ICV: ${error.message || error}`); }
-  }
-  const queryVariants = buildOverpassNamedWayQueries(name, municipalityFilter, bounds, officialAnchor);
+  const queryVariants = buildOverpassNamedWayQueries(name, municipalityFilter, null, officialAnchor);
   const endpoints = [
     'https://overpass-api.de/api/interpreter',
     'https://overpass.kumi.systems/api/interpreter'
   ];
   let ways = [];
-  let usedQuery = '';
-  const searchDeadline = Date.now() + 14500;
+  const searchDeadline = Date.now() + 15500;
   for (const endpoint of endpoints) {
+    throwIfManualSearchAborted();
     for (const variant of queryVariants) {
       const remaining = searchDeadline - Date.now();
-      if (remaining <= 1000) break;
+      if (remaining <= 700) break;
       try {
-        const timeoutMs = Math.min(7200, remaining);
+        const timeoutMs = Math.min(variant.kind === 'documented-local-reference' ? 4200 : 6800, remaining);
         const { response, data } = await fetchJsonWithTimeout(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
@@ -6084,23 +6149,32 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
         }, timeoutMs, endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass');
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         if (data.remark) throw new Error(String(data.remark).slice(0, 220));
-        const returned = (data.elements || []).filter(way =>
-          osmNamedWayPathEligible(way, name, Boolean(officialAnchor)) && osmWayNearOfficialReference(way, officialAnchor)
-        );
-        if (returned.length) {
-          ways = returned;
-          usedQuery = variant.kind;
-          break;
-        }
-        errors.push(`${endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass'} (${variant.kind}): consulta válida sin vías con nombre/clase exactos${officialAnchor ? ` que pasen a menos de ${officialAnchor.maxDistanceMeters} m del punto de referencia municipal` : ''}.`);
+        const returned = (data.elements || []).filter(way => {
+          if (osmNamedWayPathEligible(way, name, false)) return true;
+          // Residential is only admitted for the single way that passes close
+          // to the documented municipal anchor; never allow every same-name
+          // urban street across the region to become a camino alternative.
+          return Boolean(officialAnchor
+            && osmWayNearOfficialReference(way, officialAnchor)
+            && osmNamedWayPathEligible(way, name, true));
+        });
+        const merged = new Map(ways.map(way => [String(way.id), way]));
+        returned.forEach(way => merged.set(String(way.id), way));
+        ways = [...merged.values()].slice(0, 120);
+        if (!returned.length) errors.push(`${endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass'} (${variant.kind}): no ha devuelto vías con el nombre exacto y una clase compatible.`);
       } catch (error) {
         errors.push(`${endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass'} (${variant.kind}): ${error.message || error}`);
       }
+      // For a generic name search, one complete regional response is enough.
+      // For Camino El Raso, also run the small official-anchor window so the
+      // municipal-plan geometry is not lost if the regional index is partial.
+      if (ways.length && !officialAnchor) break;
+      if (Date.now() >= searchDeadline) break;
     }
     if (ways.length || Date.now() >= searchDeadline) break;
   }
   if (!ways.length) {
-    throw new Error(`OpenStreetMap tampoco ha devuelto una geometría lineal de camino con el nombre exacto «${name}» dentro de «${municipalityFilter}». ${errors.slice(-4).join(' | ')}`);
+    throw new Error(`OpenStreetMap no ha devuelto una geometría lineal de camino con el nombre exacto «${name}» en la Comunitat Valenciana. ${errors.slice(-4).join(' | ')}`);
   }
 
   const groups = new Map();
@@ -6123,6 +6197,7 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
     for (const line of lines) {
       const length = polylineLength(line);
       if (length + 0.01 < targetKm * 1000) continue;
+      const anchorProjection = officialAnchor ? projectOnLine(officialAnchor.xy, line) : null;
       for (const variant of pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length))) {
         if (!variant.xy) continue;
         provisional.push({
@@ -6131,21 +6206,23 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
           name: group.name,
           pk: targetKm,
           type: 'path',
-          source: 'OpenStreetMap · consulta Overpass por nombre exacto y municipio',
+          source: 'OpenStreetMap · consulta Overpass por nombre exacto en la Comunitat Valenciana',
           layerName: 'OpenStreetMap ways',
           osmWayIds: group.ways.map(way => way.id),
           pathLength: length,
           segmentCount: group.ways.length,
           chainageDirection: variant.direction,
+          officialAnchorDistance: anchorProjection ? anchorProjection.distance : null,
           method: `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría OpenStreetMap; no es un PK oficial`,
-          note: `Geometría complementaria de OpenStreetMap para el topónimo «${group.name}», contrastada por nombre y municipio. ${officialAnchor ? `También se ha comprobado su paso cerca del punto de referencia del ${officialAnchor.source}. ` : ''}No procede de una capa oficial ICV; el camino no publica un origen kilométrico ni un sentido oficial, por lo que la distancia es orientativa.`
+          note: `Geometría complementaria de OpenStreetMap para el topónimo «${group.name}». ${anchorProjection && anchorProjection.distance <= officialAnchor.maxDistanceMeters ? `El trazado pasa a ${anchorProjection.distance.toFixed(1)} m de la referencia publicada por el ${officialAnchor.source}. ` : ''}El municipio se resuelve después de localizar el nombre. No procede de una capa oficial ICV; el camino no publica un origen kilométrico ni un sentido oficial, por lo que la distancia es orientativa.`
         });
       }
     }
   }
   const unique = uniqueByCoordinates(provisional, 2);
-  if (!unique.length) throw new Error(`OpenStreetMap ha encontrado la vía «${name}» en «${municipalityFilter}», pero ninguna geometría conectada alcanza ${formatPk(targetKm)}.`);
-  const resolved = await mapWithConcurrency(unique, 2, async candidate => {
+  if (!unique.length) throw new Error(`OpenStreetMap ha encontrado coincidencias con «${name}», pero ninguna geometría conectada alcanza ${formatPk(targetKm)}.`);
+  const resolved = await mapWithConcurrency(unique, 6, async candidate => {
+    throwIfManualSearchAborted();
     const municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
     const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
     const { xy: _xy, ...result } = candidate;
@@ -6154,11 +6231,15 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
       municipality: label,
       municipalityCode: municipality && municipality.code || '',
       municipalityData: municipality || null,
-      note: `${candidate.note} Municipio del punto PK verificado por el ICV: ${label}.`
+      note: `${candidate.note} Municipio del punto PK ${municipality ? 'verificado' : 'no verificado'} por el ICV: ${label}.`
     };
   });
   const filtered = requireMunicipalityDisambiguation(resolved, name, municipalityFilter);
-  return filtered.sort((a, b) => String(a.municipality).localeCompare(String(b.municipality), 'es'));
+  return filtered.sort((a, b) => {
+    const municipal = String(a.municipality || '').localeCompare(String(b.municipality || ''), 'es');
+    if (municipal) return municipal;
+    return (a.officialAnchorDistance ?? Infinity) - (b.officialAnchorDistance ?? Infinity);
+  });
 }
 
 async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
@@ -6168,11 +6249,10 @@ async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
   const hasOfficialLocalAnchor = Boolean(osmPathOfficialReferenceAnchor(name, municipalityFilter));
   let osmAttempted = false;
 
-  // For Camino El Raso in Rojales, CV05ComuRed is known not to be advertised
-  // by the live WFS and the NTV does not currently return a line. Try the
-  // bounded local OSM query first, anchored to the official municipal plan
-  // coordinate; this avoids waiting through failed official endpoints before
-  // using the documented supplementary geometry source.
+  // For Camino El Raso, try the regional exact-name search first and add a
+  // small local search window around the published municipal-plan reference.
+  // This lets the app discover same-name candidates elsewhere, then ask for
+  // municipality selection only after the name search returns its results.
   if (hasOfficialLocalAnchor) {
     osmAttempted = true;
     try {
@@ -6183,6 +6263,7 @@ async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
     }
   }
 
+  throwIfManualSearchAborted();
   try {
     const cv05Results = await searchPathPkCv05(name, targetKm, municipalityFilter);
     if (cv05Results.length) return cv05Results;
@@ -6272,6 +6353,7 @@ async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
     }
   }
 
+  throwIfManualSearchAborted();
   try {
     const ntvResults = await searchPathPkNtv(name, targetKm, municipalityFilter);
     if (ntvResults.length) return ntvResults;
@@ -6290,17 +6372,21 @@ async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
 }
 
 async function searchPathPk(name, pkText, municipalityFilter = '') {
-  const timeoutMs = 35000;
-  let timeoutId;
-  const timeout = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => reject(new Error(
-      `La búsqueda de «${name}» ha superado el límite de ${Math.round(timeoutMs / 1000)} segundos. Se ha detenido la espera para que puedas volver a intentarlo; puede que alguna fuente cartográfica externa esté lenta o no responda.`
-    )), timeoutMs);
-  });
+  const timeoutMs = 24000;
+  const previousController = state.searchAbortController;
+  const controller = new AbortController();
+  state.searchAbortController = controller;
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await Promise.race([searchPathPkInternal(name, pkText, municipalityFilter), timeout]);
+    return await searchPathPkInternal(name, pkText, municipalityFilter);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`La búsqueda de «${name}» se ha detenido al alcanzar el límite de ${Math.round(timeoutMs / 1000)} segundos. Se han cancelado las consultas pendientes; puedes repetir la búsqueda sin que siga trabajando en segundo plano.`);
+    }
+    throw error;
   } finally {
     clearTimeout(timeoutId);
+    state.searchAbortController = previousController;
   }
 }
 
@@ -6322,7 +6408,6 @@ function updateManualSearchFields() {
   $('pathSearchFields').hidden = road;
   ['searchRoadName', 'searchRoadPk'].forEach(id => { $(id).disabled = !road; $(id).required = road; });
   ['searchPathName', 'searchPathPk'].forEach(id => { $(id).disabled = road; $(id).required = !road; });
-  $('searchPathMunicipality').disabled = road;
   $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : 'Buscar camino';
   $('manualSearchResultCard').hidden = true;
   $('manualSearchAlternatives').hidden = true;
@@ -6372,17 +6457,68 @@ function selectManualSearchResult(result) {
   $('manualSearchResultCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-function showManualSearchAlternatives(candidates) {
+function showManualSearchAlternatives(candidates, options = {}) {
   const container = $('manualSearchAlternatives');
   container.replaceChildren();
+  const pathCandidates = (candidates || []).filter(candidate => candidate.type === 'path');
+  const municipalityGroups = new Map();
+  if (pathCandidates.length) {
+    for (const candidate of pathCandidates) {
+      const label = String(candidate.municipality || 'Municipio no verificado').trim();
+      const key = String(candidate.municipalityCode || normalizeSearchName(label) || 'municipio-no-verificado');
+      if (!municipalityGroups.has(key)) municipalityGroups.set(key, { key, label, candidates: [] });
+      municipalityGroups.get(key).candidates.push(candidate);
+    }
+  }
+
+  // First-stage selector: only appears after a name search has returned paths
+  // in more than one municipality. The user never has to guess municipality
+  // before the path name has been searched.
+  if (pathCandidates.length && municipalityGroups.size > 1 && !options.selectedMunicipalityKey) {
+    const heading = document.createElement('strong');
+    heading.textContent = `Se han encontrado coincidencias del camino «${pathCandidates[0].name}» en ${municipalityGroups.size} términos municipales. Selecciona ahora el municipio:`;
+    container.appendChild(heading);
+    const field = document.createElement('label');
+    field.className = 'search-municipality-choice';
+    field.textContent = 'Término municipal';
+    const select = document.createElement('select');
+    select.className = 'search-municipality-select';
+    const blank = document.createElement('option'); blank.value = ''; blank.textContent = 'Selecciona un municipio';
+    select.appendChild(blank);
+    for (const group of municipalityGroups.values()) {
+      const option = document.createElement('option');
+      option.value = group.key;
+      option.textContent = `${group.label} (${group.candidates.length} ${group.candidates.length === 1 ? 'opción' : 'opciones'})`;
+      select.appendChild(option);
+    }
+    field.appendChild(select);
+    const continueButton = document.createElement('button');
+    continueButton.type = 'button';
+    continueButton.className = 'search-municipality-continue';
+    continueButton.textContent = 'Continuar con este municipio';
+    continueButton.disabled = true;
+    select.addEventListener('change', () => { continueButton.disabled = !select.value; });
+    continueButton.addEventListener('click', () => {
+      const group = municipalityGroups.get(select.value);
+      if (group) showManualSearchAlternatives(group.candidates, { selectedMunicipalityKey: group.key });
+    });
+    container.append(field, continueButton);
+    container.hidden = false;
+    return;
+  }
+
+  const selectedGroup = options.selectedMunicipalityKey
+    ? municipalityGroups.get(options.selectedMunicipalityKey)
+    : null;
+  const visibleCandidates = selectedGroup ? selectedGroup.candidates : candidates;
   const heading = document.createElement('strong');
-  heading.textContent = candidates.some(candidate => candidate.chainageDirection)
-    ? 'Los caminos no tienen un PK cero oficial. Se muestran las orientaciones posibles de la geometría; selecciona el extremo desde el que quieres medir:'
-    : candidates.some(candidate => candidate.municipality)
-      ? 'El camino aparece en varios términos municipales o trazados. Selecciona el municipio que necesitas:'
+  heading.textContent = visibleCandidates.some(candidate => candidate.chainageDirection)
+    ? `Municipio seleccionado: ${selectedGroup ? selectedGroup.label : (visibleCandidates[0].municipality || 'No verificado')}. Los caminos no tienen un PK cero oficial; elige la orientación de medida:`
+    : visibleCandidates.some(candidate => candidate.municipality)
+      ? 'Se han encontrado varias ubicaciones. Selecciona la que necesitas:'
       : 'Se han encontrado varios puntos posibles. Selecciona el que necesitas:';
   container.appendChild(heading);
-  candidates.forEach((candidate, index) => {
+  visibleCandidates.forEach((candidate, index) => {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'search-alternative-button';
@@ -6394,6 +6530,14 @@ function showManualSearchAlternatives(candidates) {
     button.addEventListener('click', () => selectManualSearchResult(candidate));
     container.appendChild(button);
   });
+  if (options.selectedMunicipalityKey && municipalityGroups.size > 1) {
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'search-municipality-back';
+    back.textContent = 'Cambiar término municipal';
+    back.addEventListener('click', () => showManualSearchAlternatives(candidates));
+    container.appendChild(back);
+  }
   container.hidden = false;
 }
 
@@ -6403,7 +6547,6 @@ async function runManualSearch(event) {
   const type = selectedManualSearchType();
   const name = $(type === 'road' ? 'searchRoadName' : 'searchPathName').value.trim();
   const pk = $(type === 'road' ? 'searchRoadPk' : 'searchPathPk').value.trim();
-  const municipality = type === 'path' ? $('searchPathMunicipality').value.trim() : '';
   if (!name || !pk) {
     setManualSearchStatus('Completa los dos campos antes de iniciar la búsqueda.', 'error');
     return;
@@ -6415,9 +6558,9 @@ async function runManualSearch(event) {
   $('manualSearchButtonText').textContent = 'Buscando punto…';
   $('manualSearchResultCard').hidden = true;
   $('manualSearchAlternatives').hidden = true;
-  setManualSearchStatus(`Buscando ${type === 'road' ? 'el punto kilométrico en el catálogo de carreteras' : 'el camino en la cartografía GVA'}…`, 'waiting');
+  setManualSearchStatus(type === 'road' ? 'Buscando el punto kilométrico en el catálogo oficial de carreteras…' : 'Buscando el nombre del camino en la cartografía y resolviendo después sus términos municipales…', 'waiting');
   try {
-    const candidates = type === 'road' ? await searchRoadPk(name, pk) : await searchPathPk(name, pk, municipality);
+    const candidates = type === 'road' ? await searchRoadPk(name, pk) : await searchPathPk(name, pk, '');
     if (requestId !== state.searchRequestId) return;
     state.searchCandidates = candidates;
     if (candidates.length === 1) {

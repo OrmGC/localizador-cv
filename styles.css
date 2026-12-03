@@ -352,3 +352,10 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 .google-guide-button:active { background:var(--teal-dark); transform:scale(.99); }
 .google-guide-note { margin:8px 0 0; color:var(--muted); font-size:9px; line-height:1.45; }
 @media (max-width:380px) { .manual-search-fields { grid-template-columns:1fr; } }
+
+
+/* V54: municipio is selected only after the path-name search returns matches. */
+.search-municipality-choice { display: grid; gap: 8px; margin-top: 12px; font-weight: 600; }
+.search-municipality-select { width: 100%; min-height: 46px; border: 1px solid var(--border, #cbd5e1); border-radius: 12px; padding: 10px 12px; background: var(--surface, #fff); color: inherit; font: inherit; }
+.search-municipality-continue, .search-municipality-back { width: 100%; min-height: 42px; margin-top: 10px; border: 1px solid var(--border, #cbd5e1); border-radius: 12px; padding: 10px 14px; background: var(--surface, #fff); color: inherit; font: inherit; font-weight: 600; }
+.search-municipality-continue:disabled { opacity: .45; cursor: not-allowed; }

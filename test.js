@@ -1106,12 +1106,12 @@ const curvePartsV53=gmlCurveSegmentsV53([
   '701200 4214200 10 701300 4214300 10'
 ]);
 if(curvePartsV53.length!==3||curvePartsV53[2][1][0]!==701300)throw new Error('V53 GML Curve parser must preserve all LineStringSegment children, not only the first posList');
-function v53RasoAnchorApplies(name,municipality){const first=String(municipality||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[,·(]/)[0].trim();const n=String(name||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\bcamino\b/g,'cami').trim();return first==='rojales'&&['cami del raso','cami el raso'].includes(n);}
-if(!v53RasoAnchorApplies('Camino El Raso','Rojales, Alicante'))throw new Error('V53 must recognize Rojales with province suffix as the documented Camino El Raso locality');
+function v54RasoAnchorApplies(name,municipality=''){const first=String(municipality||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[,·(]/)[0].trim();const n=String(name||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\bcamino\b/g,'cami').trim();return (!first||first==='rojales')&&['cami del raso','cami el raso'].includes(n);}
+if(!v54RasoAnchorApplies('Camino El Raso')||!v54RasoAnchorApplies('Camino El Raso','Rojales, Alicante'))throw new Error('V54 must recognize the Raso anchor without asking for municipality before the search');
 const v53Source=fs.readFileSync(require('path').join(__dirname,'app.js'),'utf8');
-if(!v53Source.includes('const timeoutMs = 35000') || !v53Source.includes('Promise.race([searchPathPkInternal'))throw new Error('V53 path lookup must have a finite total timeout');
+if(!v53Source.includes('const timeoutMs = 24000') || !v53Source.includes('state.searchAbortController = controller') || !v53Source.includes('linkManualSearchAbort(controller)'))throw new Error('V54 path lookup must have a finite abortable total timeout');
 if(!v53Source.includes('gmlTopLevelGeometryChildren')||!v53Source.includes('LineStringSegment'))throw new Error('V53 must process all GML Curve segments');
-console.log(JSON.stringify({v53GmlDimension3d:detected3d,v53GmlDimension2d:detected2d,v53CurveSegments:curvePartsV53.length,v53PathLookupTimeoutSeconds:35,v53RojalesAnchorWithProvince:true}));
+console.log(JSON.stringify({v53GmlDimension3d:detected3d,v53GmlDimension2d:detected2d,v53CurveSegments:curvePartsV53.length,v54PathLookupTimeoutSeconds:24,v53RojalesAnchorWithProvince:true}));
 
 // V53.1: recognize axis-ordered 2D geographic coordinates near Alicante and
 // normalize both latitude/longitude and longitude/latitude to the same UTM30 point.
@@ -1133,11 +1133,46 @@ if(distance(xyLonLat,xyLatLon)>0.01)throw new Error('V53 must normalize either g
 const v53ActualSource=fs.readFileSync(require('path').join(__dirname,'app.js'),'utf8');
 if(!v53ActualSource.includes("String(municipalityFilter || '').split(/[,·(]/)[0]"))throw new Error('V53 must split the municipality suffix before normalization');
 if(v53ActualSource.indexOf('if (hasOfficialLocalAnchor)')>v53ActualSource.indexOf('const cv05Results = await searchPathPkCv05'))throw new Error('V53 must try the bounded Rojales local OSM query before slow unavailable sources');
-if(!v53ActualSource.includes('const timeoutMs = 35000'))throw new Error('V53 must end a path search within a finite 35-second maximum');
-console.log(JSON.stringify({v53AxisOrderedGeographic2d:true,v53AxisOrderNormalizationMeters:distance(xyLonLat,xyLatLon),v53RojalesMunicipalitySuffix:true,v53AnchoredOsmFirst:true,v53PathLookupTimeoutSeconds:35}));
+if(!v53ActualSource.includes('const timeoutMs = 24000'))throw new Error('V54 must end a path search within a finite 24-second maximum');
+console.log(JSON.stringify({v53AxisOrderedGeographic2d:true,v53AxisOrderNormalizationMeters:distance(xyLonLat,xyLatLon),v53RojalesMunicipalitySuffix:true,v53AnchoredOsmFirst:true,v54PathLookupTimeoutSeconds:24}));
 
 const ntvDiscoverySource=v53ActualSource.slice(v53ActualSource.indexOf('async function discoverNtvLineLayers'),v53ActualSource.indexOf('async function discoverNtvPathCodes'));
 const ntvQuerySource=v53ActualSource.slice(v53ActualSource.indexOf('async function queryNtvArcgisWhere'),v53ActualSource.indexOf('function preferMostDetailedNtvFeatures'));
 if(!ntvDiscoverySource.includes('fetchJsonWithTimeout')||!ntvQuerySource.includes('fetchJsonWithTimeout'))throw new Error('V53 must put timeouts on NTV layer discovery and geometry queries');
-if(!v53ActualSource.includes('const searchDeadline = Date.now() + 14500'))throw new Error('V53 must retain the local Overpass search deadline');
-console.log(JSON.stringify({v53NtvNetworkCallsBounded:true,v53OverpassDeadlineMs:14500,v53CapabilitiesDiscoveryShortCircuit:true}));
+if(!v53ActualSource.includes('const searchDeadline = Date.now() + 15500'))throw new Error('V54 must retain a bounded Overpass search deadline');
+console.log(JSON.stringify({v53NtvNetworkCallsBounded:true,v54OverpassDeadlineMs:15500,v53CapabilitiesDiscoveryShortCircuit:true}));
+
+
+// V54: search by path name first, then offer municipal choices only if the
+// returned geometry has matches in several independently verified municipalities.
+const v54Source=fs.readFileSync(path.join(__dirname,'app.js'),'utf8');
+const v54Html=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
+if(v54Html.includes('searchPathMunicipality')||v54Source.includes("$('searchPathMunicipality')"))throw new Error('V54 must not require municipality before searching by path name');
+if(!v54Source.includes('municipalityGroups.size > 1')||!v54Source.includes('Continuar con este municipio'))throw new Error('V54 must show municipality selection after multiple municipal matches are returned');
+if(!v54Source.includes('filterPathCandidatesByMunicipality(verified, municipalityFilter)'))throw new Error('V54 must retain only municipality-verified path candidates');
+if(!v54Source.includes('keepFeaturesNearPkMarkers')||!v54Source.includes('distantIdLinesDiscarded'))throw new Error('V54 road search must exclude remote same-id_vial geometries and expose diagnostics');
+if(!v54Source.includes('documented-local-reference')||!v54Source.includes('osmWayNearOfficialReference(way, officialAnchor)'))throw new Error('V54 must add a bounded local Camino El Raso fallback while avoiding unrelated residential ways');
+if(!v54Source.includes('La búsqueda se ha detenido al alcanzar su límite de tiempo'))throw new Error('V54 timed searches must cancel outstanding fetches');
+console.log(JSON.stringify({v54MunicipalityAfterSearch:true,v54PathSearchAbortable:true,v54TimeoutSeconds:24,v54RoadGeometryDistanceFilter:true,v54RasoLocalAnchorFallback:true}));
+
+// V54: reject same-id_vial geometries located kilometres away from the
+// official PK markers before building the local road-axis graph.
+function featureDistanceToAnyPointV54(feature, points) {
+  const parts = geometryLineParts(feature && feature.geometry)
+    .map(part => part.map(featureXY).filter(Boolean))
+    .filter(part => part.length >= 2);
+  let best = Infinity;
+  for (const point of points) for (const part of parts) {
+    const projection = projectOnLine(point, part);
+    if (projection && projection.distance < best) best = projection.distance;
+  }
+  return best;
+}
+const cv70MarkersV54 = [[729490.39,4286065.96],[730399.61,4285849.56]];
+const cv70NearLineV54 = {type:'Feature',properties:{id_vial:'610000000028'},geometry:{type:'LineString',coordinates:[[729490.4,4286066],[729800,4286000],[730399.6,4285849.6]]}};
+const cv70RemoteLineV54 = {type:'Feature',properties:{id_vial:'610000000028'},geometry:{type:'LineString',coordinates:[[741308,4280000],[750249,4271122]]}};
+const nearDistanceV54 = featureDistanceToAnyPointV54(cv70NearLineV54,cv70MarkersV54);
+const remoteDistanceV54 = featureDistanceToAnyPointV54(cv70RemoteLineV54,cv70MarkersV54);
+if(nearDistanceV54>2||remoteDistanceV54<10000)throw new Error('V54 must keep geometries near CV-70 PK markers and discard remote same-id_vial lines');
+if(!v54Source.includes('líneas válidas próximas a los hitos')||!v54Source.includes('geometría descartada más cercana'))throw new Error('V54 road failure diagnostics must report only local line counts and nearest rejected geometry');
+console.log(JSON.stringify({v54Cv70NearAxisDistanceMeters:nearDistanceV54,v54Cv70RemoteSameIdDistanceMeters:remoteDistanceV54,v54RemoteGeometryRejected:true}));
