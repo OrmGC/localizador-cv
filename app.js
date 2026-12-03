@@ -430,6 +430,12 @@ function featureXY(coord) {
   const x = Number(coord[0]);
   const y = Number(coord[1]);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  // ICV/GeoServer GML can honor EPSG axis order (lat,lon), while GeoJSON is
+  // always consumed as x,y. Around the Comunitat Valenciana those ranges are
+  // unambiguous: latitude 35..45 and longitude -10..5. Normalize either order
+  // into ETRS89 / UTM zone 30 before measuring marker-to-axis distances.
+  if (x >= 35 && x <= 45 && y >= -10 && y <= 5) return lonLatToUtm30(y, x);
+  if (x >= -10 && x <= 5 && y >= 35 && y <= 45) return lonLatToUtm30(x, y);
   if (Math.abs(x) <= 180 && Math.abs(y) <= 90) return lonLatToUtm30(x, y);
   return [x, y];
 }
@@ -718,16 +724,68 @@ function xmlChildren(node) {
   return Array.from(node && node.children ? node.children : []);
 }
 
+function gmlCoordinatePairPlausible(x, y) {
+  const lonLat = Math.abs(x) <= 180 && Math.abs(y) <= 90;
+  const utm30 = x >= 100000 && x <= 900000 && y >= 3000000 && y <= 5000000;
+  return lonLat || utm30;
+}
+
+function isValencianGeographicPair(a, b) {
+  // In EPSG:4258/4326 GML, an axis-ordered response can be latitude/longitude
+  // rather than the GeoJSON longitude/latitude order. Both forms are kept
+  // recognizable so a 2D geographic posList is never mistaken for XYZ merely
+  // because its third ordinate happens to look like another latitude.
+  const lonLat = a >= -10 && a <= 5 && b >= 35 && b <= 45;
+  const latLon = a >= 35 && a <= 45 && b >= -10 && b <= 5;
+  return lonLat || latLon;
+}
+
+function inferGmlDimension(text, fallbackDimension = 2) {
+  const values = String(text || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+  if (values.length < 6) return fallbackDimension;
+  const pairCount = Math.floor(values.length / 2);
+  let geographicPairs = 0;
+  for (let i = 0; i + 1 < pairCount * 2; i += 2) {
+    if (isValencianGeographicPair(values[i], values[i + 1])) geographicPairs++;
+  }
+  // The ICV may return geographic coordinates in axis order even when the
+  // caller requests EPSG:25830. RedCarreteras is 3D in its native projected
+  // product, but a returned geographic sequence is safely interpreted as 2D.
+  if (geographicPairs / pairCount >= 0.95) return 2;
+  const score = dimension => {
+    const count = Math.floor(values.length / dimension);
+    if (!count) return { ratio: 0, zRatio: 0, count: 0 };
+    let valid = 0;
+    let validZ = 0;
+    for (let i = 0; i + 1 < count * dimension; i += dimension) {
+      if (gmlCoordinatePairPlausible(values[i], values[i + 1])) valid++;
+      if (dimension === 3 && Number.isFinite(values[i + 2]) && Math.abs(values[i + 2]) <= 15000) validZ++;
+    }
+    return { ratio: valid / count, zRatio: dimension === 3 ? validZ / count : 1, count };
+  };
+  const two = score(2);
+  const three = score(3);
+  // The ICV road network is explicitly documented as three-dimensional.
+  // For RedCarreteras, when GML omits srsDimension, prefer XYZ if all triples
+  // look like UTM30 X/Y plus a plausible elevation. This is safe for the
+  // projected 25830 coordinates requested from the WFS: a 2D UTM sequence
+  // puts large eastings/northings in the alleged Z slot and fails zRatio.
+  if (fallbackDimension === 3 && three.count >= 2 && three.ratio >= 0.98 && three.zRatio >= 0.95) return 3;
+  if (three.count >= 2 && three.ratio >= 0.98 && three.zRatio >= 0.95 && two.ratio < 0.85) return 3;
+  if (two.ratio >= 0.90) return 2;
+  return fallbackDimension;
+}
+
 function gmlNumberPairs(text, dimension = 2) {
   const safeDimension = Number.isInteger(Number(dimension)) && Number(dimension) >= 2 && Number(dimension) <= 4
-    ? Number(dimension) : 2;
+    ? Number(dimension) : inferGmlDimension(text, 2);
   const values = String(text || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
   const points = [];
   for (let i = 0; i + 1 < values.length; i += safeDimension) points.push([values[i], values[i + 1]]);
   return points;
 }
 
-function gmlDeclaredDimension(coordinateNode, geometryNode) {
+function gmlDeclaredDimension(coordinateNode, geometryNode, fallbackDimension = 2) {
   // GML may declare srsDimension on posList, LineStringSegment, Curve or
   // the containing geometry. Walk upwards to preserve an explicit 3D value.
   for (let current = coordinateNode; current; current = current.parentElement) {
@@ -736,46 +794,96 @@ function gmlDeclaredDimension(coordinateNode, geometryNode) {
     if (Number.isInteger(dimension) && dimension >= 2 && dimension <= 4) return dimension;
     if (current === geometryNode) break;
   }
-  // WFS GML for EPSG:25830 is normally 2D when the response omits the
-  // dimension. Do not silently interpret each third XY ordinate as a Z value.
-  return 2;
+  return inferGmlDimension(coordinateNode && coordinateNode.textContent, fallbackDimension);
 }
 
-function gmlGeometry(node) {
+const GML_GEOMETRY_NAMES = new Set([
+  'Point', 'MultiPoint', 'LineString', 'MultiLineString', 'Curve', 'MultiCurve',
+  'LineStringSegment', 'GeometryCollection'
+]);
+
+function gmlTopLevelGeometryChildren(node) {
+  const descendants = Array.from(node && node.getElementsByTagNameNS ? node.getElementsByTagNameNS('*', '*') : []);
+  return descendants.filter(item => {
+    if (!GML_GEOMETRY_NAMES.has(xmlLocalName(item))) return false;
+    for (let parent = item.parentElement; parent && parent !== node; parent = parent.parentElement) {
+      if (GML_GEOMETRY_NAMES.has(xmlLocalName(parent))) return false;
+    }
+    return true;
+  });
+}
+
+function gmlCoordinateNodes(node) {
+  const descendants = Array.from(node && node.getElementsByTagNameNS ? node.getElementsByTagNameNS('*', '*') : []);
+  return descendants.filter(item => ['posList', 'coordinates', 'pos'].includes(xmlLocalName(item)));
+}
+
+function gmlCoordinatesForLine(node, fallbackDimension = 2) {
+  const sequences = gmlCoordinateNodes(node).map(item =>
+    gmlNumberPairs(item.textContent, gmlDeclaredDimension(item, node, fallbackDimension))
+  ).filter(sequence => sequence.length);
+  const coordinates = [];
+  for (const sequence of sequences) {
+    for (const point of sequence) {
+      const previous = coordinates[coordinates.length - 1];
+      if (!previous || Math.hypot(previous[0] - point[0], previous[1] - point[1]) > 0.000001) coordinates.push(point);
+    }
+  }
+  return coordinates;
+}
+
+function gmlGeometry(node, fallbackDimension = 2) {
   if (!node) return null;
   const name = xmlLocalName(node);
-  const descendants = Array.from(node.getElementsByTagNameNS('*', '*'));
-  const findFirst = names => descendants.find(item => names.includes(xmlLocalName(item)));
-  const posList = findFirst(['posList', 'coordinates']);
-  const positions = posList ? gmlNumberPairs(posList.textContent, gmlDeclaredDimension(posList, node)) : [];
   if (name === 'Point') {
-    const pos = findFirst(['pos', 'coordinates']);
-    const coords = pos ? gmlNumberPairs(pos.textContent, gmlDeclaredDimension(pos, node)) : positions;
+    const coords = gmlCoordinatesForLine(node, fallbackDimension);
     return coords.length ? { type: 'Point', coordinates: coords[0] } : null;
   }
   if (name === 'MultiPoint') {
-    const points = descendants.filter(item => xmlLocalName(item) === 'Point').map(gmlGeometry).filter(Boolean).map(item => item.coordinates);
+    const points = gmlTopLevelGeometryChildren(node)
+      .filter(item => xmlLocalName(item) === 'Point')
+      .map(item => gmlGeometry(item, fallbackDimension)).filter(Boolean)
+      .map(item => item.coordinates);
     return points.length ? { type: 'MultiPoint', coordinates: points } : null;
   }
-  if (['LineString', 'Curve', 'LineStringSegment'].includes(name)) {
-    const coords = positions.length ? positions : descendants.filter(item => xmlLocalName(item) === 'pos').flatMap(item => {
-      return gmlNumberPairs(item.textContent, gmlDeclaredDimension(item, node));
-    });
-    return coords.length >= 2 ? { type: 'LineString', coordinates: coords } : null;
+  if (name === 'LineStringSegment') {
+    const coordinates = gmlCoordinatesForLine(node, fallbackDimension);
+    return coordinates.length >= 2 ? { type: 'LineString', coordinates } : null;
   }
-  if (['MultiLineString', 'MultiCurve'].includes(name)) {
-    const lines = descendants.filter(item => ['LineString', 'Curve', 'LineStringSegment'].includes(xmlLocalName(item)))
-      .map(gmlGeometry).filter(Boolean).map(item => item.coordinates);
-    return lines.length ? { type: 'MultiLineString', coordinates: lines } : null;
+  if (name === 'LineString') {
+    const coordinates = gmlCoordinatesForLine(node, fallbackDimension);
+    return coordinates.length >= 2 ? { type: 'LineString', coordinates } : null;
+  }
+  if (name === 'Curve') {
+    // A Curve may contain several LineStringSegment items. The V52 reader
+    // retained only the first posList, which discarded the rest of the road
+    // axis and could leave PK markers kilometres away from the recovered line.
+    const segments = gmlTopLevelGeometryChildren(node)
+      .filter(item => xmlLocalName(item) === 'LineStringSegment')
+      .map(item => gmlGeometry(item, fallbackDimension)).filter(Boolean)
+      .map(item => item.coordinates);
+    if (segments.length > 1) return { type: 'MultiLineString', coordinates: segments };
+    if (segments.length === 1) return { type: 'LineString', coordinates: segments[0] };
+    const coordinates = gmlCoordinatesForLine(node, fallbackDimension);
+    return coordinates.length >= 2 ? { type: 'LineString', coordinates } : null;
+  }
+  if (name === 'MultiLineString' || name === 'MultiCurve') {
+    const components = gmlTopLevelGeometryChildren(node)
+      .filter(item => ['LineString', 'Curve'].includes(xmlLocalName(item)))
+      .map(item => gmlGeometry(item, fallbackDimension)).filter(Boolean)
+      .flatMap(item => item.type === 'MultiLineString' ? item.coordinates : [item.coordinates]);
+    return components.length ? { type: 'MultiLineString', coordinates: components } : null;
   }
   if (name === 'GeometryCollection') {
-    const geometries = descendants.map(item => gmlGeometry(item)).filter(Boolean);
+    const geometries = gmlTopLevelGeometryChildren(node)
+      .map(item => gmlGeometry(item, fallbackDimension)).filter(Boolean);
     return geometries.length ? { type: 'GeometryCollection', geometries } : null;
   }
   return null;
 }
 
 function parseGmlFeatureCollection(xmlText, typeName) {
+  const fallbackDimension = /CatalogoViarioCV\.RedCarreteras$/i.test(String(typeName || '')) ? 3 : 2;
   const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
   if (xml.querySelector('parsererror')) throw new Error(`El WFS devolvió XML no válido para ${typeName}.`);
   const exception = Array.from(xml.getElementsByTagNameNS('*', '*')).find(node =>
@@ -805,7 +913,7 @@ function parseGmlFeatureCollection(xmlText, typeName) {
         /^(Point|MultiPoint|LineString|MultiLineString|Curve|MultiCurve|GeometryCollection)$/.test(xmlLocalName(child))
       );
       if (geometryNode) {
-        geometry = gmlGeometry(geometryNode);
+        geometry = gmlGeometry(geometryNode, fallbackDimension);
       } else if (xmlChildren(propertyNode).length === 0) {
         properties[propertyName] = propertyNode.textContent.trim();
       }
@@ -842,13 +950,15 @@ async function requestWfsVariant(typeName, bbox, maxFeatures, variant) {
   if (variant.version === '2.0.0') params.set('count', String(maxFeatures));
   else params.set('maxFeatures', String(maxFeatures));
   const url = `${CONFIG.wfsUrl}?${params.toString()}`;
-  let response;
+  let response, body;
   try {
-    response = await fetch(url, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
-  } catch (_) {
+    ({ response, body } = await fetchTextWithTimeout(url, {
+      method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+    }, 8500, `WFS ${typeName}`));
+  } catch (error) {
+    if (/tiempo de espera agotado/i.test(error.message || '')) throw error;
     throw new Error('No se puede conectar con el servicio cartográfico del ICV. Comprueba Internet; también podría existir un bloqueo CORS.');
   }
-  const body = await response.text();
   if (!response.ok) {
     const detail = wfsExceptionText(body);
     throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
@@ -868,12 +978,15 @@ async function fetchWfs(typeName, bbox, maxFeatures = CONFIG.maxFeatures) {
   // Some ICV WFS deployments reject JSON output on GetFeature (HTTP 400).
   // Retry with the service's default GML response, then WFS 1.1.0 for legacy compatibility.
   const variants = [
+    // Request points and line strings in the same metric CRS. The PK layer and
+    // RedCarreteras can otherwise be delivered in different default CRSs.
+    { version: '2.0.0', outputFormat: 'application/json', includeSrsName: true },
+    { version: '2.0.0', outputFormat: '', includeSrsName: true },
     { version: '2.0.0', outputFormat: 'application/json' },
     { version: '2.0.0', outputFormat: '' },
-    // Some WFS implementations reject the optional KVP srsName parameter;
-    // the layer's native CRS is still used when omitted.
     { version: '2.0.0', outputFormat: '', bboxWithoutCrs: true },
-    { version: '2.0.0', outputFormat: '', includeSrsName: true },
+    { version: '1.1.0', outputFormat: 'application/json', includeSrsName: true },
+    { version: '1.1.0', outputFormat: '', includeSrsName: true },
     { version: '1.1.0', outputFormat: 'application/json' },
     { version: '1.1.0', outputFormat: '' },
     { version: '1.1.0', outputFormat: '', bboxWithoutCrs: true }
@@ -885,10 +998,59 @@ async function fetchWfs(typeName, bbox, maxFeatures = CONFIG.maxFeatures) {
     } catch (error) {
       errors.push(`${variant.version}${variant.outputFormat ? ' JSON' : ' GML'}: ${error.message}`);
       // Do not retry an identical network/CORS failure four times.
-      if (/No se puede conectar con el servicio cartográfico/.test(error.message)) break;
+      if (/No se puede conectar con el servicio cartográfico|tiempo de espera agotado/i.test(error.message)) break;
     }
   }
   throw new Error(`No se pudo consultar ${typeName}. ${errors.join(' | ')}`);
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 12000, label = 'Consulta externa') {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted || (error && error.name === 'AbortError')) {
+      throw new Error(`${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function fetchTextWithTimeout(url, options = {}, timeoutMs = 12000, label = 'Consulta externa') {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    const body = await response.text();
+    return { response, body };
+  } catch (error) {
+    if (controller.signal.aborted || (error && error.name === 'AbortError')) {
+      throw new Error(`${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 12000, label = 'Consulta externa') {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    const data = await response.json();
+    return { response, data };
+  } catch (error) {
+    if (controller.signal.aborted || (error && error.name === 'AbortError')) {
+      throw new Error(`${label}: tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s).`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 function normalizeLayerText(value) {
@@ -3698,15 +3860,18 @@ async function requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant, b
     typename: typeName, cql_filter: cqlFilter
   });
   if (variant.outputFormat) params.set('outputformat', variant.outputFormat);
+  if (variant.includeSrsName) params.set('srsName', 'EPSG:25830');
   if (variant.version === '2.0.0') params.set('count', String(maxFeatures));
   else params.set('maxFeatures', String(maxFeatures));
-  let response;
+  let response, body;
   try {
-    response = await fetch(`${baseUrl}?${params.toString()}`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
-  } catch (_) {
+    ({ response, body } = await fetchTextWithTimeout(`${baseUrl}?${params.toString()}`, {
+      method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+    }, 8500, `WFS ${typeName}`));
+  } catch (error) {
+    if (/tiempo de espera agotado/i.test(error.message || '')) throw error;
     throw new Error('No se puede conectar con el WFS del ICV. Comprueba la conexión o un posible bloqueo CORS.');
   }
-  const body = await response.text();
   if (!response.ok) {
     const detail = wfsExceptionText(body);
     throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
@@ -3723,8 +3888,12 @@ async function requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant, b
 
 async function fetchWfsCql(typeName, cqlFilter, maxFeatures = 5000, baseUrl = CONFIG.wfsUrl) {
   const variants = [
+    { version: '2.0.0', outputFormat: 'application/json', includeSrsName: true },
+    { version: '2.0.0', outputFormat: '', includeSrsName: true },
     { version: '2.0.0', outputFormat: 'application/json' },
     { version: '2.0.0', outputFormat: '' },
+    { version: '1.1.0', outputFormat: 'application/json', includeSrsName: true },
+    { version: '1.1.0', outputFormat: '', includeSrsName: true },
     { version: '1.1.0', outputFormat: 'application/json' },
     { version: '1.1.0', outputFormat: '' }
   ];
@@ -3733,7 +3902,7 @@ async function fetchWfsCql(typeName, cqlFilter, maxFeatures = 5000, baseUrl = CO
     try { return await requestWfsCqlVariant(typeName, cqlFilter, maxFeatures, variant, baseUrl); }
     catch (error) {
       errors.push(`${variant.version}${variant.outputFormat ? ' JSON' : ' GML'}: ${error.message}`);
-      if (/No se puede conectar con el WFS del ICV/.test(error.message)) break;
+      if (/No se puede conectar con el WFS del ICV|tiempo de espera agotado/i.test(error.message)) break;
     }
   }
   throw new Error(`No se pudo consultar ${typeName} con el filtro indicado. ${errors.join(' | ')}`);
@@ -3785,16 +3954,17 @@ async function requestWfsFilteredVariant(typeName, filterXml, maxFeatures, varia
   params.set(variant.typeParameter || (variant.version === '2.0.0' ? 'typeNames' : 'typeName'), typeName);
   params.set('filter', filterXml);
   if (variant.outputFormat) params.set('outputFormat', variant.outputFormat);
+  if (variant.includeSrsName) params.set('srsName', 'EPSG:25830');
   params.set(variant.version === '2.0.0' ? 'count' : 'maxFeatures', String(maxFeatures));
-  let response;
+  let response, body;
   try {
-    response = await fetch(`${baseUrl}?${params.toString()}`, {
+    ({ response, body } = await fetchTextWithTimeout(`${baseUrl}?${params.toString()}`, {
       method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-    });
-  } catch (_) {
+    }, 8500, `WFS ${typeName}`));
+  } catch (error) {
+    if (/tiempo de espera agotado/i.test(error.message || '')) throw error;
     throw new Error('No se puede conectar con el WFS del ICV. Comprueba Internet o un posible bloqueo CORS.');
   }
-  const body = await response.text();
   if (!response.ok) {
     const detail = wfsExceptionText(body);
     throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
@@ -3811,10 +3981,14 @@ async function requestWfsFilteredVariant(typeName, filterXml, maxFeatures, varia
 
 async function fetchWfsFiltered(typeName, filterFactory, maxFeatures = 5000, cqlFallback = '', allowCqlFallback = true, baseUrl = CONFIG.wfsUrl) {
   const variants = [
+    { version: '2.0.0', typeParameter: 'typename', outputFormat: 'application/json', includeSrsName: true },
+    { version: '2.0.0', typeParameter: 'typename', outputFormat: '', includeSrsName: true },
+    { version: '2.0.0', typeParameter: 'typeNames', outputFormat: 'application/json', includeSrsName: true },
+    { version: '2.0.0', typeParameter: 'typeNames', outputFormat: '' , includeSrsName: true },
+    { version: '1.1.0', typeParameter: 'typeName', outputFormat: 'application/json', includeSrsName: true },
+    { version: '1.1.0', typeParameter: 'typeName', outputFormat: '', includeSrsName: true },
     { version: '2.0.0', typeParameter: 'typename', outputFormat: 'application/json' },
     { version: '2.0.0', typeParameter: 'typename', outputFormat: '' },
-    { version: '2.0.0', typeParameter: 'typeNames', outputFormat: 'application/json' },
-    { version: '2.0.0', typeParameter: 'typeNames', outputFormat: '' },
     { version: '1.1.0', typeParameter: 'typeName', outputFormat: 'application/json' },
     { version: '1.1.0', typeParameter: 'typeName', outputFormat: '' }
   ];
@@ -3832,7 +4006,7 @@ async function fetchWfsFiltered(typeName, filterFactory, maxFeatures = 5000, cql
       break;
     } catch (error) {
       errors.push(`${variant.version}${variant.outputFormat ? ' JSON' : ' GML'}: ${error.message}`);
-      if (/No se puede conectar con el WFS del ICV/.test(error.message)) break;
+      if (/No se puede conectar con el WFS del ICV|tiempo de espera agotado/i.test(error.message)) break;
     }
   }
   // Algunos despliegues WFS aceptan FES pero devuelven vacío para una
@@ -4246,9 +4420,20 @@ function locateRoadPointAtPk(roadFeatures, pkFeatures, idVial, targetKm, pkField
   const upperKmForDiagnostics = markers.filter(marker => marker.km > targetKm + 0.0005).reduce((min, marker) => Math.min(min, marker.km), Infinity);
   const lowerDiag = markers.filter(marker => marker.km === lowerKmForDiagnostics);
   const upperDiag = markers.filter(marker => marker.km === upperKmForDiagnostics);
+  const graphCoordinates = graph.nodes.map(node => node.xy).filter(point => Array.isArray(point) && point.every(Number.isFinite));
+  const axisBounds = graphCoordinates.length ? {
+    minX: Math.min(...graphCoordinates.map(point => point[0])),
+    minY: Math.min(...graphCoordinates.map(point => point[1])),
+    maxX: Math.max(...graphCoordinates.map(point => point[0])),
+    maxY: Math.max(...graphCoordinates.map(point => point[1]))
+  } : null;
   const diagnostics = {
     graphSegments: graph.segments.length,
     graphComponents: roadGraphComponentCount(graph),
+    lowerMarkerXY: lowerDiag[0] ? lowerDiag[0].xy.map(value => Number(value.toFixed(2))) : null,
+    upperMarkerXY: upperDiag[0] ? upperDiag[0].xy.map(value => Number(value.toFixed(2))) : null,
+    axisBounds,
+    sampleAxisXY: graphCoordinates.slice(0, 3).map(point => point.map(value => Number(value.toFixed(2)))),
     lowerPk: Number.isFinite(lowerKmForDiagnostics) ? lowerKmForDiagnostics : null,
     upperPk: Number.isFinite(upperKmForDiagnostics) ? upperKmForDiagnostics : null,
     lowerSnapMeters: lowerDiag.length ? Math.min(...lowerDiag.map(marker => nearestRoadSnapDistance(graph, marker))) : null,
@@ -4392,11 +4577,10 @@ async function discoverRoadPkSchema() {
     try {
       const params = new URLSearchParams({ service: 'WFS', version: variant.version, request: 'DescribeFeatureType' });
       params.set(variant.parameter, 'CatalogoViarioCV.PKs');
-      const response = await fetch(`${CONFIG.wfsUrl}?${params.toString()}`, {
+      const { response, body: xmlText } = await fetchTextWithTimeout(`${CONFIG.wfsUrl}?${params.toString()}`, {
         method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-      });
+      }, 5000, 'Esquema de PK del ICV');
       if (!response.ok) continue;
-      const xmlText = await response.text();
       const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
       if (xml.querySelector('parsererror')) continue;
       schemaFields = [...new Set(Array.from(xml.getElementsByTagNameNS('*', 'element'))
@@ -4638,7 +4822,10 @@ async function searchRoadPk(name, pkText) {
         const topologyInfo = Number.isFinite(diag.graphComponents)
           ? ` La red quedó en ${diag.graphComponents} componentes; se ajustaron ${diag.endpointSnapCount || 0} extremos hasta ${diag.connectionToleranceMeters || 4} m (ajuste máximo ${Number(diag.maxEndpointSnapMeters || 0).toFixed(2)} m).`
           : '';
-        failures.push(`${routeGroup.name}: hitos candidatos ${markerInfo}; se consultó el corredor espacial incluyendo tramos intermedios y se recuperaron ${usableLines.length} líneas válidas.${snapInfo}${topologyInfo} No se sustituyó el eje por una línea entre hitos ni por otra vía.`);
+        const coordinateInfo = diag.axisBounds && diag.lowerMarkerXY && diag.upperMarkerXY
+          ? ` Coordenadas UTM30 de los hitos: ${diag.lowerMarkerXY.join(', ')} / ${diag.upperMarkerXY.join(', ')}; extensión del eje recuperado: X ${Math.round(diag.axisBounds.minX)}–${Math.round(diag.axisBounds.maxX)}, Y ${Math.round(diag.axisBounds.minY)}–${Math.round(diag.axisBounds.maxY)}.`
+          : '';
+        failures.push(`${routeGroup.name}: hitos candidatos ${markerInfo}; se consultó el corredor espacial incluyendo tramos intermedios y se recuperaron ${usableLines.length} líneas válidas.${snapInfo}${topologyInfo}${coordinateInfo} No se sustituyó el eje por una línea entre hitos ni por otra vía.`);
       }
     } catch (error) {
       failures.push(`${routeGroup.name}: ${error.message}`);
@@ -4672,9 +4859,10 @@ async function discoverPathNameFields(layer) {
     try {
       const params = new URLSearchParams({ service: 'WFS', version: variant.version, request: 'DescribeFeatureType' });
       params.set(variant.parameter, layer.name);
-      const response = await fetch(`${CONFIG.wfsUrl}?${params.toString()}`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+      const { response, body: xmlText } = await fetchTextWithTimeout(`${CONFIG.wfsUrl}?${params.toString()}`, {
+        method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+      }, 5000, 'Esquema de caminos del ICV');
       if (!response.ok) continue;
-      const xmlText = await response.text();
       const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
       if (xml.querySelector('parsererror')) continue;
       schemaFields = Array.from(xml.getElementsByTagNameNS('*', 'element'))
@@ -4736,7 +4924,7 @@ async function fetchNamedPathFeatures(layer, requestedName) {
         }));
       } catch (error) {
         errors.push(`${field}: ${error.message}`);
-        if (/No se puede conectar con el WFS del ICV/.test(error.message)) break;
+        if (/No se puede conectar con el WFS del ICV|tiempo de espera agotado/i.test(error.message)) break;
       }
     }
   }
@@ -4828,9 +5016,10 @@ async function discoverNtvLineLayers() {
     try {
       let layerRows = [];
       if (root.dynamic) {
-        const response = await fetch(`${root.url}?f=json`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+        const { response, data: service } = await fetchJsonWithTimeout(`${root.url}?f=json`, {
+          method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+        }, 5000, 'Descubrimiento del Nomenclàtor');
         if (!response.ok) throw new Error(`HTTP ${response.status} al enumerar capas del Nomenclàtor`);
-        const service = await response.json();
         if (service.error) throw new Error(service.error.message || 'error REST al enumerar capas');
         layerRows = ntvLineLayerEntries(service);
         // If the root metadata is incomplete, still try the known 1:250.000 line layer.
@@ -4841,9 +5030,10 @@ async function discoverNtvLineLayers() {
 
       const metadataRows = await Promise.all(layerRows.map(async layer => {
         try {
-          const response = await fetch(`${root.url}/${layer.id}?f=json`, { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+          const { response, data: metadata } = await fetchJsonWithTimeout(`${root.url}/${layer.id}?f=json`, {
+            method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+          }, 5000, `Metadatos ${layer.name || layer.id} del Nomenclàtor`);
           if (!response.ok) return null;
-          const metadata = await response.json();
           if (metadata.error) return null;
           if (metadata.geometryType && metadata.geometryType !== 'esriGeometryPolyline') return null;
           if (!ntvLayerHasRequiredFields(metadata)) return null;
@@ -5065,16 +5255,15 @@ async function queryNtvArcgisWhere(where, requestedName) {
           params.set('resultOffset', String(offset));
           params.set('resultRecordCount', String(pageSize));
         }
-        let response;
+        let response, data;
         try {
-          response = await fetch(`${layer.url}?${params.toString()}`, {
+          ({ response, data } = await fetchJsonWithTimeout(`${layer.url}?${params.toString()}`, {
             method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-          });
-        } catch (_) {
-          throw new Error(`No se ha podido conectar con ${layer.layerName} del Nomenclàtor (posible conexión o CORS).`);
+          }, 6000, `Consulta ${layer.layerName} del Nomenclàtor`));
+        } catch (error) {
+          throw new Error(`No se ha podido consultar ${layer.layerName} del Nomenclàtor: ${error.message || 'conexión o CORS'}`);
         }
         if (!response.ok) throw new Error(`${layer.layerName} respondió HTTP ${response.status}.`);
-        const data = await response.json();
         if (data.error) throw new Error(`${layer.layerName}: ${data.error.message || 'error REST sin detalle'}`);
         const rows = Array.isArray(data.features) ? data.features : [];
         rows.forEach((feature, index) => {
@@ -5355,7 +5544,7 @@ async function searchPathPkNtv(name, targetKm, municipalityFilter = '') {
     const longest = lengths.length ? Math.max(...lengths) : 0;
     throw new Error(`El Nomenclátor reconoce «${name}» en una capa lineal, pero ninguna geometría alcanza el PK ${formatPk(targetKm)}. Longitud máxima recuperada: ${(longest / 1000).toFixed(2)} km.`);
   }
-  const resolved = await mapWithConcurrency(unique, 6, async candidate => {
+  const resolved = await mapWithConcurrency(unique, 2, async candidate => {
     const municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
     const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
     const { xy: _xy, ...result } = candidate;
@@ -5397,16 +5586,15 @@ async function municipalityAtPoint(point) {
     returnExceededLimitFeatures: 'false',
     f: 'json'
   });
-  let response;
+  let response, data;
   try {
-    response = await fetch(`${MUNICIPALITY_QUERY_URL}?${params.toString()}`, {
+    ({ response, data } = await fetchJsonWithTimeout(`${MUNICIPALITY_QUERY_URL}?${params.toString()}`, {
       method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-    });
-  } catch (_) {
-    throw new Error('No se ha podido consultar el servicio de municipios del ICV (posible conexión o CORS).');
+    }, 5500, 'Consulta de municipio ICV'));
+  } catch (error) {
+    throw new Error(`No se ha podido consultar el servicio de municipios del ICV: ${error.message || 'conexión o CORS'}`);
   }
   if (!response.ok) throw new Error(`El servicio de municipios respondió HTTP ${response.status}.`);
-  const data = await response.json();
   if (data.error) throw new Error(data.error.message || 'El servicio de municipios del ICV devolvió un error.');
   const attributes = data.features && data.features[0] && data.features[0].attributes;
   if (!attributes) return null;
@@ -5436,7 +5624,7 @@ async function mapWithConcurrency(items, limit, mapper) {
   return results;
 }
 
-// V50/V51: la cartografía vectorial oficial CV05 (1:5.000) publica la capa
+// V50/V51/V53: la cartografía vectorial oficial CV05 (1:5.000) publica la capa
 // CV05ComuRed. Sus campos TEXTO e ID_TOPO enlazan la geometría con el NTV;
 // FICHA clasifica el elemento lineal. Es la fuente de mayor detalle para
 // caminos locales que no aparecen en las capas generalizadas del Nomenclátor.
@@ -5468,11 +5656,10 @@ async function discoverCv05ComuRedLayer() {
     try {
       const params = new URLSearchParams({ service: 'WFS', request: 'GetCapabilities' });
       if (variant.version) params.set('version', variant.version);
-      const response = await fetch(`${serviceUrl}?${params.toString()}`, {
+      const { response, body: xmlText } = await fetchTextWithTimeout(`${serviceUrl}?${params.toString()}`, {
         method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-      });
+      }, 4500, 'Descubrimiento CV05');
       if (!response.ok) { errors.push(`GetCapabilities ${variant.version || 'predeterminada'}: HTTP ${response.status}`); continue; }
-      const xmlText = await response.text();
       const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
       if (xml.querySelector('parsererror')) { errors.push(`GetCapabilities ${variant.version || 'predeterminada'}: XML no válido`); continue; }
       if (isServiceException(xml)) { errors.push(`GetCapabilities ${variant.version || 'predeterminada'}: ${wfsExceptionText(xmlText)}`); continue; }
@@ -5480,7 +5667,10 @@ async function discoverCv05ComuRedLayer() {
         const name = getXmlChildText(featureType, 'Name');
         if (name && normalized(name).endsWith('cv05comured')) advertised.push(name);
       }
-      if (advertised.length) break;
+      // A valid GetCapabilities document is authoritative for that service:
+      // if CV05ComuRed is absent, repeat requests with other WFS versions will
+      // not make a disabled layer appear. Stop rather than wasting 3 more waits.
+      if (advertised.length || xml.getElementsByTagNameNS('*', 'FeatureType').length) break;
     } catch (error) {
       errors.push(`GetCapabilities ${variant.version || 'predeterminada'}: ${error.message || error}`);
     }
@@ -5500,11 +5690,10 @@ async function discoverCv05ComuRedLayer() {
       try {
         const params = new URLSearchParams({ service: 'WFS', version: variant.version, request: 'DescribeFeatureType' });
         params.set(variant.parameter, typeName);
-        const response = await fetch(`${serviceUrl}?${params.toString()}`, {
+        const { response, body: xmlText } = await fetchTextWithTimeout(`${serviceUrl}?${params.toString()}`, {
           method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-        });
+        }, 6500, 'Esquema CV05');
         if (!response.ok) { schemaErrors.push(`${typeName} (${variant.version}): HTTP ${response.status}`); continue; }
-        const xmlText = await response.text();
         const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
         if (xml.querySelector('parsererror') || isServiceException(xml)) {
           schemaErrors.push(`${typeName} (${variant.version}): ${wfsExceptionText(xmlText) || 'respuesta XML no válida'}`);
@@ -5584,7 +5773,7 @@ async function fetchCv05NamedPathFeatures(requestedName) {
       found.push(...rows);
     } catch (error) {
       errors.push(error.message || String(error));
-      if (/No se puede conectar con el WFS del ICV/i.test(error.message || '')) break;
+      if (/No se puede conectar con el WFS del ICV|tiempo de espera agotado/i.test(error.message || '')) break;
     }
   }
   const unique = uniqueFeaturesByGeometry(found).filter(feature => {
@@ -5750,7 +5939,10 @@ function osmNameMatchesRequested(actual, requestedName) {
 }
 
 function osmPathOfficialReferenceAnchor(name, municipalityFilter) {
-  const municipality = normalizeSearchName(municipalityFilter);
+  // Split the raw input before normalization: normalizeSearchName removes
+  // commas and parentheses, so normalizing first would turn "Rojales, Alicante"
+  // into "rojales alicante" and prevent the documented local anchor from matching.
+  const municipality = normalizeSearchName(String(municipalityFilter || '').split(/[,·(]/)[0]).trim();
   const normalizedName = normalizeNtvSearchName(name);
   if (municipality === 'rojales' && ['cami del raso', 'cami el raso'].includes(normalizedName)) {
     return {
@@ -5771,7 +5963,7 @@ function osmWayNearOfficialReference(way, anchor) {
   return Boolean(projection && projection.distance <= anchor.maxDistanceMeters);
 }
 
-function osmNamedWayPathEligible(way, requestedName) {
+function osmNamedWayPathEligible(way, requestedName, allowDocumentedResidential = false) {
   if (!way || way.type !== 'way' || !Array.isArray(way.geometry) || way.geometry.length < 2) return false;
   const tags = way.tags || {};
   const names = [tags.name, tags['name:es'], tags['name:ca'], tags.alt_name, tags.official_name, tags.loc_name, tags.old_name]
@@ -5781,7 +5973,7 @@ function osmNamedWayPathEligible(way, requestedName) {
   // Camino exacto y clase rural/de comunicación. Se admite tertiary porque
   // caminos rurales asfaltados pueden estar clasificados así en OSM; se excluye
   // residential para no transformar calles de urbanización en caminos.
-  if (!['track', 'path', 'bridleway', 'footway', 'cycleway', 'unclassified', 'service', 'road', 'tertiary', 'tertiary_link', 'secondary'].includes(highway)) return false;
+  if (!['track', 'path', 'bridleway', 'footway', 'cycleway', 'unclassified', 'service', 'road', 'tertiary', 'tertiary_link', 'secondary', ...(allowDocumentedResidential ? ['residential'] : [])].includes(highway)) return false;
   if (highway === 'footway' && ['sidewalk', 'crossing'].includes(String(tags.footway || '').toLowerCase())) return false;
   if (highway === 'cycleway' && ['lane', 'opposite_lane', 'shared_lane'].includes(String(tags.cycleway || '').toLowerCase())) return false;
   if (highway === 'service' && ['parking_aisle', 'driveway', 'emergency_access'].includes(String(tags.service || '').toLowerCase())) return false;
@@ -5800,11 +5992,10 @@ async function municipalityBoundsByName(municipalityFilter) {
     outSR: '4326',
     f: 'json'
   });
-  const response = await fetch(`${MUNICIPALITY_QUERY_URL}?${params.toString()}`, {
+  const { response, data } = await fetchJsonWithTimeout(`${MUNICIPALITY_QUERY_URL}?${params.toString()}`, {
     method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-  });
+  }, 5500, `Límite municipal de ${name}`);
   if (!response.ok) throw new Error(`El servicio de municipios respondió HTTP ${response.status} al obtener el área de ${name}.`);
-  const data = await response.json();
   if (data.error) throw new Error(data.error.message || 'El servicio de municipios no pudo recuperar el límite municipal.');
   const feature = (data.features || []).find(item => item.geometry);
   if (!feature) throw new Error(`No se ha encontrado el polígono municipal de «${name}» en el servicio del ICV.`);
@@ -5829,22 +6020,32 @@ async function municipalityBoundsByName(municipalityFilter) {
   };
 }
 
-function buildOverpassNamedWayQueries(name, municipalityFilter, bounds = null) {
+function buildOverpassNamedWayQueries(name, municipalityFilter, bounds = null, officialAnchor = null) {
   const aliases = osmPathNameAliases(name);
   const nameRegex = `^(${aliases.map(escapeOverpassRegex).join('|')})$`;
   const fields = ['name', 'name:es', 'name:ca', 'alt_name', 'official_name', 'loc_name', 'old_name'];
-  const areaClauses = fields.map(field => `way(area.searchArea)["${field}"~"${nameRegex}",i];`).join('');
-  const queries = [{
-    kind: 'area',
-    query: `[out:json][timeout:35];rel["boundary"="administrative"]["name"~"^${escapeOverpassRegex(municipalityFilter)}$",i]->.municipality;map_to_area.municipality->.searchArea;(${areaClauses});out body geom;`
-  }];
-  if (bounds) {
-    const south = bounds.south.toFixed(6), west = bounds.west.toFixed(6);
-    const north = bounds.north.toFixed(6), east = bounds.east.toFixed(6);
-    const bboxClauses = fields.map(field => `way(${south},${west},${north},${east})["${field}"~"${nameRegex}",i];`).join('');
-    queries.push({ kind: 'municipal-bbox', query: `[out:json][timeout:35];(${bboxClauses});out body geom;` });
+  let bbox = null;
+  let kind = 'municipal-bbox';
+  if (officialAnchor && Array.isArray(officialAnchor.xy)) {
+    // The municipal plan publishes a precise reference for Camino El Raso.
+    // Query a small local window around that point instead of asking Overpass
+    // to resolve a municipality relation or loading the whole municipality.
+    const center = utm30ToLonLat(officialAnchor.xy[0], officialAnchor.xy[1]);
+    const deltaLat = 1200 / 111320;
+    const deltaLon = 1200 / (111320 * Math.cos(center[1] * Math.PI / 180));
+    bbox = { south: center[1] - deltaLat, west: center[0] - deltaLon, north: center[1] + deltaLat, east: center[0] + deltaLon };
+    kind = 'municipal-anchor-window';
+  } else if (bounds) {
+    bbox = bounds;
   }
-  return queries;
+  if (bbox) {
+    const south = Number(bbox.south).toFixed(6), west = Number(bbox.west).toFixed(6);
+    const north = Number(bbox.north).toFixed(6), east = Number(bbox.east).toFixed(6);
+    const clauses = fields.map(field => `way(${south},${west},${north},${east})["${field}"~"${nameRegex}",i];`).join('');
+    return [{ kind, query: `[out:json][timeout:10];(${clauses});out body geom;` }];
+  }
+  const areaClauses = fields.map(field => `way(area.searchArea)["${field}"~"${nameRegex}",i];`).join('');
+  return [{ kind: 'area', query: `[out:json][timeout:10];rel["boundary"="administrative"]["name"~"^${escapeOverpassRegex(municipalityFilter)}$",i]->.municipality;map_to_area.municipality->.searchArea;(${areaClauses});out body geom;` }];
 }
 
 async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
@@ -5852,31 +6053,39 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
     throw new Error('La búsqueda cartográfica complementaria de OpenStreetMap requiere que se indique el término municipal para evitar homónimos.');
   }
   const errors = [];
-  let bounds = null;
-  try { bounds = await municipalityBoundsByName(municipalityFilter); }
-  catch (error) { errors.push(`Límite municipal ICV: ${error.message || error}`); }
-  const queryVariants = buildOverpassNamedWayQueries(name, municipalityFilter, bounds);
   const officialAnchor = osmPathOfficialReferenceAnchor(name, municipalityFilter);
+  let bounds = null;
+  // The municipal reference is more precise than a whole-area relation lookup;
+  // use it directly for this documented local name and avoid an unnecessary
+  // network request that used to leave the search running indefinitely.
+  if (!officialAnchor) {
+    try { bounds = await municipalityBoundsByName(municipalityFilter); }
+    catch (error) { errors.push(`Límite municipal ICV: ${error.message || error}`); }
+  }
+  const queryVariants = buildOverpassNamedWayQueries(name, municipalityFilter, bounds, officialAnchor);
   const endpoints = [
     'https://overpass-api.de/api/interpreter',
     'https://overpass.kumi.systems/api/interpreter'
   ];
   let ways = [];
   let usedQuery = '';
+  const searchDeadline = Date.now() + 14500;
   for (const endpoint of endpoints) {
     for (const variant of queryVariants) {
+      const remaining = searchDeadline - Date.now();
+      if (remaining <= 1000) break;
       try {
-        const response = await fetch(endpoint, {
+        const timeoutMs = Math.min(7200, remaining);
+        const { response, data } = await fetchJsonWithTimeout(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
           body: `data=${encodeURIComponent(variant.query)}`,
           cache: 'no-store'
-        });
+        }, timeoutMs, endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass');
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
         if (data.remark) throw new Error(String(data.remark).slice(0, 220));
         const returned = (data.elements || []).filter(way =>
-          osmNamedWayPathEligible(way, name) && osmWayNearOfficialReference(way, officialAnchor)
+          osmNamedWayPathEligible(way, name, Boolean(officialAnchor)) && osmWayNearOfficialReference(way, officialAnchor)
         );
         if (returned.length) {
           ways = returned;
@@ -5888,7 +6097,7 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
         errors.push(`${endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass'} (${variant.kind}): ${error.message || error}`);
       }
     }
-    if (ways.length) break;
+    if (ways.length || Date.now() >= searchDeadline) break;
   }
   if (!ways.length) {
     throw new Error(`OpenStreetMap tampoco ha devuelto una geometría lineal de camino con el nombre exacto «${name}» dentro de «${municipalityFilter}». ${errors.slice(-4).join(' | ')}`);
@@ -5936,7 +6145,7 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
   }
   const unique = uniqueByCoordinates(provisional, 2);
   if (!unique.length) throw new Error(`OpenStreetMap ha encontrado la vía «${name}» en «${municipalityFilter}», pero ninguna geometría conectada alcanza ${formatPk(targetKm)}.`);
-  const resolved = await mapWithConcurrency(unique, 6, async candidate => {
+  const resolved = await mapWithConcurrency(unique, 2, async candidate => {
     const municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
     const label = municipality ? [municipality.name, municipality.province].filter(Boolean).join(' · ') : 'Municipio no disponible';
     const { xy: _xy, ...result } = candidate;
@@ -5952,10 +6161,27 @@ async function searchPathPkOsm(name, targetKm, municipalityFilter = '') {
   return filtered.sort((a, b) => String(a.municipality).localeCompare(String(b.municipality), 'es'));
 }
 
-async function searchPathPk(name, pkText, municipalityFilter = '') {
+async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
   const targetKm = parseSearchPkKm(pkText);
   const distanceMeters = targetKm * 1000;
   const sourceErrors = [];
+  const hasOfficialLocalAnchor = Boolean(osmPathOfficialReferenceAnchor(name, municipalityFilter));
+  let osmAttempted = false;
+
+  // For Camino El Raso in Rojales, CV05ComuRed is known not to be advertised
+  // by the live WFS and the NTV does not currently return a line. Try the
+  // bounded local OSM query first, anchored to the official municipal plan
+  // coordinate; this avoids waiting through failed official endpoints before
+  // using the documented supplementary geometry source.
+  if (hasOfficialLocalAnchor) {
+    osmAttempted = true;
+    try {
+      const osmResults = await searchPathPkOsm(name, targetKm, municipalityFilter);
+      if (osmResults.length) return osmResults;
+    } catch (error) {
+      sourceErrors.push(`OpenStreetMap (consulta local acotada): ${error.message || String(error)}`);
+    }
+  }
 
   try {
     const cv05Results = await searchPathPkCv05(name, targetKm, municipalityFilter);
@@ -6053,12 +6279,29 @@ async function searchPathPk(name, pkText, municipalityFilter = '') {
 
   // Complemento explícitamente no oficial. Consulta por nombre exacto dentro
   // del municipio y verifica de nuevo el municipio del punto PK con el ICV.
-  try {
-    const osmResults = await searchPathPkOsm(name, targetKm, municipalityFilter);
-    if (osmResults.length) return osmResults;
-  } catch (error) { sourceErrors.push(`OpenStreetMap: ${error.message || String(error)}`); }
+  if (!osmAttempted) {
+    try {
+      const osmResults = await searchPathPkOsm(name, targetKm, municipalityFilter);
+      if (osmResults.length) return osmResults;
+    } catch (error) { sourceErrors.push(`OpenStreetMap: ${error.message || String(error)}`); }
+  }
 
   throw new Error(`No se ha podido localizar «${name}» con una geometría lineal verificable en el municipio «${municipalityFilter || 'no indicado'}». ${sourceErrors.join(' ')}`);
+}
+
+async function searchPathPk(name, pkText, municipalityFilter = '') {
+  const timeoutMs = 35000;
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(
+      `La búsqueda de «${name}» ha superado el límite de ${Math.round(timeoutMs / 1000)} segundos. Se ha detenido la espera para que puedas volver a intentarlo; puede que alguna fuente cartográfica externa esté lenta o no responda.`
+    )), timeoutMs);
+  });
+  try {
+    return await Promise.race([searchPathPkInternal(name, pkText, municipalityFilter), timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 function setManualSearchStatus(message, tone = 'muted') {

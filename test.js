@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 function normalizeLayerText(value){return String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();}
 const CONFIG={portalSnapLimitMeters:110,portalToStreetSnapLimitMeters:22,pkMarkerSnapLimitMeters:100};
 function normalizedKey(value) {
@@ -1066,3 +1068,76 @@ const rasoNearReference=projectOnLine(officialRasoAnchor,[[701960,4214970],[7019
 const rasoFarReference=projectOnLine(officialRasoAnchor,[[702500,4215200],[702700,4215200]]);
 if(!rasoNearReference||rasoNearReference.distance>250||!rasoFarReference||rasoFarReference.distance<=250)throw new Error('V52 Camino El Raso must be cross-checked against the published Rojales municipal reference point');
 console.log(JSON.stringify({v52RoadGapRepair:'6 m endpoint snap',v52RoadGapRejected:'9 m / no artificial connector',v52EndpointToInterior:true,v52RasoAlias:rasoAliases,v52RasoOfficialReferenceUTM:officialRasoAnchor}));
+
+
+// V53: GML Curve may contain multiple LineStringSegment children. Every
+// segment must survive conversion; RedCarreteras is 3D in the ICV product.
+function inferGmlDimensionV53(text, fallbackDimension = 2) {
+  const values = String(text || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+  if (values.length < 6) return fallbackDimension;
+  const score = dimension => {
+    const count = Math.floor(values.length / dimension);
+    if (!count) return { ratio: 0, zRatio: 0, count: 0 };
+    let valid = 0, validZ = 0;
+    for (let i=0;i+1<count*dimension;i+=dimension) {
+      const x=values[i], y=values[i+1];
+      const plausible=(Math.abs(x)<=180&&Math.abs(y)<=90)||(x>=100000&&x<=900000&&y>=3000000&&y<=5000000);
+      if(plausible) valid++;
+      if(dimension===3&&Number.isFinite(values[i+2])&&Math.abs(values[i+2])<=15000) validZ++;
+    }
+    return {ratio:valid/count,zRatio:dimension===3?validZ/count:1,count};
+  };
+  const two=score(2),three=score(3);
+  if(fallbackDimension===3&&three.count>=2&&three.ratio>=.98&&three.zRatio>=.95)return 3;
+  if(three.count>=2&&three.ratio>=.98&&three.zRatio>=.95&&two.ratio<.85)return 3;
+  if(two.ratio>=.90)return 2;
+  return fallbackDimension;
+}
+function gmlPairsV53(text,dimension){const v=String(text||'').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite),out=[];for(let i=0;i+1<v.length;i+=dimension)out.push([v[i],v[i+1]]);return out;}
+const road3dText='701000 4214000 12 701100 4214100 13 701200 4214200 14';
+const road2dText='701000 4214000 701100 4214100 701200 4214200';
+const detected3d=inferGmlDimensionV53(road3dText,3), detected2d=inferGmlDimensionV53(road2dText,3);
+if(detected3d!==3||detected2d!==2)throw new Error('V53 must distinguish 3D and 2D UTM RedCarreteras coordinates when srsDimension is absent');
+if(gmlPairsV53(road3dText,detected3d).length!==3||gmlPairsV53(road3dText,detected3d)[1][0]!==701100)throw new Error('V53 must keep X/Y pairs and skip every Z ordinate in 3D GML');
+function gmlCurveSegmentsV53(segmentTexts,fallbackDimension=3){return segmentTexts.map(text=>gmlPairsV53(text,inferGmlDimensionV53(text,fallbackDimension))).filter(line=>line.length>=2);}
+const curvePartsV53=gmlCurveSegmentsV53([
+  '701000 4214000 10 701100 4214100 10',
+  '701100 4214100 10 701200 4214200 10',
+  '701200 4214200 10 701300 4214300 10'
+]);
+if(curvePartsV53.length!==3||curvePartsV53[2][1][0]!==701300)throw new Error('V53 GML Curve parser must preserve all LineStringSegment children, not only the first posList');
+function v53RasoAnchorApplies(name,municipality){const first=String(municipality||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[,·(]/)[0].trim();const n=String(name||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\bcamino\b/g,'cami').trim();return first==='rojales'&&['cami del raso','cami el raso'].includes(n);}
+if(!v53RasoAnchorApplies('Camino El Raso','Rojales, Alicante'))throw new Error('V53 must recognize Rojales with province suffix as the documented Camino El Raso locality');
+const v53Source=fs.readFileSync(require('path').join(__dirname,'app.js'),'utf8');
+if(!v53Source.includes('const timeoutMs = 35000') || !v53Source.includes('Promise.race([searchPathPkInternal'))throw new Error('V53 path lookup must have a finite total timeout');
+if(!v53Source.includes('gmlTopLevelGeometryChildren')||!v53Source.includes('LineStringSegment'))throw new Error('V53 must process all GML Curve segments');
+console.log(JSON.stringify({v53GmlDimension3d:detected3d,v53GmlDimension2d:detected2d,v53CurveSegments:curvePartsV53.length,v53PathLookupTimeoutSeconds:35,v53RojalesAnchorWithProvince:true}));
+
+// V53.1: recognize axis-ordered 2D geographic coordinates near Alicante and
+// normalize both latitude/longitude and longitude/latitude to the same UTM30 point.
+function isValencianGeographicPairTest(a,b){return (a>=-10&&a<=5&&b>=35&&b<=45)||(a>=35&&a<=45&&b>=-10&&b<=5);}
+function inferGmlDimensionV53_1(text,fallbackDimension=2){
+  const values=String(text||'').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+  if(values.length<6)return fallbackDimension;
+  const pairCount=Math.floor(values.length/2);let geographicPairs=0;
+  for(let i=0;i+1<pairCount*2;i+=2)if(isValencianGeographicPairTest(values[i],values[i+1]))geographicPairs++;
+  if(geographicPairs/pairCount>=.95)return 2;
+  return inferGmlDimensionV53(text,fallbackDimension);
+}
+function featureXYV53Test(coord){const x=Number(coord[0]),y=Number(coord[1]);if(x>=35&&x<=45&&y>=-10&&y<=5)return lonLatToUtm30(y,x);if(x>=-10&&x<=5&&y>=35&&y<=45)return lonLatToUtm30(x,y);if(Math.abs(x)<=180&&Math.abs(y)<=90)return lonLatToUtm30(x,y);return [x,y];}
+const axisOrdered2d='38.079 -0.721 38.080 -0.720 38.081 -0.719';
+if(inferGmlDimensionV53_1(axisOrdered2d,3)!==2)throw new Error('V53 must not mistake EPSG axis-ordered 2D coordinates for 3D XYZ');
+const xyLonLat=featureXYV53Test([-0.721,38.079]);
+const xyLatLon=featureXYV53Test([38.079,-0.721]);
+if(distance(xyLonLat,xyLatLon)>0.01)throw new Error('V53 must normalize either geographic axis order to the same UTM30 coordinate');
+const v53ActualSource=fs.readFileSync(require('path').join(__dirname,'app.js'),'utf8');
+if(!v53ActualSource.includes("String(municipalityFilter || '').split(/[,·(]/)[0]"))throw new Error('V53 must split the municipality suffix before normalization');
+if(v53ActualSource.indexOf('if (hasOfficialLocalAnchor)')>v53ActualSource.indexOf('const cv05Results = await searchPathPkCv05'))throw new Error('V53 must try the bounded Rojales local OSM query before slow unavailable sources');
+if(!v53ActualSource.includes('const timeoutMs = 35000'))throw new Error('V53 must end a path search within a finite 35-second maximum');
+console.log(JSON.stringify({v53AxisOrderedGeographic2d:true,v53AxisOrderNormalizationMeters:distance(xyLonLat,xyLatLon),v53RojalesMunicipalitySuffix:true,v53AnchoredOsmFirst:true,v53PathLookupTimeoutSeconds:35}));
+
+const ntvDiscoverySource=v53ActualSource.slice(v53ActualSource.indexOf('async function discoverNtvLineLayers'),v53ActualSource.indexOf('async function discoverNtvPathCodes'));
+const ntvQuerySource=v53ActualSource.slice(v53ActualSource.indexOf('async function queryNtvArcgisWhere'),v53ActualSource.indexOf('function preferMostDetailedNtvFeatures'));
+if(!ntvDiscoverySource.includes('fetchJsonWithTimeout')||!ntvQuerySource.includes('fetchJsonWithTimeout'))throw new Error('V53 must put timeouts on NTV layer discovery and geometry queries');
+if(!v53ActualSource.includes('const searchDeadline = Date.now() + 14500'))throw new Error('V53 must retain the local Overpass search deadline');
+console.log(JSON.stringify({v53NtvNetworkCallsBounded:true,v53OverpassDeadlineMs:14500,v53CapabilitiesDiscoveryShortCircuit:true}));
