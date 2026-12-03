@@ -329,7 +329,9 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 .search-kind-choice label:has(input:checked) { border-color:var(--teal); background:var(--teal-pale); color:var(--teal-dark); }
 .search-kind-choice input { width:16px; height:16px; margin:0; accent-color:var(--teal); }
 .manual-search-fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-.path-search-fields .path-municipality-field { grid-column:1/-1; }
+.street-search-fields { grid-template-columns:1fr 1.35fr .65fr; }
+.street-search-fields .street-number-field { min-width:0; }
+@media (max-width:560px) { .street-search-fields { grid-template-columns:1fr 1fr; } .street-search-fields .search-field:first-child { grid-column:1/-1; } }
 .search-field { display:flex; flex-direction:column; gap:7px; min-width:0; }
 .search-field span { color:var(--ink-soft); font-size:10px; font-weight:750; }
 .search-field input { width:100%; min-width:0; min-height:46px; border:1px solid #dce7e3; border-radius:10px; padding:0 11px; background:#fff; color:var(--ink); font:inherit; font-size:12px; outline:none; }

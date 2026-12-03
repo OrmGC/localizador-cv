@@ -1148,7 +1148,8 @@ console.log(JSON.stringify({v53NtvNetworkCallsBounded:true,v55OverpassDeadlineMs
 const v54Source=fs.readFileSync(path.join(__dirname,'app.js'),'utf8');
 const v54Html=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
 if(v54Html.includes('searchPathMunicipality')||v54Source.includes("$('searchPathMunicipality')"))throw new Error('V54 must not require municipality before searching by path name');
-if(!v54Source.includes('municipalityGroups.size > 1')||!v54Source.includes('Continuar con este municipio'))throw new Error('V54 must show municipality selection after multiple municipal matches are returned');
+if(v54Html.includes('pathSearchFields')||v54Html.includes('searchPathName')||v54Html.includes('value="path"'))throw new Error('V58 manual search must remove the path-search option and fields');
+if(!v54Html.includes('value="street"')||!v54Html.includes('id="searchStreetMunicipality"')||!v54Html.includes('id="searchStreetName"')||!v54Html.includes('id="searchStreetNumber"'))throw new Error('V58 manual search must request locality, street name and portal number');
 if(!v54Source.includes('filterPathCandidatesByMunicipality(verified, municipalityFilter)'))throw new Error('V54 must retain only municipality-verified path candidates');
 if(!v54Source.includes('keepFeaturesNearPkMarkers')||!v54Source.includes('distantIdLinesDiscarded'))throw new Error('V54 road search must exclude remote same-id_vial geometries and expose diagnostics');
 if(!v54Source.includes('documented-local-reference')||!v54Source.includes('osmWayNearOfficialReference(way, officialAnchor)'))throw new Error('V54 must add a bounded local Camino El Raso fallback while avoiding unrelated residential ways');
@@ -1336,3 +1337,43 @@ const v57Chainage = v57Helpers.addReferenceChainageCandidates(v57SyntheticLine, 
 if (v57Chainage.length < 2) throw new Error(`V57 must derive 500 m candidates from all matching reference points, got ${v57Chainage.length}`);
 if (!v57Chainage.some(item => /Punto 3|Punto 4|Punto 5/.test(item.referenceLabel))) throw new Error('V57 chainage must retain legal-decree reference provenance');
 console.log(JSON.stringify({v57RojalesAnchor:true,v57ReferencePoints:v57Refs.length,v57LegalControlProjectionMeters:v57Best.distance,v57DocumentedChainageCandidates:v57Chainage.length,v57AliasSegmentGrouping:true}));
+
+
+// V58: manual search replaces paths with address lookup (locality, street, number).
+const v58App = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+const v58Html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+for (const token of ['async function searchStreetAddress(', 'async function searchStreetAddressCartoCiudad(', 'async function searchStreetAddressNominatim(', 'poblacion_filter: municipality', "url.searchParams.set('street', `${number} ${streetName}`)", "url.searchParams.set('city', municipality)", "type: 'street'"]) {
+  if (!v58App.includes(token)) throw new Error(`V58 manual street search missing ${token}`);
+}
+if (!v58Html.includes('value="street"') || !v58Html.includes('Localidad o municipio') || !v58Html.includes('Nombre de la calle') || !v58Html.includes('Número')) {
+  throw new Error('V58 street form must ask locality, street name and portal number');
+}
+if (v58Html.includes('value="path"') || v58Html.includes('searchPathName') || v58Html.includes('searchPathPk') || v58Html.includes('pathSearchFields')) {
+  throw new Error('V58 must remove manual path search controls');
+}
+if (!v58Html.includes('manualSearchResultValueLabel')) throw new Error('V58 result card must change from PK label to requested portal number for street results');
+
+const v58NormStreetStart = v58App.indexOf('function normalizeStreetForCompare(value) {');
+const v58NormStreetEnd = v58App.indexOf('\nfunction streetNamesCompatible', v58NormStreetStart);
+const v58NormSearchStart = v58App.indexOf('function normalizeSearchName(value) {');
+const v58NormSearchEnd = v58App.indexOf('\nfunction uniqueByCoordinates', v58NormSearchStart);
+const v58ManualStart = v58App.indexOf('function manualNormalizePortalNumber(value) {');
+const v58ManualEnd = v58App.indexOf('\nfunction manualAddressCandidateResult', v58ManualStart);
+if ([v58NormStreetStart,v58NormStreetEnd,v58NormSearchStart,v58NormSearchEnd,v58ManualStart,v58ManualEnd].some(i => i < 0)) throw new Error('V58 street matching helpers could not be located');
+const v58Context = { normalizeLayerText, normalizeStreetForCompare: null, normalizeSearchName: null,
+  cartoCiudadCandidateType: candidate => String(candidate && (candidate.type || candidate.entityType || candidate.tipo) || '').toLowerCase() };
+vm.runInNewContext(
+  `${v58App.slice(v58NormStreetStart,v58NormStreetEnd)}\n${v58App.slice(v58NormSearchStart,v58NormSearchEnd)}\n${v58App.slice(v58ManualStart,v58ManualEnd)}\nresult={manualNormalizePortalNumber,manualMunicipalityMatches,manualStreetNameMatches,manualCartoPortalNumber,manualCartoStreetCandidateMatches};`,
+  v58Context
+);
+const v58Street = v58Context.result;
+if (v58Street.manualNormalizePortalNumber('N.º 12 A') !== '12A' || v58Street.manualNormalizePortalNumber('12-A') !== '12A') throw new Error('V58 must normalize equivalent address-number formats');
+if (!v58Street.manualMunicipalityMatches('Rojales', 'Rojales') || v58Street.manualMunicipalityMatches('Guardamar del Segura', 'Rojales')) throw new Error('V58 must verify the requested municipality exactly');
+if (!v58Street.manualStreetNameMatches('CALLE MAYOR', 'Calle Mayor') || !v58Street.manualStreetNameMatches('MAYOR', 'Calle Mayor') || v58Street.manualStreetNameMatches('Calle Menor', 'Calle Mayor')) throw new Error('V58 must match street name variants while rejecting different streets');
+const v58Portal = {type:'portal',id:'portal-1',muni:'Rojales',address:'CALLE MAYOR',portalNumber:'12',extension:'A',lat:38.08,lng:-0.72};
+if (!v58Street.manualCartoStreetCandidateMatches(v58Portal,'Rojales','Calle Mayor','12 A')) throw new Error('V58 must accept a CartoCiudad portal with exact locality, street and number');
+if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Guardamar del Segura','Calle Mayor','12 A')) throw new Error('V58 must reject the same street/number in a different municipality');
+if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Rojales','Calle Mayor','14')) throw new Error('V58 must reject a different portal number');
+const v58StreetEntity = {type:'callejero',id:'street-1',muni:'Rojales',address:'CALLE MAYOR',lat:38.08,lng:-0.72};
+if (!v58Street.manualCartoStreetCandidateMatches(v58StreetEntity,'Rojales','Calle Mayor','12')) throw new Error('V58 may resolve a street entity only through its explicit portal-number find operation');
+console.log(JSON.stringify({v58ManualPathOptionRemoved:true,v58StreetFields:['locality','street','number'],v58ExactAddressMatching:true,v58MunicipalityVerified:true,v58PortalNumberVerified:true,v58CartoCiudadPrimary:true,v58NominatimFallback:true}));
