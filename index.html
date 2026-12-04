@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=59">
+  <link rel="manifest" href="./manifest.json?v=60">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=59">
+  <link rel="stylesheet" href="./styles.css?v=60">
 </head>
 <body>
   <div class="app-shell">
@@ -35,7 +35,7 @@
         <div class="intro-copy">
           <p class="eyebrow">POSICIÓN SOBRE EL TERRITORIO</p>
           <h2>¿Dónde estoy<br><em>exactamente?</em></h2>
-          <p class="intro-text"><span class="intro-text-desktop">Obtén tu ubicación por geolocalización o busca una carretera por PK y una dirección por localidad, calle y número.</span><span class="intro-text-mobile">GPS y cartografía oficial para localizar carreteras, calles, caminos y direcciones.</span></p>
+          <p class="intro-text"><span class="intro-text-desktop">Obtén tu ubicación por geolocalización o busca una carretera o camino por PK y una dirección por localidad, calle y número.</span><span class="intro-text-mobile">GPS y cartografía oficial para localizar carreteras, calles, caminos y direcciones.</span></p>
         </div>
         <div class="target-art" aria-hidden="true"><img class="hero-emblem" src="./localizador-cv-icon-512-v10.png" alt="Escudo de Localizador CV" width="512" height="512"></div>
       </section>
@@ -80,20 +80,25 @@
         <div class="panel-head">
           <div>
             <p class="eyebrow">BÚSQUEDA MANUAL</p>
-            <h2 id="manualSearchTitle">Buscar carretera o calle</h2>
+            <h2 id="manualSearchTitle">Buscar carretera, camino o calle</h2>
           </div>
           <span class="search-panel-icon" aria-hidden="true">⌕</span>
         </div>
-        <p class="search-intro">Busca un punto kilométrico de carretera o una dirección postal indicando localidad, calle y número.</p>
+        <p class="search-intro">Busca un punto kilométrico de carretera o camino, o una dirección postal indicando localidad, calle y número.</p>
         <fieldset class="search-kind-choice" aria-label="Tipo de vía que se desea buscar">
           <legend class="muted-label">¿Qué quieres buscar?</legend>
           <label><input type="radio" name="manualSearchType" value="road" checked> Carreteras</label>
+          <label><input type="radio" name="manualSearchType" value="path"> Caminos</label>
           <label><input type="radio" name="manualSearchType" value="street"> Calles</label>
         </fieldset>
         <form id="manualSearchForm" novalidate>
           <div class="manual-search-fields" id="roadSearchFields">
             <label class="search-field" for="searchRoadName"><span>Nombre de la carretera</span><input id="searchRoadName" name="roadName" type="text" autocomplete="off" placeholder="Ej. CV-70" required></label>
             <label class="search-field" for="searchRoadPk"><span>Punto kilométrico</span><input id="searchRoadPk" name="roadPk" type="text" inputmode="decimal" autocomplete="off" placeholder="Ej. 12+350" required></label>
+          </div>
+          <div class="manual-search-fields path-search-fields" id="pathSearchFields" hidden>
+            <label class="search-field" for="searchPathName"><span>Nombre del camino</span><input id="searchPathName" name="pathName" type="text" autocomplete="off" placeholder="Ej. Camino del Raso" disabled></label>
+            <label class="search-field" for="searchPathPk"><span>Punto kilométrico</span><input id="searchPathPk" name="pathPk" type="text" inputmode="decimal" autocomplete="off" placeholder="Ej. 0+500" disabled></label>
           </div>
           <div class="manual-search-fields street-search-fields" id="streetSearchFields" hidden>
             <label class="search-field" for="searchStreetMunicipality"><span>Localidad o municipio</span><input id="searchStreetMunicipality" name="streetMunicipality" type="text" autocomplete="address-level2" placeholder="Ej. Rojales" disabled></label>
@@ -103,7 +108,7 @@
           <p class="search-format-note" id="manualSearchFormatNote">Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros.</p>
           <button class="locate-button search-submit-button" id="manualSearchButton" type="submit"><span class="button-icon" aria-hidden="true">⌖</span><span id="manualSearchButtonText">Buscar carretera</span><span class="button-arrow" aria-hidden="true">→</span></button>
         </form>
-        <div class="gps-status search-status" id="manualSearchStatus" role="status" aria-live="polite"><span class="status-dot muted"></span><span id="manualSearchStatusText">Selecciona carreteras o calles e introduce los datos solicitados.</span></div>
+        <div class="gps-status search-status" id="manualSearchStatus" role="status" aria-live="polite"><span class="status-dot muted"></span><span id="manualSearchStatusText">Selecciona carretera, camino o calle e introduce los datos solicitados.</span></div>
         <div class="search-alternatives" id="manualSearchAlternatives" hidden></div>
       </section>
 
@@ -230,6 +235,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=59" defer></script>
+  <script src="./app.js?v=60" defer></script>
 </body>
 </html>

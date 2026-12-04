@@ -1147,8 +1147,8 @@ console.log(JSON.stringify({v53NtvNetworkCallsBounded:true,v55OverpassDeadlineMs
 // returned geometry has matches in several independently verified municipalities.
 const v54Source=fs.readFileSync(path.join(__dirname,'app.js'),'utf8');
 const v54Html=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
-if(v54Html.includes('searchPathMunicipality')||v54Source.includes("$('searchPathMunicipality')"))throw new Error('V54 must not require municipality before searching by path name');
-if(v54Html.includes('pathSearchFields')||v54Html.includes('searchPathName')||v54Html.includes('value="path"'))throw new Error('V58 manual search must remove the path-search option and fields');
+if(v54Html.includes('searchPathMunicipality')||v54Source.includes("$('searchPathMunicipality')"))throw new Error('V54/V60 must not require municipality before searching by path name');
+if(!v54Html.includes('pathSearchFields')||!v54Html.includes('searchPathName')||!v54Html.includes('value="path"'))throw new Error('V60 must restore the manual path-search option and fields');
 if(!v54Html.includes('value="street"')||!v54Html.includes('id="searchStreetMunicipality"')||!v54Html.includes('id="searchStreetName"')||!v54Html.includes('id="searchStreetNumber"'))throw new Error('V58 manual search must request locality, street name and portal number');
 if(!v54Source.includes('filterPathCandidatesByMunicipality(verified, municipalityFilter)'))throw new Error('V54 must retain only municipality-verified path candidates');
 if(!v54Source.includes('keepFeaturesNearPkMarkers')||!v54Source.includes('distantIdLinesDiscarded'))throw new Error('V54 road search must exclude remote same-id_vial geometries and expose diagnostics');
@@ -1339,7 +1339,7 @@ if (!v57Chainage.some(item => /Punto 3|Punto 4|Punto 5/.test(item.referenceLabel
 console.log(JSON.stringify({v57RojalesAnchor:true,v57ReferencePoints:v57Refs.length,v57LegalControlProjectionMeters:v57Best.distance,v57DocumentedChainageCandidates:v57Chainage.length,v57AliasSegmentGrouping:true}));
 
 
-// V58: manual search replaces paths with address lookup (locality, street, number).
+// V58/V60: manual street address search remains available; V60 restores manual path-by-PK search.
 const v58App = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
 const v58Html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
 for (const token of ['async function searchStreetAddress(', 'async function searchStreetAddressCartoCiudad(', 'async function searchStreetAddressNominatim(', 'poblacion_filter: municipality', "url.searchParams.set('street', `${number} ${streetName}`)", "url.searchParams.set('city', municipality)", "type: 'street'"]) {
@@ -1348,9 +1348,13 @@ for (const token of ['async function searchStreetAddress(', 'async function sear
 if (!v58Html.includes('value="street"') || !v58Html.includes('Localidad o municipio') || !v58Html.includes('Nombre de la calle') || !v58Html.includes('Número')) {
   throw new Error('V58 street form must ask locality, street name and portal number');
 }
-if (v58Html.includes('value="path"') || v58Html.includes('searchPathName') || v58Html.includes('searchPathPk') || v58Html.includes('pathSearchFields')) {
-  throw new Error('V58 must remove manual path search controls');
+if (!v58Html.includes('value="path"') || !v58Html.includes('id="searchPathName"') || !v58Html.includes('id="searchPathPk"') || !v58Html.includes('id="pathSearchFields"')) {
+  throw new Error('V60 must restore manual path name and PK controls');
 }
+if (!v58App.includes("async function searchPathPk(name, pkText, municipalityFilter = '')")) throw new Error('V60 must retain the corrected manual path search engine');
+if (!v58App.includes("await searchPathPk(name, requestedValue, '')")) throw new Error('V60 must search the path name first, without demanding the municipality before the search');
+if (!v58App.includes('search-municipality-continue') || !v58App.includes('selectedMunicipalityKey') || !v58App.includes('allCandidates')) throw new Error('V60 must offer municipality selection after path-name results and preserve the ability to change municipality');
+if (!v58App.includes("const isPath = result.type === 'path'")) throw new Error('V60 manual result card must distinguish a path from a road and a street');
 if (!v58Html.includes('manualSearchResultValueLabel')) throw new Error('V58 result card must change from PK label to requested portal number for street results');
 
 const v58NormStreetStart = v58App.indexOf('function normalizeStreetForCompare(value) {');
@@ -1376,12 +1380,18 @@ if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Guardamar del Segura'
 if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Rojales','Calle Mayor','14')) throw new Error('V58 must reject a different portal number');
 const v58StreetEntity = {type:'callejero',id:'street-1',muni:'Rojales',address:'CALLE MAYOR',lat:38.08,lng:-0.72};
 if (!v58Street.manualCartoStreetCandidateMatches(v58StreetEntity,'Rojales','Calle Mayor','12')) throw new Error('V58 may resolve a street entity only through its explicit portal-number find operation');
-console.log(JSON.stringify({v58ManualPathOptionRemoved:true,v58StreetFields:['locality','street','number'],v58ExactAddressMatching:true,v58MunicipalityVerified:true,v58PortalNumberVerified:true,v58CartoCiudadPrimary:true,v58NominatimFallback:true}));
+console.log(JSON.stringify({v60ManualPathRestored:true,v60ManualPathFields:['path name','PK'],v60PathEngineRetained:true,v60MunicipalityAfterSearch:true,v58StreetFields:['locality','street','number'],v58ExactAddressMatching:true,v58MunicipalityVerified:true,v58PortalNumberVerified:true,v58CartoCiudadPrimary:true,v58NominatimFallback:true}));
 
-// V59: GPS lookup must obtain ground elevation from the official IGN point process,
+// V59/V60: GPS lookup must obtain ground elevation from the official IGN point process,
 // show road/path/street details, and omit cadastral-reference panels from street reports.
 const v59App = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
 const v59Html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+if (!v59Html.includes('value="road"') || !v59Html.includes('value="path"') || !v59Html.includes('value="street"')) throw new Error('V60 must provide all three manual-search types');
+if (!v59Html.includes('Nombre del camino') || !v59Html.includes('Punto kilométrico') || !v59Html.includes('id="searchPathName"') || !v59Html.includes('id="searchPathPk"')) throw new Error('V60 path form must request the path name and PK');
+if (!v59App.includes("const path = type === 'path'")) throw new Error('V60 manual path handler must distinguish path mode');
+if (!v59App.includes("$('pathSearchFields').hidden = !path")) throw new Error('V60 must toggle the path fields');
+if (!v59App.includes("['searchPathName', 'searchPathPk']")) throw new Error('V60 must validate and enable path inputs');
+if (!v59App.includes("await searchPathPk(name, requestedValue, '')")) throw new Error('V60 must run the full path-name/PK search');
 if (!v59App.includes('requestElevation(position);')) throw new Error('V59 runLookup must invoke the terrain elevation query for GPS fixes');
 if (!v59App.includes("https://api-processes.idee.es/processes/getElevation/execution?f=json")) throw new Error('V59 must use the official IGN getElevation process');
 if (!v59App.includes("Modelo digital del terreno MDT05") || !v59App.includes('malla de 5 m')) throw new Error('V59 must identify MDT05 and its 5m cell size');
@@ -1405,7 +1415,7 @@ if (parseV59Elevation({outputs:{values:{value:[88.2]}}}) !== 88.2) throw new Err
 let v59ErrorRejected = false;
 try { parseV59Elevation({error:{message:'No data'}}); } catch (_) { v59ErrorRejected = true; }
 if (!v59ErrorRejected) throw new Error('V59 must reject service error payloads instead of treating them as altitude');
-console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5m',v59ElevationArrayParsing:true,v59ElevationWrappedOutput:true,v59ElevationErrorsRejected:true,v59StreetAddressFields:['municipality','street','portal number'],v59StreetCadastreSectionRemoved:true,v59RoadPk:'metre-level geometric calculation with same-vial official markers',v59PathName:'published name only'}));
+console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5m',v59ElevationArrayParsing:true,v59ElevationWrappedOutput:true,v59ElevationErrorsRejected:true,v59StreetAddressFields:['municipality','street','portal number'],v59StreetCadastreSectionRemoved:true,v59RoadPk:'metre-level geometric calculation with same-vial official markers',v59PathName:'published name only',v60ManualTypes:['road','path','street']}));
 
 (async () => {
   const queryStart = v59App.indexOf('async function queryOrthometricElevation(position, signal) {');

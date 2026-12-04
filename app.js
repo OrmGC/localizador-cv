@@ -7950,25 +7950,32 @@ function selectedManualSearchType() {
 function updateManualSearchFields() {
   const type = selectedManualSearchType();
   const road = type === 'road';
+  const path = type === 'path';
   const street = type === 'street';
   $('roadSearchFields').hidden = !road;
+  $('pathSearchFields').hidden = !path;
   $('streetSearchFields').hidden = !street;
   ['searchRoadName', 'searchRoadPk'].forEach(id => { $(id).disabled = !road; $(id).required = road; });
+  ['searchPathName', 'searchPathPk'].forEach(id => { $(id).disabled = !path; $(id).required = path; });
   ['searchStreetMunicipality', 'searchStreetName', 'searchStreetNumber'].forEach(id => {
     $(id).disabled = !street;
     $(id).required = street;
   });
-  $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : 'Buscar dirección';
+  $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Buscar camino' : 'Buscar dirección';
   $('manualSearchFormatNote').textContent = road
     ? 'Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros.'
-    : 'Indica la localidad o municipio, el nombre de la calle y el número exacto del portal. No se aceptará un número aproximado ni otra localidad.';
+    : path
+      ? 'Introduce el nombre del camino y el PK en formato km+metros. La aplicación buscará primero el nombre y, si hay coincidencias en varios municipios, te permitirá elegir después el término municipal. Los caminos no siempre tienen un PK cero oficial.'
+      : 'Indica la localidad o municipio, el nombre de la calle y el número exacto del portal. No se aceptará un número aproximado ni otra localidad.';
   $('manualSearchResultCard').hidden = true;
   $('manualSearchAlternatives').hidden = true;
   state.searchResult = null;
   state.searchCandidates = [];
   setManualSearchStatus(road
     ? 'Introduce el nombre de la carretera y su punto kilométrico.'
-    : 'Introduce la localidad, el nombre de la calle y el número del portal.');
+    : path
+      ? 'Introduce el nombre del camino y su punto kilométrico. El municipio se seleccionará después de buscar el nombre cuando existan homónimos.'
+      : 'Introduce la localidad, el nombre de la calle y el número del portal.');
 }
 
 function buildManualSearchViewerUrl(result) {
@@ -7985,11 +7992,18 @@ function selectManualSearchResult(result) {
   $('manualSearchAlternatives').hidden = true;
   $('manualSearchResultCard').hidden = false;
   const isStreet = result.type === 'street';
-  $('manualSearchResultTitle').textContent = isStreet ? 'Dirección localizada' : 'Carretera localizada';
-  $('manualSearchResultBadge').textContent = isStreet ? 'CALLE' : 'CARRETERA';
-  $('manualSearchResultType').textContent = isStreet ? 'DIRECCIÓN POSTAL · PORTAL' : 'CARRETERA · CATÁLOGO VIARIO GVA';
+  const isPath = result.type === 'path';
+  $('manualSearchResultTitle').textContent = isStreet
+    ? 'Dirección localizada'
+    : isPath ? 'Camino localizado' : 'Carretera localizada';
+  $('manualSearchResultBadge').textContent = isStreet ? 'CALLE' : isPath ? 'CAMINO' : 'CARRETERA';
+  $('manualSearchResultType').textContent = isStreet
+    ? 'DIRECCIÓN POSTAL · PORTAL'
+    : isPath ? 'CAMINO · PK GEOMÉTRICO ORIENTATIVO' : 'CARRETERA · CATÁLOGO VIARIO GVA';
   $('manualSearchResultName').textContent = result.name;
-  $('manualSearchResultValueLabel').textContent = isStreet ? 'NÚMERO DE PORTAL SOLICITADO' : 'PUNTO KILOMÉTRICO BUSCADO';
+  $('manualSearchResultValueLabel').textContent = isStreet
+    ? 'NÚMERO DE PORTAL SOLICITADO'
+    : isPath ? 'PUNTO KILOMÉTRICO GEOMÉTRICO' : 'PUNTO KILOMÉTRICO BUSCADO';
   $('manualSearchResultPk').textContent = isStreet ? String(result.number || '—') : formatPk(result.pk);
   $('manualSearchResultMethod').textContent = result.method;
   $('manualSearchResultLat').textContent = Number(result.point[1]).toFixed(7);
@@ -7997,11 +8011,13 @@ function selectManualSearchResult(result) {
   $('manualSearchResultSource').textContent = result.source;
   $('manualSearchResultMunicipalityRow').hidden = !result.municipality;
   $('manualSearchResultMunicipality').textContent = result.municipality || '—';
-  $('manualSearchResultLengthRow').hidden = isStreet || !Number.isFinite(result.pathLength);
+  $('manualSearchResultLengthRow').hidden = !isPath || !Number.isFinite(result.pathLength);
   $('manualSearchResultLength').textContent = Number.isFinite(result.pathLength) ? `${(result.pathLength / 1000).toFixed(3)} km` : '—';
   $('manualSearchResultNote').textContent = result.note || (isStreet
     ? 'La ubicación corresponde al portal del número indicado. Comprueba la localidad, el nombre de la calle y el número antes de utilizar las coordenadas.'
-    : 'La posición se ha obtenido de un hito oficial o se ha calculado sobre el eje viario utilizando referencias del mismo vial.');
+    : isPath
+      ? 'El Catálogo Viario no publica un origen kilométrico oficial para este camino. La distancia indicada se calcula geométricamente desde un extremo de la línea publicada; comprueba la orientación con tu referencia.'
+      : 'La posición se ha obtenido de un hito oficial o se ha calculado sobre el eje viario utilizando referencias del mismo vial.');
   const viewerUrl = buildManualSearchViewerUrl(result);
   $('manualGvaViewerOpen').href = viewerUrl;
   const frame = $('manualGvaMapFrame');
@@ -8012,29 +8028,95 @@ function selectManualSearchResult(result) {
   $('manualSearchResultCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-function showManualSearchAlternatives(candidates) {
+function showManualSearchAlternatives(candidates, options = {}) {
   const container = $('manualSearchAlternatives');
   container.replaceChildren();
-  const isStreet = (candidates || []).some(candidate => candidate.type === 'street');
+  const allCandidates = options.allCandidates || candidates || [];
+  const pathCandidates = allCandidates.filter(candidate => candidate.type === 'path');
+  const municipalityGroups = new Map();
+  if (pathCandidates.length) {
+    for (const candidate of pathCandidates) {
+      const label = String(candidate.municipality || 'Municipio no verificado').trim();
+      const key = String(candidate.municipalityCode || normalizeSearchName(label) || 'municipio-no-verificado');
+      if (!municipalityGroups.has(key)) municipalityGroups.set(key, { key, label, candidates: [] });
+      municipalityGroups.get(key).candidates.push(candidate);
+    }
+  }
+
+  // La búsqueda del camino siempre empieza por el nombre. Solo después de
+  // obtener geometrías con municipio verificado se ofrece la selección local.
+  if (pathCandidates.length && municipalityGroups.size > 1 && !options.selectedMunicipalityKey) {
+    const heading = document.createElement('strong');
+    heading.textContent = `Se han encontrado coincidencias del camino «${pathCandidates[0].name}» en ${municipalityGroups.size} términos municipales. Selecciona ahora el municipio:`;
+    container.appendChild(heading);
+    const field = document.createElement('label');
+    field.className = 'search-municipality-choice';
+    field.textContent = 'Término municipal';
+    const select = document.createElement('select');
+    select.className = 'search-municipality-select';
+    const blank = document.createElement('option'); blank.value = ''; blank.textContent = 'Selecciona un municipio';
+    select.appendChild(blank);
+    for (const group of municipalityGroups.values()) {
+      const option = document.createElement('option');
+      option.value = group.key;
+      option.textContent = `${group.label} (${group.candidates.length} ${group.candidates.length === 1 ? 'opción' : 'opciones'})`;
+      select.appendChild(option);
+    }
+    field.appendChild(select);
+    const continueButton = document.createElement('button');
+    continueButton.type = 'button';
+    continueButton.className = 'search-municipality-continue';
+    continueButton.textContent = 'Continuar con este municipio';
+    continueButton.disabled = true;
+    select.addEventListener('change', () => { continueButton.disabled = !select.value; });
+    continueButton.addEventListener('click', () => {
+      const group = municipalityGroups.get(select.value);
+      if (group) showManualSearchAlternatives(group.candidates, { selectedMunicipalityKey: group.key, allCandidates });
+    });
+    container.append(field, continueButton);
+    container.hidden = false;
+    return;
+  }
+
+  const selectedGroup = options.selectedMunicipalityKey
+    ? municipalityGroups.get(options.selectedMunicipalityKey)
+    : null;
+  const visibleCandidates = selectedGroup ? selectedGroup.candidates : candidates;
   const heading = document.createElement('strong');
-  heading.textContent = isStreet
-    ? 'Se han encontrado varias coincidencias exactas de la dirección. Selecciona el portal correcto:'
-    : 'Se han encontrado varios puntos kilométricos posibles. Selecciona el que necesitas:';
+  if (pathCandidates.length) {
+    heading.textContent = visibleCandidates.some(candidate => candidate.chainageDirection)
+      ? `Municipio seleccionado: ${selectedGroup ? selectedGroup.label : (visibleCandidates[0].municipality || 'No verificado')}. Los caminos no tienen un PK cero oficial; elige la orientación de medida:`
+      : 'Se han encontrado varias ubicaciones del camino. Selecciona la que necesitas:';
+  } else if (visibleCandidates.some(candidate => candidate.type === 'street')) {
+    heading.textContent = 'Se han encontrado varias coincidencias exactas de la dirección. Selecciona el portal correcto:';
+  } else {
+    heading.textContent = 'Se han encontrado varios puntos kilométricos posibles. Selecciona el que necesitas:';
+  }
   container.appendChild(heading);
-  (candidates || []).forEach((candidate, index) => {
+  visibleCandidates.forEach((candidate, index) => {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'search-alternative-button';
     const title = document.createElement('strong');
-    title.textContent = isStreet
+    title.textContent = candidate.type === 'street'
       ? `${index + 1}. ${candidate.name} · ${candidate.municipality || 'Localidad no publicada'}`
-      : `${index + 1}. ${candidate.name} · ${formatPk(candidate.pk)}`;
+      : candidate.type === 'path'
+        ? `${index + 1}. ${candidate.name}${candidate.municipality ? ` · ${candidate.municipality}` : ''} · ${formatPk(candidate.pk)}`
+        : `${index + 1}. ${candidate.name} · ${formatPk(candidate.pk)}`;
     const coords = document.createElement('span');
-    coords.textContent = `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.source || candidate.method || ''}`;
+    coords.textContent = `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.chainageDirection || candidate.source || candidate.method || ''}`;
     button.append(title, coords);
     button.addEventListener('click', () => selectManualSearchResult(candidate));
     container.appendChild(button);
   });
+  if (options.selectedMunicipalityKey && municipalityGroups.size > 1) {
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'search-municipality-back';
+    back.textContent = 'Cambiar término municipal';
+    back.addEventListener('click', () => showManualSearchAlternatives(allCandidates));
+    container.appendChild(back);
+  }
   container.hidden = false;
 }
 
@@ -8043,17 +8125,21 @@ async function runManualSearch(event) {
   if (state.searchBusy) return;
   const type = selectedManualSearchType();
   const road = type === 'road';
-  const municipality = road ? '' : $('searchStreetMunicipality').value.trim();
-  const name = road ? $('searchRoadName').value.trim() : $('searchStreetName').value.trim();
-  const requestedValue = road ? $('searchRoadPk').value.trim() : $('searchStreetNumber').value.trim();
-  if (road && (!name || !requestedValue)) {
-    setManualSearchStatus('Completa el nombre de la carretera y el punto kilométrico.', 'error');
+  const path = type === 'path';
+  const street = type === 'street';
+  const municipality = street ? $('searchStreetMunicipality').value.trim() : '';
+  const name = road ? $('searchRoadName').value.trim()
+    : path ? $('searchPathName').value.trim() : $('searchStreetName').value.trim();
+  const requestedValue = road ? $('searchRoadPk').value.trim()
+    : path ? $('searchPathPk').value.trim() : $('searchStreetNumber').value.trim();
+
+  if ((!street && (!name || !requestedValue)) || (street && (!municipality || !name || !requestedValue))) {
+    setManualSearchStatus(street
+      ? 'Completa la localidad, el nombre de la calle y el número del portal.'
+      : `Completa el nombre de ${path ? 'camino' : 'carretera'} y el punto kilométrico.`, 'error');
     return;
   }
-  if (!road && (!municipality || !name || !requestedValue)) {
-    setManualSearchStatus('Completa la localidad o municipio, el nombre de la calle y el número del portal.', 'error');
-    return;
-  }
+
   const requestId = ++state.searchRequestId;
   state.searchBusy = true;
   $('manualSearchButton').disabled = true;
@@ -8063,23 +8149,33 @@ async function runManualSearch(event) {
   $('manualSearchAlternatives').hidden = true;
   setManualSearchStatus(road
     ? 'Buscando el punto kilométrico en el catálogo oficial y las fuentes viarias alternativas…'
-    : `Buscando el portal ${requestedValue} de «${name}» en «${municipality}» mediante CartoCiudad y fuentes complementarias…`, 'waiting');
+    : path
+      ? 'Buscando el nombre del camino en la cartografía y verificando los términos municipales disponibles…'
+      : `Buscando el portal ${requestedValue} de «${name}» en «${municipality}» mediante CartoCiudad y fuentes complementarias…`, 'waiting');
   try {
     const candidates = road
       ? await searchRoadPk(name, requestedValue)
-      : await searchStreetAddress(municipality, name, requestedValue);
+      : path
+        ? await searchPathPk(name, requestedValue, '')
+        : await searchStreetAddress(municipality, name, requestedValue);
     if (requestId !== state.searchRequestId) return;
     state.searchCandidates = candidates;
     if (candidates.length === 1) {
       selectManualSearchResult(candidates[0]);
       setManualSearchStatus(road
         ? 'Punto kilométrico localizado. El visor GVA muestra su posición.'
-        : `Dirección localizada: ${name} ${requestedValue}, ${municipality}. El visor GVA muestra el portal.`, 'good');
+        : path
+          ? 'Camino localizado. Comprueba el municipio y la orientación del PK geométrico indicados en el resultado.'
+          : `Dirección localizada: ${name} ${requestedValue}, ${municipality}. El visor GVA muestra el portal.`, 'good');
     } else {
       showManualSearchAlternatives(candidates);
-      setManualSearchStatus(road
-        ? `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona el punto kilométrico correcto.`
-        : `Se han encontrado ${candidates.length} portales que coinciden con la dirección indicada. Selecciona el correcto.`, 'waiting');
+      setManualSearchStatus(path && candidates.some(candidate => candidate.chainageDirection)
+        ? `Se han encontrado ${candidates.length} ubicaciones u orientaciones. Si hay varios municipios, selecciónalo primero y después elige el sentido de medición.`
+        : path && candidates.some(candidate => candidate.municipality)
+          ? `Se han encontrado ${candidates.length} ubicaciones. Elige el término municipal y después el trazado que necesitas.`
+          : street
+            ? `Se han encontrado ${candidates.length} portales que coinciden con la dirección indicada. Selecciona el correcto.`
+            : `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona el punto kilométrico correcto.`, 'waiting');
     }
   } catch (error) {
     if (requestId !== state.searchRequestId) return;
@@ -8089,7 +8185,7 @@ async function runManualSearch(event) {
       state.searchBusy = false;
       $('manualSearchButton').disabled = false;
       document.querySelectorAll('input[name="manualSearchType"]').forEach(input => { input.disabled = false; });
-      $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : 'Buscar dirección';
+      $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Buscar camino' : 'Buscar dirección';
     }
   }
 }
