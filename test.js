@@ -1446,3 +1446,133 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (sampled.status !== 'found' || sampled.value !== 148.6 || !/MDT05/.test(sampled.source)) throw new Error('V59 must return and identify the IGN MDT05 terrain height');
   console.log(JSON.stringify({v59ElevationRequest:'POST IGN getElevation',v59ElevationWgs84Point:true,v59MockAltitudeMetres:sampled.value,v59ElevationProvenance:sampled.source}));
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+// V61: geolocation intersection detection includes roads, paths and streets.
+// Junctions are derived from actual intersecting line segments (or an endpoint
+// join <=2 m), and the position must lie within a bounded radius of the node.
+{
+  const v61App = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const v61Start = v61App.indexOf('function segmentCrossAngleDegrees(a, b, c, d) {');
+  const v61End = v61App.indexOf('\nasync function lookupLocation(position, strictAccuracy) {', v61Start);
+  if (v61Start < 0 || v61End < 0) throw new Error('V61 intersection helpers could not be located');
+  const v61Context = {
+    Math, Number, String, Array, Map, Set,
+    normalizeLayerText: value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim(),
+    getProperty: (props, aliases) => {
+      for (const alias of aliases) if (props && props[alias] !== undefined && props[alias] !== null) return props[alias];
+      return undefined;
+    },
+    normVialId: value => value == null ? '' : String(value),
+    distance: (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]),
+    projectOnLine: (point, coords) => {
+      let best = null, cumulative = 0;
+      for (let i = 0; i < coords.length - 1; i++) {
+        const a = coords[i], b = coords[i + 1], dx = b[0]-a[0], dy = b[1]-a[1];
+        const len2 = dx*dx+dy*dy, len = Math.sqrt(len2);
+        if (!len) continue;
+        const t = Math.max(0, Math.min(1, ((point[0]-a[0])*dx+(point[1]-a[1])*dy)/len2));
+        const projected = [a[0]+t*dx,a[1]+t*dy];
+        const d = Math.hypot(point[0]-projected[0],point[1]-projected[1]);
+        if (!best || d < best.distance) best = {distance:d,point:projected,along:cumulative+t*len,segmentIndex:i,total:null};
+        cumulative += len;
+      }
+      if (best) best.total = cumulative;
+      return best;
+    },
+    nearestPath: (point, paths) => {
+      let best = null;
+      for (let i=0;i<paths.length;i++) { const p=v61Context.projectOnLine(point,paths[i]); if(p&&(!best||p.distance<best.distance)) best={...p,pathIndex:i,path:paths[i]}; }
+      return best;
+    },
+    featureXY: coord => coord,
+    geometryLineParts: geometry => !geometry ? [] : geometry.type==='LineString' ? [geometry.coordinates||[]] : geometry.type==='MultiLineString' ? geometry.coordinates||[] : [],
+    mergeConnectedLines: (parts, tolerance=3) => parts.filter(part=>part.length>=2),
+    callejeroVialId: props => props && props.id_vial ? String(props.id_vial) : '',
+    callejeroName: props => props && props.name || '',
+    extractCallejeroAttributes: () => ({municipality:'Rojales',verticalSituation:''}),
+    extractViarioAttributes: () => ({verticalSituation:''}),
+    fieldName: (features, aliases) => {
+      for (const feature of features) for (const alias of aliases) if (feature.properties && feature.properties[alias]) return String(feature.properties[alias]);
+      return '';
+    },
+    getPathFeatureName: props => props && props.name || '',
+    interpolatePk: () => null,
+    findNearestPk: () => [],
+    nearestPortal: (features, street, point) => ({isPortal:true,sameStreet:true,number:'16',distance:8}),
+    utm30ToLonLat: (x,y) => [x,y],
+    formatPk: km => `${km.toFixed(3)}`
+  };
+  vm.runInNewContext(`${v61App.slice(v61Start,v61End)}\nresult={segmentIntersectionPoint,buildStreetIntersectionCandidates,buildIntersectionCandidates,intersectionItemText};`, v61Context);
+  const h = v61Context.result;
+  const roadLine = [[-100,0],[100,0]];
+  const pathLine = [[0,-100],[0,100]];
+  const streetLine = [[-100,-100],[100,100]];
+  const userPoint = [1,1];
+  const roads = [{kind:'road',id:'road-1',props:{name:'CV-1'},name:'CV-1',paths:[roadLine],projection:v61Context.nearestPath(userPoint,[roadLine])}];
+  const paths = [{kind:'path',id:'path-1',props:{name:'Camí Nou'},name:'Camí Nou',paths:[pathLine],projection:v61Context.nearestPath(userPoint,[pathLine])}];
+  const streetFeatures = [{id:'street-1',properties:{id_vial:'street-1',name:'Calle Mayor',municipio:'Rojales'},geometry:{type:'LineString',coordinates:streetLine}}];
+  const streets = h.buildStreetIntersectionCandidates(streetFeatures,userPoint);
+  if (streets.length !== 1 || streets[0].name !== 'Calle Mayor') throw new Error('V61 must build a street candidate for junction detection');
+  const junction = h.buildIntersectionCandidates(roads,paths,streets,[],[],userPoint,5);
+  const kinds = junction.map(item=>item.kind).sort();
+  if (junction.length !== 3 || kinds.join(',') !== 'path,road,street') throw new Error('V61 must report the road, path and street meeting at one junction');
+  const pathItem = junction.find(item=>item.kind==='path');
+  if (Math.abs(pathItem.pathChainageFromStart-100)>0.01 || Math.abs(pathItem.pathChainageFromEnd-100)>0.01) throw new Error('V61 path intersection must report distance from both geometric endpoints');
+  const streetItem = junction.find(item=>item.kind==='street');
+  if (streetItem.streetNumber !== '16' || !h.intersectionItemText(streetItem).some(line=>line.includes('nº 16'))) throw new Error('V61 street intersection must report the nearest portal number with an explicit label');
+  const farAway = h.buildIntersectionCandidates(roads,paths,streets,[],[],[100,100],5);
+  if (farAway.length) throw new Error('V61 must not report a junction far from the GPS position');
+  const parallelRoad = [{kind:'road',id:'road-2',props:{name:'CV-2'},name:'CV-2',paths:[[[-100,3],[100,3]]],projection:v61Context.nearestPath(userPoint,[[[-100,3],[100,3]]])}];
+  const nearParallel = h.buildIntersectionCandidates(parallelRoad,[],[],[],[],userPoint,5);
+  if (nearParallel.length) throw new Error('V61 must not misclassify parallel nearby roads as an intersection');
+  const gradeSeparated = h.segmentIntersectionPoint([-100,0,0],[100,0,0],[0,-100,9],[0,100,9]);
+  if (gradeSeparated) throw new Error('V61 must reject a 3D overpass/underpass crossing with different elevations');
+  const endpointJoin = h.segmentIntersectionPoint([0,0],[100,0],[101.5,0],[101.5,100]);
+  if (!endpointJoin || endpointJoin.method !== 'union-de-extremos-ajustada') throw new Error('V61 must accept a cartographic endpoint join within 2 m');
+  const v61Html = fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
+  if (!v61Html.includes('Intersección de carreteras, caminos y calles')) throw new Error('V61 intersection card must mention streets as well as roads and paths');
+  console.log(JSON.stringify({v61IntersectionKinds:kinds,v61StreetPortal:'16',v61PathChainageFromBothEnds:true,v61RejectsDistantCrossings:true,v61RejectsParallelLines:true,v61RejectsGradeSeparatedCrossing:true,v61EndpointJoinToleranceMeters:2}));
+}
+
+// V61: the road PK reported at a junction is interpolated at the geometry's
+// exact crossing point, not at an unrelated nearest point on the GPS side.
+{
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const pkStart = source.indexOf('function interpolatePk(pkFeatures, road, userPoint) {');
+  const pkEnd = source.indexOf('\nfunction callejeroName', pkStart);
+  if (pkStart < 0 || pkEnd < 0) throw new Error('V61 PK interpolation helper could not be located');
+  const context = {
+    Math, Number, String,
+    CONFIG: { pkMarkerSnapLimitMeters: 100 },
+    normVialId: value => value == null ? '' : String(value),
+    getProperty: (props, aliases) => {
+      for (const alias of aliases) if (props && props[alias] !== undefined) return props[alias];
+      return undefined;
+    },
+    pointFromFeature: feature => feature && feature.geometry && feature.geometry.type === 'Point' ? feature.geometry.coordinates : null,
+    parseOfficialPkKm: value => Number(value),
+    distance: (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]),
+    projectOnLine: (point, coords) => {
+      let best=null,cumulative=0;
+      for(let i=0;i<coords.length-1;i++){
+        const a=coords[i],b=coords[i+1],dx=b[0]-a[0],dy=b[1]-a[1],len2=dx*dx+dy*dy,len=Math.sqrt(len2);
+        if(!len)continue;
+        const t=Math.max(0,Math.min(1,((point[0]-a[0])*dx+(point[1]-a[1])*dy)/len2));
+        const p=[a[0]+t*dx,a[1]+t*dy],d=Math.hypot(point[0]-p[0],point[1]-p[1]);
+        if(!best||d<best.distance)best={distance:d,point:p,along:cumulative+t*len};
+        cumulative+=len;
+      }
+      return best;
+    }
+  };
+  vm.runInNewContext(`${source.slice(pkStart,pkEnd)}\nresult=interpolatePk;`,context);
+  const line=[[0,0],[1000,0]];
+  const road={id:'road-7',projection:{path:line,along:500}};
+  const markers=[
+    {properties:{id_vial:'road-7',Numero_pk:'0'},geometry:{type:'Point',coordinates:[0,0]}},
+    {properties:{id_vial:'road-7',Numero_pk:'1'},geometry:{type:'Point',coordinates:[1000,0]}}
+  ];
+  const pk=context.result(markers,road,[500,0]);
+  if(!pk||Math.abs(pk.km-.5)>1e-9)throw new Error('V61 must interpolate PK 0+500 at the actual intersection coordinate');
+  console.log(JSON.stringify({v61IntersectionRoadPkAtNode:pk.km,expectedPk:0.5}));
+}

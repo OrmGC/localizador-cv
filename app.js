@@ -488,10 +488,17 @@ function featureXY(coord) {
   // always consumed as x,y. Around the Comunitat Valenciana those ranges are
   // unambiguous: latitude 35..45 and longitude -10..5. Normalize either order
   // into ETRS89 / UTM zone 30 before measuring marker-to-axis distances.
-  if (x >= 35 && x <= 45 && y >= -10 && y <= 5) return lonLatToUtm30(y, x);
-  if (x >= -10 && x <= 5 && y >= 35 && y <= 45) return lonLatToUtm30(x, y);
-  if (Math.abs(x) <= 180 && Math.abs(y) <= 90) return lonLatToUtm30(x, y);
-  return [x, y];
+  let projected;
+  if (x >= 35 && x <= 45 && y >= -10 && y <= 5) projected = lonLatToUtm30(y, x);
+  else if (x >= -10 && x <= 5 && y >= 35 && y <= 45) projected = lonLatToUtm30(x, y);
+  else if (Math.abs(x) <= 180 && Math.abs(y) <= 90) projected = lonLatToUtm30(x, y);
+  else projected = [x, y];
+  // Preserve the vertical coordinate when the source has one. Most existing
+  // calculations use XY only; intersection checks also use Z to avoid treating
+  // a bridge/underpass crossing as an at-grade junction.
+  const z = coord.length >= 3 ? Number(coord[2]) : NaN;
+  if (Number.isFinite(z)) projected.push(z);
+  return projected;
 }
 
 function getProperty(props, aliases) {
@@ -3126,50 +3133,310 @@ async function runLookup(position, strictAccuracy) {
     }
 }
 
-function candidateBearing(candidate) {
-  const path = candidate && candidate.projection && candidate.projection.path;
-  const i = candidate && candidate.projection ? candidate.projection.segmentIndex : -1;
-  if (!path || i < 0 || !path[i] || !path[i+1]) return null;
-  const dx = path[i+1][0]-path[i][0], dy = path[i+1][1]-path[i][1];
-  return Math.atan2(dy,dx);
+function segmentCrossAngleDegrees(a, b, c, d) {
+  const ux = b[0] - a[0], uy = b[1] - a[1];
+  const vx = d[0] - c[0], vy = d[1] - c[1];
+  const uLength = Math.hypot(ux, uy), vLength = Math.hypot(vx, vy);
+  if (uLength < 1e-6 || vLength < 1e-6) return 0;
+  const cosine = Math.min(1, Math.max(-1, Math.abs((ux * vx + uy * vy) / (uLength * vLength))));
+  return Math.acos(cosine) * 180 / Math.PI;
 }
-function intersectionAngleDegrees(a,b) {
-  const aa=candidateBearing(a), bb=candidateBearing(b);
-  if (aa===null || bb===null) return 90;
-  let d=Math.abs(aa-bb) * 180/Math.PI;
-  if (d>180) d=360-d;
-  return Math.min(d,180-d);
+
+function pointOnSegment(point, a, b) {
+  const projection = projectOnLine(point, [a, b]);
+  if (!projection) return null;
+  const length = distance(a, b);
+  const t = length > 0 ? Math.max(0, Math.min(1, projection.along / length)) : 0;
+  const az = Number(a[2]), bz = Number(b[2]);
+  const z = Number.isFinite(az) && Number.isFinite(bz) ? az + (bz - az) * t : NaN;
+  return { point: Number.isFinite(z) ? [projection.point[0], projection.point[1], z] : projection.point, distance: projection.distance, t };
 }
-function buildIntersectionCandidates(roadCandidatesList, pathCandidatesList, pkFeatures, userPoint) {
-  const pool=[];
-  (roadCandidatesList||[]).forEach(item=>{
-    const props=item.props||{};
-    const code=getProperty(props,['designacion','designació','codigo','codi','cod_carretera','carretera','clau','id_vial']);
-    const name=fieldName([{properties:props}],['nom_actual_catvias','nombre','name','denominacion','denominació','Carretera']) || (code ? `Carretera ${code}` : 'Carretera del catálogo');
-    pool.push({kind:'road',id:item.id,name,code:code||'',props,paths:item.paths,projection:item.projection,attributes:extractViarioAttributes(props,'road')});
-  });
-  (pathCandidatesList||[]).forEach(item=>{
-    const props=item.props||{};
-    pool.push({kind:'path',id:item.id||normVialId(getProperty(props,['id_vial','ID_VIAL','idvial'])),name:item.name||getPathFeatureName(props)||'Camino sin nombre publicado',code:'',props,paths:item.paths,projection:item.projection,attributes:extractViarioAttributes(props,'path')});
-  });
-  const eligible=pool.filter(x=>x.projection && x.projection.distance<=35);
-  if (eligible.length<2) return [];
-  const linked=new Set();
-  for(let i=0;i<eligible.length;i++) for(let j=i+1;j<eligible.length;j++) {
-    const a=eligible[i], b=eligible[j];
-    if (a.id && b.id && a.id===b.id && a.kind===b.kind) continue;
-    const projectedGap=distance(a.projection.point,b.projection.point);
-    const angle=intersectionAngleDegrees(a,b);
-    // Avoid reporting parallel/nearby roads as an intersection. The GPS can
-    // be offset from the junction, so compare the two projected axis points.
-    if(projectedGap<=22 && angle>=15) { linked.add(i); linked.add(j); }
+
+function segmentElevationAt(a, b, t) {
+  const az = Number(a[2]), bz = Number(b[2]);
+  return Number.isFinite(az) && Number.isFinite(bz) ? az + (bz - az) * t : null;
+}
+
+// Devuelve una intersección exacta o una unión de extremos con tolerancia
+// cartográfica de 2 m. Los segmentos paralelos/solapados no se consideran cruce.
+function segmentIntersectionPoint(a, b, c, d, endpointTolerance = 2) {
+  const rx = b[0] - a[0], ry = b[1] - a[1];
+  const sx = d[0] - c[0], sy = d[1] - c[1];
+  const denominator = rx * sy - ry * sx;
+  const qpx = c[0] - a[0], qpy = c[1] - a[1];
+  const angle = segmentCrossAngleDegrees(a, b, c, d);
+  if (angle < 4) return null;
+
+  if (Math.abs(denominator) > 1e-9) {
+    const t = (qpx * sy - qpy * sx) / denominator;
+    const u = (qpx * ry - qpy * rx) / denominator;
+    const epsilon = 1e-8;
+    if (t >= -epsilon && t <= 1 + epsilon && u >= -epsilon && u <= 1 + epsilon) {
+      const zA = segmentElevationAt(a, b, Math.max(0, Math.min(1, t)));
+      const zB = segmentElevationAt(c, d, Math.max(0, Math.min(1, u)));
+      // A 3D axis intersection with materially different heights is an
+      // overpass/underpass, not a junction at street level.
+      if (zA !== null && zB !== null && Math.abs(zA - zB) > 3.5) return null;
+      const point = [a[0] + t * rx, a[1] + t * ry];
+      if (zA !== null && zB !== null) point.push((zA + zB) / 2);
+      else if (zA !== null) point.push(zA);
+      else if (zB !== null) point.push(zB);
+      return { point, method: 'intersection-geometrica', angle, verticalDifference: zA !== null && zB !== null ? Math.abs(zA-zB) : null };
+    }
   }
-  return [...linked].map(i=>{
-    const item=eligible[i];
-    const pk=item.id ? interpolatePk(pkFeatures,item,userPoint) : null;
-    const nearest=findNearestPk(pkFeatures,item.id,userPoint)[0]||null;
-    return {...item,interpolated:pk,nearestPk:nearest,pkText:pk?formatPk(pk.km):'No calculable con los hitos disponibles'};
-  }).sort((a,b)=>a.kind===b.kind?a.name.localeCompare(b.name):a.kind==='road'?-1:1);
+
+  // Algunas capas digitalizan una T con extremos separados unos centímetros
+  // o metros. Solo se acepta el ajuste entre extremos/eje si no supera 2 m.
+  const options = [];
+  for (const endpoint of [a, b]) {
+    const nearest = pointOnSegment(endpoint, c, d);
+    if (nearest) options.push({ a: endpoint, b: nearest.point, gap: nearest.distance });
+  }
+  for (const endpoint of [c, d]) {
+    const nearest = pointOnSegment(endpoint, a, b);
+    if (nearest) options.push({ a: nearest.point, b: endpoint, gap: nearest.distance });
+  }
+  options.sort((x, y) => x.gap - y.gap);
+  const closest = options[0];
+  if (!closest || closest.gap > endpointTolerance) return null;
+  const za = Number(closest.a[2]), zb = Number(closest.b[2]);
+  if (Number.isFinite(za) && Number.isFinite(zb) && Math.abs(za - zb) > 3.5) return null;
+  const point = [(closest.a[0] + closest.b[0]) / 2, (closest.a[1] + closest.b[1]) / 2];
+  if (Number.isFinite(za) && Number.isFinite(zb)) point.push((za + zb) / 2);
+  else if (Number.isFinite(za)) point.push(za);
+  else if (Number.isFinite(zb)) point.push(zb);
+  return {
+    point, method: 'union-de-extremos-ajustada', angle, gap: closest.gap,
+    verticalDifference: Number.isFinite(za) && Number.isFinite(zb) ? Math.abs(za-zb) : null
+  };
+}
+
+function findPathIntersection(candidateA, candidateB, userPoint, searchRadius) {
+  let best = null;
+  const localSegments = paths => (paths || []).flatMap((line, pathIndex) => {
+    if (!Array.isArray(line) || line.length < 2) return [];
+    const segments = [];
+    for (let i = 0; i < line.length - 1; i++) {
+      const a = line[i], b = line[i + 1];
+      if (Math.max(a[0], b[0]) < userPoint[0] - searchRadius - 2
+        || Math.min(a[0], b[0]) > userPoint[0] + searchRadius + 2
+        || Math.max(a[1], b[1]) < userPoint[1] - searchRadius - 2
+        || Math.min(a[1], b[1]) > userPoint[1] + searchRadius + 2) continue;
+      segments.push({ a, b, pathIndex, segmentIndex: i });
+    }
+    return segments;
+  });
+  const segmentsA = localSegments(candidateA.paths), segmentsB = localSegments(candidateB.paths);
+  if (!segmentsA.length || !segmentsB.length) return null;
+  for (const segmentA of segmentsA) {
+    const { a, b } = segmentA;
+    const minAx = Math.min(a[0], b[0]) - 2, maxAx = Math.max(a[0], b[0]) + 2;
+    const minAy = Math.min(a[1], b[1]) - 2, maxAy = Math.max(a[1], b[1]) + 2;
+    for (const segmentB of segmentsB) {
+      const { a: c, b: d } = segmentB;
+      if (Math.max(c[0], d[0]) < minAx || Math.min(c[0], d[0]) > maxAx
+        || Math.max(c[1], d[1]) < minAy || Math.min(c[1], d[1]) > maxAy) continue;
+      const crossing = segmentIntersectionPoint(a, b, c, d, 2);
+      if (!crossing) continue;
+      const gpsDistance = distance(userPoint, crossing.point);
+      if (gpsDistance > searchRadius) continue;
+      if (!best || gpsDistance < best.gpsDistance) {
+        best = {
+          point: crossing.point, gpsDistance, method: crossing.method,
+          endpointGap: crossing.gap || 0, angle: crossing.angle,
+          verticalDifference: crossing.verticalDifference,
+          pathAIndex: segmentA.pathIndex, pathBIndex: segmentB.pathIndex
+        };
+      }
+    }
+  }
+  return best;
+}
+
+function buildStreetIntersectionCandidates(features, userPoint) {
+  const groups = new Map();
+  for (const feature of features || []) {
+    const props = feature.properties || {};
+    const id = callejeroVialId(props);
+    const name = callejeroName(props) || 'Calle sin nombre publicado';
+    const attributes = extractCallejeroAttributes({ props }, null);
+    const municipality = attributes.municipality || attributes.municipalityCode || '';
+    const fallbackId = feature.id || feature.fid || `street-${groups.size}`;
+    const hasPublishedName = name !== 'Calle sin nombre publicado';
+    const key = id ? `id:${id}|mun:${normalizeLayerText(municipality)}`
+      : hasPublishedName ? `name:${normalizeLayerText(name)}|mun:${normalizeLayerText(municipality)}`
+        : `unnamed:${fallbackId}|mun:${normalizeLayerText(municipality)}`;
+    const parts = geometryLineParts(feature.geometry);
+    if (!parts.length) continue;
+    if (!groups.has(key)) groups.set(key, { id, name, props, attributes, features: [], parts: [] });
+    const group = groups.get(key);
+    group.features.push(feature);
+    group.parts.push(...parts);
+    if (!group.name || group.name === 'Calle sin nombre publicado') group.name = name;
+  }
+  const candidates = [];
+  for (const group of groups.values()) {
+    const paths = mergeConnectedLines(group.parts, 3);
+    const projection = nearestPath(userPoint, paths);
+    if (!projection) continue;
+    candidates.push({
+      kind: 'street', id: group.id, name: group.name, props: group.props,
+      attributes: group.attributes, paths, projection,
+      featureCount: group.features.length
+    });
+  }
+  return candidates.sort((a, b) => a.projection.distance - b.projection.distance);
+}
+
+function intersectionIdentity(item) {
+  const id = item.id ? normVialId(item.id) : '';
+  return `${item.kind}|${id || normalizeLayerText(item.name || '')}`;
+}
+
+function gradeSeparatedIntersection(candidateA, candidateB) {
+  const readLevel = candidate => normalizeLayerText(
+    getProperty(candidate.props || {}, [
+      'situacion_vertical', 'situacio_vertical', 'situacion', 'nivel', 'nivel_vial',
+      'bridge', 'tunnel', 'puente', 'tunel', 'estructura', 'vertical_situation'
+    ]) || candidate.attributes && candidate.attributes.verticalSituation || ''
+  );
+  const a = readLevel(candidateA), b = readLevel(candidateB);
+  const elevated = value => /puente|bridge|viaducto|viaduct|paso elevado|elevated/.test(value);
+  const underground = value => /tunel|tunnel|subterraneo|subterranean|underpass|paso inferior/.test(value);
+  if ((elevated(a) && !elevated(b) && !underground(b)) || (elevated(b) && !elevated(a) && !underground(a))) return true;
+  if ((underground(a) && !underground(b) && !elevated(b)) || (underground(b) && !underground(a) && !elevated(a))) return true;
+  return false;
+}
+
+function buildIntersectionCandidates(roadCandidatesList, pathCandidatesList, streetCandidatesList, pkFeatures, portalFeatures, userPoint, accuracy) {
+  const pool = [];
+  (roadCandidatesList || []).forEach(item => {
+    const props = item.props || {};
+    const code = getProperty(props, ['designacion', 'designació', 'codigo', 'codi', 'cod_carretera', 'carretera', 'clau']);
+    const name = fieldName([{ properties: props }], ['nom_actual_catvias', 'nombre', 'name', 'denominacion', 'denominació', 'Carretera'])
+      || (code ? `Carretera ${code}` : 'Carretera del catálogo');
+    pool.push({ ...item, kind: 'road', name, code: code || '', attributes: extractViarioAttributes(props, 'road') });
+  });
+  (pathCandidatesList || []).forEach(item => {
+    const props = item.props || {};
+    pool.push({ ...item, kind: 'path', name: item.name || getPathFeatureName(props) || 'Camino sin nombre publicado', code: '', attributes: item.attributes || extractViarioAttributes(props, 'path') });
+  });
+  (streetCandidatesList || []).forEach(item => {
+    pool.push({ ...item, kind: 'street', code: '', attributes: item.attributes || extractCallejeroAttributes({ props: item.props || {} }, null) });
+  });
+
+  const junctionRadius = Math.max(20, Math.min(60, (Number(accuracy) || 5) * 1.5 + 12));
+  const byKind = { road: [], path: [], street: [] };
+  for (const item of pool) {
+    const limit = junctionRadius + 8;
+    if (!item.projection || item.projection.distance > limit || !Array.isArray(item.paths) || !item.paths.length) continue;
+    const key = intersectionIdentity(item);
+    if (byKind[item.kind].some(existing => intersectionIdentity(existing) === key)) continue;
+    byKind[item.kind].push(item);
+  }
+  // Limitar los cálculos geométricos a los candidatos próximos para evitar que
+  // las capas de una zona urbana densa multipliquen innecesariamente los pares.
+  const eligible = [...byKind.road.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,14),
+    ...byKind.path.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,14),
+    ...byKind.street.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,18)];
+  if (eligible.length < 2) return [];
+
+  const junctions = [];
+  for (let i = 0; i < eligible.length; i++) {
+    for (let j = i + 1; j < eligible.length; j++) {
+      const a = eligible[i], b = eligible[j];
+      if (intersectionIdentity(a) === intersectionIdentity(b) || gradeSeparatedIntersection(a, b)) continue;
+      const crossing = findPathIntersection(a, b, userPoint, junctionRadius);
+      if (!crossing) continue;
+      let junction = junctions.find(item => distance(item.point, crossing.point) <= 6);
+      if (!junction) {
+        junction = { point: crossing.point, gpsDistance: crossing.gpsDistance, pairs: [], candidates: new Map() };
+        junctions.push(junction);
+      }
+      junction.gpsDistance = Math.min(junction.gpsDistance, crossing.gpsDistance);
+      junction.pairs.push({ a, b, crossing });
+      for (const candidate of [a, b]) {
+        const key = intersectionIdentity(candidate);
+        const existing = junction.candidates.get(key);
+        if (!existing || crossing.gpsDistance < existing.crossing.gpsDistance) {
+          junction.candidates.set(key, { candidate, crossing });
+        }
+      }
+    }
+  }
+  if (!junctions.length) return [];
+  junctions.sort((a, b) => a.gpsDistance - b.gpsDistance);
+  const chosen = junctions[0];
+  const result = [];
+  for (const { candidate, crossing } of chosen.candidates.values()) {
+    const intersectionPoint = crossing.point;
+    const intersectionProjection = nearestPath(intersectionPoint, candidate.paths);
+    if (!intersectionProjection) continue;
+    const atCrossing = { ...candidate, projection: intersectionProjection };
+    const base = {
+      ...candidate,
+      projection: candidate.projection,
+      intersectionPoint,
+      intersectionDistance: crossing.gpsDistance,
+      intersectionMethod: crossing.method,
+      endpointGap: crossing.endpointGap,
+      verticalDifference: crossing.verticalDifference,
+      intersectionAngle: crossing.angle,
+      axisDistance: candidate.projection.distance
+    };
+    if (candidate.kind === 'road') {
+      const interpolated = candidate.id ? interpolatePk(pkFeatures || [], atCrossing, intersectionPoint) : null;
+      const nearestPk = findNearestPk(pkFeatures || [], candidate.id || '', intersectionPoint)[0] || null;
+      result.push({ ...base, interpolated, nearestPk, pkText: interpolated ? formatPk(interpolated.km) : 'No calculable con hitos del mismo vial' });
+    } else if (candidate.kind === 'path') {
+      const officialPk = candidate.id ? interpolatePk(pkFeatures || [], atCrossing, intersectionPoint) : null;
+      const line = intersectionProjection.path;
+      result.push({
+        ...base,
+        interpolated: officialPk,
+        pathChainageFromStart: intersectionProjection.along,
+        pathChainageFromEnd: Math.max(0, intersectionProjection.total - intersectionProjection.along),
+        pathTotalLength: intersectionProjection.total,
+        pathStartCoordinates: line && line.length ? utm30ToLonLat(line[0][0], line[0][1]) : null,
+        pathEndCoordinates: line && line.length ? utm30ToLonLat(line[line.length - 1][0], line[line.length - 1][1]) : null,
+        pathPkOfficial: Boolean(officialPk)
+      });
+    } else if (candidate.kind === 'street') {
+      const portal = nearestPortal(portalFeatures || [], candidate, intersectionPoint);
+      const portalLimit = Math.max(20, Math.min(45, (Number(accuracy) || 5) * 1.5 + 12));
+      const usablePortal = portal && portal.isPortal && portal.sameStreet && portal.number && portal.distance <= portalLimit ? portal : null;
+      result.push({ ...base, streetNumber: usablePortal ? usablePortal.number : null,
+        streetPortalDistance: usablePortal ? usablePortal.distance : null,
+        streetMunicipality: candidate.attributes && candidate.attributes.municipality || '' });
+    }
+  }
+  return result.sort((a, b) => ({ road: 0, path: 1, street: 2 }[a.kind] - { road: 0, path: 1, street: 2 }[b.kind])
+    || String(a.name || '').localeCompare(String(b.name || ''), 'es'));
+}
+
+function intersectionKindLabel(kind) {
+  return kind === 'road' ? 'CARRETERA' : kind === 'path' ? 'CAMINO' : 'CALLE';
+}
+
+function intersectionItemText(item) {
+  const point = Array.isArray(item.intersectionPoint)
+    ? utm30ToLonLat(item.intersectionPoint[0], item.intersectionPoint[1]) : null;
+  const coordinate = point ? `Cruce: ${point[1].toFixed(7)}, ${point[0].toFixed(7)}` : '';
+  const rows = [];
+  if (item.kind === 'road') {
+    rows.push(`PK en el cruce: ${item.interpolated ? `${formatPk(item.interpolated.km)} (interpolado sobre su propio eje)` : item.nearestPk ? `No calculable; hito próximo ${item.nearestPk.numberRaw} (solo referencia)` : 'No disponible: faltan hitos del mismo vial'}`);
+  } else if (item.kind === 'path') {
+    if (item.interpolated) rows.push(`PK disponible: ${formatPk(item.interpolated.km)} (interpolado con hitos del mismo vial)`);
+    else rows.push(`Distancia desde extremo geométrico A: ${formatPk(item.pathChainageFromStart / 1000)} · desde extremo B: ${formatPk(item.pathChainageFromEnd / 1000)} (el camino no publica un PK cero oficial)`);
+  } else {
+    rows.push(item.streetNumber
+      ? `Portal más próximo al cruce: nº ${item.streetNumber}${Number.isFinite(item.streetPortalDistance) ? ` · a ${item.streetPortalDistance.toFixed(1)} m del cruce` : ''}`
+      : 'Número de portal: no publicado o no vinculado a esta calle en el entorno del cruce');
+    if (item.streetMunicipality) rows.push(`Municipio: ${item.streetMunicipality}`);
+  }
+  if (coordinate) rows.push(coordinate);
+  rows.push(`Cruce a ${Number(item.intersectionDistance).toFixed(1)} m de la posición GPS`);
+  return rows;
 }
 
 async function lookupLocation(position, strictAccuracy) {
@@ -3210,11 +3477,15 @@ async function lookupLocation(position, strictAccuracy) {
   const portalFeatures = portalResult.features || [];
   const streetFeatures = streetResult.features || [];
   const catalogCandidates = roadCandidates(roadFeatures, userPoint);
+  const streetCandidatesForIntersections = buildStreetIntersectionCandidates(streetFeatures, userPoint);
   const intersectionCandidates = buildIntersectionCandidates(
     catalogCandidates.roads,
     pathInfo.candidates || [],
+    streetCandidatesForIntersections,
     pkFeatures,
-    userPoint
+    portalFeatures,
+    userPoint,
+    accuracy
   );
   const intersections = intersectionCandidates.length >= 2 ? intersectionCandidates : [];
 
@@ -3448,24 +3719,29 @@ function displayPathInfo(pathInfo, position, matchType) {
   }
 }
 function displayIntersectionInfo(items) {
-  const card=$('intersectionResult'), list=$('intersectionList'), count=$('intersectionCount');
-  if(!card||!list||!count) return;
+  const card = $('intersectionResult'), list = $('intersectionList'), count = $('intersectionCount');
+  if (!card || !list || !count) return;
   list.replaceChildren();
-  card.hidden=!(items&&items.length>=2);
-  if(card.hidden) return;
-  count.textContent=`${items.length} viales`;
-  items.forEach(item=>{
-    const row=document.createElement('article'); row.className='intersection-item';
-    const heading=document.createElement('div'); heading.className='intersection-item-heading';
-    const type=document.createElement('span'); type.className='intersection-kind'; type.textContent=item.kind==='road'?'CARRETERA':'CAMINO';
-    const name=document.createElement('strong'); name.textContent=item.name;
-    heading.append(type,name); row.append(heading);
-    if(item.code){const code=document.createElement('div');code.className='intersection-meta';code.textContent=`Designación: ${item.code}`;row.append(code);}
-    const pk=document.createElement('div');pk.className='intersection-pk';
-    pk.textContent=item.interpolated?`PK ${formatPk(item.interpolated.km)} · interpolado en su propio eje`:(item.nearestPk?`PK no calculable · hito oficial próximo ${item.nearestPk.numberRaw} (solo referencia)`:'PK no disponible en la capa de hitos');
-    row.append(pk);
-    const dist=document.createElement('div');dist.className='intersection-meta';dist.textContent=`Distancia del GPS al eje: ${item.projection.distance.toFixed(1)} m`;
-    row.append(dist); list.append(row);
+  card.hidden = !(items && items.length >= 2);
+  if (card.hidden) return;
+  count.textContent = `${items.length} viales`;
+  items.forEach(item => {
+    const row = document.createElement('article'); row.className = 'intersection-item';
+    const heading = document.createElement('div'); heading.className = 'intersection-item-heading';
+    const type = document.createElement('span'); type.className = 'intersection-kind'; type.textContent = intersectionKindLabel(item.kind);
+    const name = document.createElement('strong'); name.textContent = item.name || 'Vía sin nombre publicado';
+    heading.append(type, name); row.append(heading);
+    if (item.code) { const code = document.createElement('div'); code.className = 'intersection-meta'; code.textContent = `Designación: ${item.code}`; row.append(code); }
+    intersectionItemText(item).forEach((text, index) => {
+      const line = document.createElement('div');
+      line.className = index === 0 ? 'intersection-pk' : 'intersection-meta';
+      line.textContent = text; row.append(line);
+    });
+    if (item.intersectionMethod === 'union-de-extremos-ajustada' && item.endpointGap > 0) {
+      const method = document.createElement('div'); method.className = 'intersection-meta';
+      method.textContent = `Unión geométrica ajustada ${item.endpointGap.toFixed(2)} m entre extremos de capa.`; row.append(method);
+    }
+    list.append(row);
   });
 }
 
@@ -3611,7 +3887,8 @@ function resultAsText() {
   } else {
     details = `\nResultado cartográfico: ${match.note || 'Sin coincidencia próxima'}`;
   }
-  const intersectionText = match.intersections && match.intersections.length ? `\n\nINTERSECCIÓN VIARIA\n${match.intersections.map(item => `${item.kind === 'road' ? 'Carretera' : 'Camino'}: ${item.name}${item.code ? ` (${item.code})` : ''}\nPK: ${item.interpolated ? formatPk(item.interpolated.km) + ' (interpolado)' : 'No calculable con hitos del mismo vial'}`).join('\n')}` : '';
+  const intersectionText = match.intersections && match.intersections.length
+    ? `\n\nINTERSECCIÓN VIARIA\n${match.intersections.map(item => `${intersectionKindLabel(item.kind)}: ${item.name}${item.code ? ` (${item.code})` : ''}\n${intersectionItemText(item).join('\n')}`).join('\n\n')}` : '';
   const viario = viarioTextLines(match).length ? `\n${viarioTextLines(match).join('\n')}` : '';
   return `${coords}${details}${intersectionText}${viario}\n\nFuentes: Institut Cartogràfic Valencià · IGN/CNIG · CartoCiudad.`;
 }
@@ -3673,7 +3950,10 @@ function reportSections() {
   if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a ${state.targetAccuracyMeters} m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
   if (match.intersections && match.intersections.length) {
     sections.push({ type: 'heading', text: 'INTERSECCIÓN VIARIA' });
-    match.intersections.forEach(item => sections.push({ type: 'row', text: `${item.kind === 'road' ? 'Carretera' : 'Camino'}: ${item.name} · PK: ${item.interpolated ? formatPk(item.interpolated.km) + ' (interpolado)' : 'No calculable con hitos del mismo vial'}` }));
+    match.intersections.forEach(item => {
+      sections.push({ type: 'row', text: `${intersectionKindLabel(item.kind)}: ${item.name}${item.code ? ` · ${item.code}` : ''}` });
+      intersectionItemText(item).forEach(text => sections.push({ type: 'row', text }));
+    });
   }
   if (match.type === 'road' && match.interpolated) sections.push({ type: 'note', text: 'El PK interpolado es una estimación geométrica y no un dato certificado emitido directamente por el ICV.' });
   sections.push({ type: 'footer', text: 'Fuentes: Institut Cartogràfic Valencià · IGN/CNIG MDT05 · CartoCiudad. Coordenadas WGS84.' });

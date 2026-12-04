@@ -1,6 +1,6 @@
-# Localizador CV · V60
+# Localizador CV · V61
 
-V60 parte de V60. Recupera la búsqueda manual de caminos por nombre y punto kilométrico, manteniendo las búsquedas manuales de carreteras por PK y de calles por localidad, calle y número. Conserva las mejoras de geolocalización GPS, altitud IGN MDT05 y eliminación de referencias catastrales en las fichas de calles. `app.js` permanece en la raíz.
+V61 parte de V60 y añade la detección geométrica de intersecciones entre carreteras, caminos y calles a la geolocalización GPS. Conserva las búsquedas manuales de carreteras, caminos y calles, las mejoras de geolocalización GPS, la altitud IGN MDT05 y la eliminación de referencias catastrales en las fichas urbanas. `app.js` permanece en la raíz.
 
 ## Cambios de V60
 
@@ -67,6 +67,29 @@ Se comprueban sintaxis de `app.js` y `test.js` y se ejecutan los tests automatiz
 
 ## Caché
 
-- `index.html` carga `app.js?v=60` y `styles.css?v=60`.
-- Los manifiestos usan `start_url` con `?v=60`.
-- El service worker utiliza `localizador-cv-shell-v60` y elimina las cachés anteriores al activarse.
+- `index.html` carga `app.js?v=61` y `styles.css?v=61`.
+- Los manifiestos usan `start_url` con `?v=61`.
+- El service worker utiliza `localizador-cv-shell-v61` y elimina las cachés anteriores al activarse.
+
+
+## Cambios de V61 · Intersecciones viarias
+
+- La geolocalización incorpora un cálculo geométrico de cruces entre los ejes de carreteras (`CatalogoViarioCV.RedCarreteras`), caminos (candidatos de la capa Caminos) y calles (`Callejero.Calles`).
+- Solo se presenta una intersección si los segmentos se cruzan geométricamente o conectan por extremos con un ajuste máximo de 2 m, y el nodo se encuentra dentro de un radio adaptado a la precisión GPS. No basta con que dos viales pasen cerca ni con que tengan orientaciones diferentes.
+- Se conserva la coordenada del nodo y se calcula cada dato sobre el eje individual: PK de carretera mediante hitos del mismo `id_vial`; para caminos, PK si el catálogo publica hitos utilizables o distancias desde ambos extremos geométricos cuando no existe origen kilométrico oficial; para calles, el portal vinculado al mismo `id_vial` más próximo al cruce, indicando su distancia.
+- La búsqueda incluye calles además de carreteras y caminos. Los portales se vinculan por identificador de vial y nunca por mera proximidad a una calle distinta.
+- Se conservan las coordenadas Z de las geometrías 3D para descartar cruces a distinto nivel cuando la diferencia vertical supera 3,5 m. También se excluyen cruces con indicación cartográfica de puente/túnel incompatible.
+- El análisis se limita a segmentos dentro del entorno GPS para evitar recorrer todas las geometrías completas de las capas.
+- La tarjeta de intersección, el texto copiado y la captura PNG muestran el tipo y nombre de cada vía, PK/distancia/portal según corresponda, coordenadas del cruce y distancia al GPS.
+
+### Pruebas V61
+
+- Cruce sintético de carretera + camino + calle: tres viales detectados.
+- PK de carretera interpolado en el nodo real, no en la proyección GPS de la carretera.
+- Distancia desde los dos extremos geométricos para caminos sin PK oficial.
+- Número de portal de la misma calle y distancia al cruce.
+- Rechazo de viales paralelos próximos, cruces alejados de la posición GPS y pasos elevados/subterráneos con cotas Z diferentes.
+- Unión de extremos con tolerancia máxima de 2 m.
+- Sintaxis de `app.js` y `test.js` y suite automatizada completa superadas.
+
+Las pruebas de intersección utilizan geometrías sintéticas; la detección real depende de que las capas cartográficas consultadas publiquen ejes y portales con geometría y atributos suficientes. El número de portal mostrado para una calle es el portal más próximo al nodo, no necesariamente el número cívico exacto del propio vértice.
