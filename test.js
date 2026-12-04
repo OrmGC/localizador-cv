@@ -1377,3 +1377,62 @@ if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Rojales','Calle Mayor
 const v58StreetEntity = {type:'callejero',id:'street-1',muni:'Rojales',address:'CALLE MAYOR',lat:38.08,lng:-0.72};
 if (!v58Street.manualCartoStreetCandidateMatches(v58StreetEntity,'Rojales','Calle Mayor','12')) throw new Error('V58 may resolve a street entity only through its explicit portal-number find operation');
 console.log(JSON.stringify({v58ManualPathOptionRemoved:true,v58StreetFields:['locality','street','number'],v58ExactAddressMatching:true,v58MunicipalityVerified:true,v58PortalNumberVerified:true,v58CartoCiudadPrimary:true,v58NominatimFallback:true}));
+
+// V59: GPS lookup must obtain ground elevation from the official IGN point process,
+// show road/path/street details, and omit cadastral-reference panels from street reports.
+const v59App = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+const v59Html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+if (!v59App.includes('requestElevation(position);')) throw new Error('V59 runLookup must invoke the terrain elevation query for GPS fixes');
+if (!v59App.includes("https://api-processes.idee.es/processes/getElevation/execution?f=json")) throw new Error('V59 must use the official IGN getElevation process');
+if (!v59App.includes("Modelo digital del terreno MDT05") || !v59App.includes('malla de 5 m')) throw new Error('V59 must identify MDT05 and its 5m cell size');
+if (!v59Html.includes('id="streetMunicipality"') || !v59Html.includes('id="streetName"') || !v59Html.includes('id="streetNumber"')) throw new Error('V59 street geolocation result must show municipality, street and portal number');
+if (v59Html.includes('streetCadastreCard') || v59Html.includes('id="streetCadastreCard"')) throw new Error('V59 must remove the cadastral section from street geolocation');
+if (v59App.includes('const cadastreRows = match.type === \'street\'')) throw new Error('V59 reports must not append cadastral parcel details to street results');
+if (v59App.includes("Dirección General del Catastro · IGN/CNIG MDT05")) throw new Error('V59 report footer must not include Cadastre as a source of street address data');
+if (!v59App.includes('PK calculado al metro sobre el eje entre dos hitos oficiales del mismo vial')) throw new Error('V59 must report a metre-level PK calculation from markers of the same road');
+if (!v59App.includes('function pathDisplayedName(') || !v59App.includes("return gvaName || 'Camino sin nombre publicado'")) throw new Error('V59 must show a published path name when available and avoid inventing one otherwise');
+if (!v59App.includes("value.textContent = `${info.value.toFixed(1)} m`")) throw new Error('V59 must display the elevation returned by the IGN service');
+if (!v59App.includes("source.textContent = `${info.source || 'IGN · API-Processes getElevation'}")) throw new Error('V59 must display the elevation service provenance');
+if (!v59App.includes('Fuentes: Institut Cartogràfic Valencià · IGN/CNIG MDT05 · CartoCiudad. Coordenadas WGS84.')) throw new Error('V59 report footer must list the actual geospatial sources');
+const v59ElevationStart = v59App.indexOf('function firstFiniteNumber(value) {');
+const v59ElevationEnd = v59App.indexOf('\nasync function queryOrthometricElevation', v59ElevationStart);
+if (v59ElevationStart < 0 || v59ElevationEnd < 0) throw new Error('V59 elevation payload helpers could not be located');
+const v59ElevationContext = {};
+vm.runInNewContext(`${v59App.slice(v59ElevationStart, v59ElevationEnd)}\nresult=elevationValueFromPayload;`, v59ElevationContext);
+const parseV59Elevation = v59ElevationContext.result;
+if (parseV59Elevation({values:[123.45]}) !== 123.45) throw new Error('V59 must parse the official getElevation `values` array');
+if (parseV59Elevation({outputs:{values:{value:[88.2]}}}) !== 88.2) throw new Error('V59 must parse wrapped getElevation output values');
+let v59ErrorRejected = false;
+try { parseV59Elevation({error:{message:'No data'}}); } catch (_) { v59ErrorRejected = true; }
+if (!v59ErrorRejected) throw new Error('V59 must reject service error payloads instead of treating them as altitude');
+console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5m',v59ElevationArrayParsing:true,v59ElevationWrappedOutput:true,v59ElevationErrorsRejected:true,v59StreetAddressFields:['municipality','street','portal number'],v59StreetCadastreSectionRemoved:true,v59RoadPk:'metre-level geometric calculation with same-vial official markers',v59PathName:'published name only'}));
+
+(async () => {
+  const queryStart = v59App.indexOf('async function queryOrthometricElevation(position, signal) {');
+  const queryEnd = v59App.indexOf('\nfunction displayElevation', queryStart);
+  if (queryStart < 0 || queryEnd < 0) throw new Error('V59 IGN elevation query function could not be located');
+  let capturedUrl = '';
+  let capturedOptions = null;
+  const queryContext = {
+    IGN_ELEVATION_ENDPOINT: 'https://api-processes.idee.es/processes/getElevation/execution?f=json',
+    fetch: async (url, options) => {
+      capturedUrl = url;
+      capturedOptions = options;
+      return { ok: true, status: 200, json: async () => ({ values: [148.6] }) };
+    },
+    JSON,
+    Number,
+    Error,
+    AbortController
+  };
+  vm.runInNewContext(`${v59App.slice(v59ElevationStart, v59ElevationEnd)}\n${v59App.slice(queryStart, queryEnd)}\nresult=queryOrthometricElevation;`, queryContext);
+  const position = { coords: { longitude: -0.72, latitude: 38.08 } };
+  const sampled = await queryContext.result(position, new AbortController().signal);
+  if (capturedUrl !== 'https://api-processes.idee.es/processes/getElevation/execution?f=json') throw new Error('V59 must POST to the official IGN point-elevation service');
+  if (capturedOptions.method !== 'POST' || capturedOptions.credentials !== 'omit') throw new Error('V59 IGN elevation query must use the documented unauthenticated POST mode');
+  const requestBody = JSON.parse(capturedOptions.body);
+  const pointFeature = JSON.parse(requestBody.inputs.geom).features[0];
+  if (pointFeature.geometry.coordinates[0] !== -0.72 || pointFeature.geometry.coordinates[1] !== 38.08 || requestBody.inputs.crs !== 4326 || requestBody.inputs.formato !== 'geojson') throw new Error('V59 must send the GPS point as WGS84 GeoJSON to IGN');
+  if (sampled.status !== 'found' || sampled.value !== 148.6 || !/MDT05/.test(sampled.source)) throw new Error('V59 must return and identify the IGN MDT05 terrain height');
+  console.log(JSON.stringify({v59ElevationRequest:'POST IGN getElevation',v59ElevationWgs84Point:true,v59MockAltitudeMetres:sampled.value,v59ElevationProvenance:sampled.source}));
+})().catch(error => { console.error(error); process.exitCode = 1; });

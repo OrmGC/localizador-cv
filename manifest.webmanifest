@@ -2,9 +2,9 @@
   "id": "./",
   "name": "Localizador CV",
   "short_name": "Localizador CV",
-  "description": "Localización GPS con carreteras, caminos, calles, PK, parcelas, direcciones y construcciones catastrales oficiales. Consulta puntual por coordenadas GPS.",
+  "description": "Geolocalización GPS con carreteras y PK, caminos con nombre disponible, calles con localidad y número de portal, y altitud del terreno mediante el IGN/CNIG.",
   "lang": "es-ES",
-  "start_url": "./?v=58",
+  "start_url": "./?v=59",
   "scope": "./",
   "display": "standalone",
   "display_override": [

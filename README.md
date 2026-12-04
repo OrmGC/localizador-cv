@@ -1,52 +1,49 @@
-# Localizador CV · V58
+# Localizador CV · V59
 
-V58 parte de V57, conserva `app.js` en la raíz y modifica exclusivamente la **búsqueda manual**: se elimina la opción de localizar caminos mediante nombre y PK y se sustituye por búsqueda de direcciones urbanas mediante localidad/municipio, nombre de calle y número de portal. La detección GPS de carreteras, calles y caminos permanece intacta.
+V59 parte de V58 y mejora el resultado de la **geolocalización GPS**, la altitud del terreno y la ficha de dirección urbana. Se conserva `app.js` en la raíz y se mantienen la búsqueda manual de carreteras por PK y la búsqueda manual de calles por localidad, calle y número.
 
-## Cambios de V58
+## Cambios de V59
 
-### Búsqueda manual
+### Clasificación GPS y datos mostrados
 
-El selector manual ofrece ahora dos opciones:
+La clasificación cartográfica continúa aplicando prioridad a la carretera cuando la posición coincide con un eje de carretera. En ausencia de carretera, muestra el camino si existe una denominación publicada; en entorno urbano presenta localidad/municipio, calle y número de portal cuando el callejero dispone de un número coincidente.
 
-- **Carreteras:** nombre de carretera y PK, conservando el flujo y las fuentes de las versiones anteriores.
-- **Calles:** localidad o municipio, nombre de la calle y número de portal. Los tres campos son obligatorios.
+- **Carretera:** designación y punto kilométrico calculado al metro mediante interpolación geométrica sobre el eje entre hitos oficiales del mismo vial. Se indica expresamente que es un cálculo y no un PK certificado por el ICV. Si no existen hitos suficientes, no se inventa el PK.
+- **Camino:** se muestra el nombre cartográfico cuando la fuente lo publica; si no existe nombre disponible, se indica que no está publicado.
+- **Calle:** se muestran localidad/municipio, nombre de calle y número de portal. El número proviene prioritariamente de Callejero.Portales del ICV asociado al mismo vial; CartoCiudad es alternativa cuando no existe número ICV coincidente. No se convierte una calle sin portal identificado en una dirección numérica.
+- Se elimina la sección de referencia e información catastral de la ficha urbana y de los informes de geolocalización. El Catastro deja de aparecer como fuente de la ficha de calle.
 
-Se han retirado del formulario manual los campos «Nombre del camino» y «Punto kilométrico» y no se llama a `searchPathPk` desde el envío del formulario. Las funciones cartográficas de caminos que utiliza la localización GPS se conservan; no se ha eliminado esa funcionalidad.
+### Altitud del terreno
 
-### Geocodificación de direcciones
+La geolocalización dispara en paralelo una consulta puntual al proceso oficial **IGN/CNIG API-Processes `getElevation`**. La petición envía las coordenadas WGS84 del punto GPS y lee el primer valor de `values` devuelto por el proceso. Se presenta la altura ortométrica del terreno, sobre el nivel medio del mar, y se indica el modelo y su resolución.
 
-1. **CartoCiudad (IGN-CNIG)** es la fuente principal. Se consulta `candidates` con la dirección completa y con `poblacion_filter` como ayuda para reducir resultados. También se hace una consulta sin filtro de población para evitar falsos negativos cuando la localidad y el núcleo de población no tienen el mismo nombre.
-2. Solo se aceptan entidades `portal` con localidad, nombre de calle y número coincidentes. Si CartoCiudad devuelve una entidad `callejero` (el eje completo de la calle), se resuelve mediante `find` indicando expresamente el número de portal. Nunca se utiliza el punto representativo de la calle como si fuera el portal.
-3. Se comprueba de nuevo el número, el nombre de calle y el municipio de la respuesta de `find`. Las discrepancias se rechazan.
-4. **OpenStreetMap Nominatim** se utiliza como alternativa complementaria solo si CartoCiudad no devuelve un portal exacto. También exige coincidencia de municipio, calle y número de casa (`house_number`). La fuente se identifica como no oficial.
+El servicio público de consulta puntual `getElevation` está documentado para el **MDT05 (malla de 5 m)** y devuelve la elevación de cada punto en el orden de entrada. V59 usa este proceso porque permite consultar directamente la coordenada GPS desde la PWA, sin descargar hojas ráster completas. La resolución de 5 m es tamaño de celda, no una garantía de error vertical de 5 m.
 
-La búsqueda puede devolver varios portales válidos; en ese caso se muestran sus coordenadas y fuente para que el usuario seleccione. No se asigna un número aproximado ni se selecciona el portal más cercano.
+**Producto territorial de mayor resolución identificado:** para la provincia de Alicante, el ICV publica un MDT LiDAR de **1 m** (2016), GeoTIFF de 32 bits, ETRS89/UTM30 y alturas ortométricas. La descarga está dividida por hojas MTN50: el conjunto publicado contiene 22 ficheros y ocupa aproximadamente 19,51 GB. El servicio WMS asociado está catalogado como distribución de hojas para descarga, no como una operación de consulta puntual de cotas. Por eso V59 no afirma muestrear ese MDT de 1 m en tiempo real: para hacerlo correctamente habría que disponer de la hoja TIFF correspondiente y leer su píxel. Tampoco se utiliza el MDT02 de 2 m del CNIG, que se ofrece como producto de descarga y no aparece anunciado en `getElevation`.
 
-### Resultado
+En consecuencia, **la altura GPS de V59 es la cota ortométrica puntual consultada al IGN/CNIG mediante MDT05 (5 m)**. Es la consulta puntual interoperable verificada, aunque no sea el ráster de mayor resolución existente en todos los territorios. En Alicante existe el MDT 1 m del ICV como producto de descarga; su consulta puntual todavía no está integrada en esta versión.
 
-El panel de resultado adapta su rótulo: para carreteras muestra el PK buscado; para calles muestra el número de portal. En ambos casos presenta coordenadas WGS84, municipio, procedencia cartográfica y permite abrir el punto en el visor GVA y Google Maps.
+La altitud del GPS/Android no sustituye al valor del MDT. Si el servicio no responde, se muestra «No disponible» con el motivo; no se presenta la altura GPS como si fuera elevación del terreno. La petición dispone de un timeout de 15 segundos y se cancela cuando comienza una nueva consulta de posición.
 
-### Pruebas ejecutadas
+## Pruebas
 
 - `node --check app.js`
 - `node --check test.js`
 - `node test.js`
-- Pruebas unitarias de normalización de formatos de número (`12 A`, `12-A`, `N.º 12 A`).
-- Coincidencia exacta de municipio: acepta Rojales/Rojales y rechaza Guardamar/Rojales.
-- Coincidencia de nombre de calle con prefijos equivalentes y rechazo de nombres distintos.
-- Coincidencia exacta de número de portal.
-- Rechazo de candidatos CartoCiudad con municipio o número diferente.
-- Confirmación estática de que la búsqueda manual ya no presenta la opción ni los campos de caminos.
-- Confirmación de que la búsqueda manual de carreteras sigue llamando a `searchRoadPk`.
+- Comprobación estática de que `runLookup` ejecuta la consulta de altitud al iniciar la clasificación GPS.
+- Comprobación de lectura de la salida documentada `values` y de salida encapsulada `outputs.values`.
+- Comprobación de que el informe de calles incluye localidad, calle y portal, sin sección catastral.
+- Comprobación de que el HTML no contiene un panel de referencia catastral dentro de la ficha de calle.
+- Comprobación de que el texto de carretera identifica el PK como cálculo al metro y mantiene la advertencia de que no es PK certificado.
 
-**Limitación de verificación:** los tests son locales y sintéticos; no representan una consulta real a la dirección de un domicilio concreto. CartoCiudad y Nominatim se consultan desde el navegador del usuario al realizar una búsqueda. El resultado depende de que las fuentes tengan registrado el portal solicitado y de que el servicio responda.
+**Limitación de verificación:** los tests locales validan el código y formatos de respuesta. No equivalen a una lectura real del servicio IGN desde un dispositivo móvil; la disponibilidad de `getElevation` depende de conectividad, CORS y respuesta del servicio en el momento de uso.
 
 ## Archivos y caché
 
-- `index.html` carga `app.js?v=58` y `styles.css?v=58`.
-- Los manifiestos usan `start_url` con `?v=58`.
-- El service worker utiliza `localizador-cv-shell-v58` y elimina las cachés anteriores al activarse.
-- El JavaScript se llama `app.js` y permanece en la raíz.
+- `index.html` carga `app.js?v=59` y `styles.css?v=59`.
+- Los manifiestos usan `start_url` con `?v=59`.
+- El service worker utiliza `localizador-cv-shell-v59` y elimina las cachés anteriores al activarse.
+- `app.js` permanece en la raíz.
 
 ## Instalación
 

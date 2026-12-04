@@ -103,6 +103,7 @@ h1,h2,p { margin-top:0; }
 .pk-display strong,.address-display strong { display:block; font-size:30px; line-height:1; letter-spacing:-.055em; font-variant-numeric:tabular-nums; }
 .pk-display small,.address-display small { display:block; margin-top:8px; color:#b9cbca; font-size:10px; line-height:1.45; }
 .detail-list { margin-top:10px; }
+.street-address-details { padding:2px 3px; }
 .detail-list>div { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; padding:9px 1px; border-bottom:1px solid #edf1ef; font-size:10px; }
 .detail-list>div:last-child { border-bottom:0; }
 .detail-list span { color:var(--muted); }
@@ -137,7 +138,6 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 
 
 /* Versión 11 · panel de Catastro */
-.cadastral-card { margin-top:14px; padding:19px; background:var(--white); border:1px solid rgba(220,231,228,.8); border-radius:20px; box-shadow:var(--shadow); }
 .cadastral-tag { border-radius:18px; padding:7px 9px; background:#edf3ff; color:#385d91; font-size:9px; font-weight:800; white-space:nowrap; }
 .cadastral-status { margin-top:13px; padding:11px 12px; border-radius:10px; background:#f0f3f4; color:var(--ink-soft); font-size:10px; line-height:1.45; }
 .cadastral-status.loading { background:#fff5e6; color:#80571c; }
@@ -289,11 +289,6 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 }
 
 /* V31 · panel catastral exclusivo para resultados de tipo calle */
-#streetCadastreCard { margin-top:14px; }
-#streetCadastreContent .detail-row { display:flex; justify-content:space-between; gap:14px; padding:9px 0; border-bottom:1px solid #e8efed; font-size:11px; }
-#streetCadastreContent .detail-row span { color:var(--muted); }
-#streetCadastreContent .detail-row strong { text-align:right; overflow-wrap:anywhere; }
-#streetCadastreMap { margin-top:13px; }
 
 /* V33 · portales próximos e intersecciones */
 .intersection-card{margin-top:14px;padding:14px;border:1px solid var(--line,#dce5e2);border-radius:14px;background:var(--panel,#fff)}

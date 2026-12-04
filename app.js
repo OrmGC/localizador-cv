@@ -40,6 +40,8 @@ const state = {
   altitude: null,
   elevationRequestId: 0,
   elevationController: null,
+  lastElevationPosition: null,
+  lastElevationAccuracy: Infinity,
   notificationPlayed: false,
   audioContext: null,
   searchResult: null,
@@ -151,6 +153,8 @@ function startLocation() {
   if (state.elevationController) state.elevationController.abort();
   state.elevationRequestId += 1;
   state.elevationController = null;
+  state.lastElevationPosition = null;
+  state.lastElevationAccuracy = Infinity;
   state.altitude = null;
   state.acceptedLowAccuracy = false;
   state.lastLookupPosition = null;
@@ -211,6 +215,7 @@ function onPosition(position) {
     }
 
     setGpsStatus(`Aceptación manual activa. Última lectura ± ${accuracy.toFixed(1)} m; la búsqueda GPS continúa sin límite de tiempo y actualizará el resultado al mejorar la precisión o cambiar la posición.`, 'waiting');
+    if (state.busy) requestElevation(position); // Refresh terrain height only after a material movement/accuracy gain.
     if (!state.busy && shouldRefreshAcceptedLookup(position)) runLookup(position, false);
     return;
   }
@@ -298,6 +303,28 @@ function firstFiniteNumber(value) {
   return null;
 }
 
+function elevationValueFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('El servicio IGN getElevation ha devuelto una respuesta vacía o no válida.');
+  }
+  if (payload.error || payload.code === 'InvalidParameterValue' || payload.status === 'failed') {
+    const detail = payload.error && (payload.error.message || payload.error)
+      || payload.message || 'El proceso getElevation ha devuelto un error.';
+    throw new Error(String(detail));
+  }
+  // The documented synchronous response contains `values`; some gateways
+  // wrap that output in outputs.values.value.
+  const values = payload.values !== undefined ? payload.values
+    : payload.outputs && payload.outputs.values
+      ? (payload.outputs.values.value !== undefined ? payload.outputs.values.value : payload.outputs.values)
+      : null;
+  const altitude = firstFiniteNumber(values);
+  if (altitude === null || altitude < -500 || altitude > 9000) {
+    throw new Error('El servicio IGN getElevation no ha devuelto un valor numérico válido del MDT05 para este punto.');
+  }
+  return altitude;
+}
+
 async function queryOrthometricElevation(position, signal) {
   const featureCollection = {
     type: 'FeatureCollection',
@@ -327,16 +354,14 @@ async function queryOrthometricElevation(position, signal) {
   });
   if (!response.ok) throw new Error(`El servicio de elevación IGN respondió HTTP ${response.status}.`);
   const payload = await response.json();
-  const altitude = firstFiniteNumber(payload && payload.values);
-  if (altitude === null || altitude < -500 || altitude > 9000) {
-    throw new Error('El modelo MDT05 no ha devuelto una altitud válida para este punto.');
-  }
+  const altitude = elevationValueFromPayload(payload);
   return {
     status: 'found',
     value: altitude,
-    source: 'IGN · API-Processes getElevation · MDT05',
+    source: 'IGN/CNIG · API-Processes getElevation · MDT05',
     datum: 'Altura ortométrica (sobre el nivel medio del mar)',
-    resolution: 'Modelo digital del terreno de 5 m'
+    resolution: 'Modelo digital del terreno MDT05 · malla de 5 m · primera cobertura PNOA-LiDAR',
+    horizontalAccuracy: 'Resolución de celda de 5 m; no equivale a una incertidumbre vertical de 5 m'
   };
 }
 
@@ -344,15 +369,36 @@ function displayElevation(info, position) {
   const value = $('elevationValue');
   const source = $('elevationSource');
   if (!value || !source) return;
-  value.textContent = 'Consultar en visor GVA';
-  source.textContent = 'La pestaña «Inf. General» del visor GVA muestra la altitud ortométrica referida al NMM en Alicante. Abre el visor y selecciona el punto para leerla.';
+  if (!info || info.status === 'loading') {
+    value.textContent = 'Calculando…';
+    source.textContent = 'Consultando el servicio oficial de elevaciones del IGN (MDT05, malla de 5 m). Se calcula altura ortométrica del terreno, no la altitud GPS del teléfono.';
+    return;
+  }
+  if (info.status === 'found' && Number.isFinite(info.value)) {
+    value.textContent = `${info.value.toFixed(1)} m`;
+    source.textContent = `${info.source || 'IGN · API-Processes getElevation'} · ${info.resolution || 'MDT05, malla de 5 m'} · ${info.datum || 'Altura ortométrica sobre el nivel medio del mar'}.`;
+    return;
+  }
+  value.textContent = 'No disponible';
+  source.textContent = info.message || 'El servicio oficial de elevación no ha devuelto una cota válida.';
 }
 
-function requestElevation(position) {
+function requestElevation(position, force = false) {
+  if (!position || !position.coords) return;
+  if (!force && state.lastElevationPosition) {
+    const previous = state.lastElevationPosition.coords;
+    const currentPoint = lonLatToUtm30(Number(position.coords.longitude), Number(position.coords.latitude));
+    const previousPoint = lonLatToUtm30(Number(previous.longitude), Number(previous.latitude));
+    const movedMeters = distance(currentPoint, previousPoint);
+    const accuracyGain = Number(state.lastElevationAccuracy) - Number(position.coords.accuracy);
+    if (movedMeters < 25 && accuracyGain < 5) return;
+  }
   if (state.elevationController) state.elevationController.abort();
   const requestId = ++state.elevationRequestId;
   const controller = new AbortController();
   state.elevationController = controller;
+  state.lastElevationPosition = position;
+  state.lastElevationAccuracy = Number(position.coords.accuracy);
   state.altitude = { status: 'loading' };
   displayElevation(state.altitude, position);
   const timeoutId = setTimeout(() => controller.abort(), 15000);
@@ -367,14 +413,20 @@ function requestElevation(position) {
       state.altitude = { status: 'error', message: error.name === 'AbortError' ? 'La consulta de altitud ha agotado su tiempo de espera o ha sido cancelada.' : (error.message || 'No se ha podido consultar el MDT05.') };
       displayElevation(state.altitude, position);
     })
-    .finally(() => clearTimeout(timeoutId));
+    .finally(() => {
+      clearTimeout(timeoutId);
+      if (requestId === state.elevationRequestId) state.elevationController = null;
+    });
 }
 
 function altitudeText() {
   const info = state.altitude;
-  if (info && info.status === 'found') return `Altitud sobre el nivel medio del mar: ${info.value.toFixed(1)} m (altura ortométrica, visor cartográfico GVA).`;
-  if (info && info.message) return `Altitud sobre el nivel medio del mar: no disponible (${info.message}).`;
-  return 'Altitud sobre el nivel medio del mar: consulta pendiente.';
+  if (info && info.status === 'found') {
+    return `Altitud del terreno: ${info.value.toFixed(1)} m sobre el nivel medio del mar (altura ortométrica). Fuente: ${info.source || 'IGN · API-Processes getElevation'}; resolución: ${info.resolution || 'MDT05, malla de 5 m'}.`;
+  }
+  if (info && info.status === 'loading') return 'Altitud del terreno: consulta en curso al modelo digital del terreno del IGN (MDT05, malla de 5 m).';
+  if (info && info.message) return `Altitud del terreno: no disponible (${info.message}).`;
+  return 'Altitud del terreno: consulta pendiente al modelo digital del terreno del IGN.';
 }
 
 
@@ -2966,8 +3018,10 @@ async function runLookup(position, strictAccuracy) {
   const requestId = ++state.lookupRequestId;
   state.currentPosition = position;
   showCoordinates(position);
-  state.altitude = { status: 'gva', message: 'La altitud ortométrica se consulta en la pestaña Inf. General del visor GVA.' };
-  displayElevation(state.altitude, position);
+  // Ejecutar la consulta de elevación al mismo tiempo que la clasificación
+  // viaria. La respuesta procede del servicio de puntos del IGN, no del GPS
+  // vertical de Android ni de la cota visual del visor.
+  requestElevation(position, true);
   setGvaEmbeddedViewer(position);
   state.lastLookupPosition = position;
   state.lastLookupAccuracy = Number(position.coords.accuracy);
@@ -2978,7 +3032,7 @@ async function runLookup(position, strictAccuracy) {
     showCoordinates(position);
     let initialMatch = match;
     if (match.type === 'street') {
-      setGpsStatus('Calle identificada por GVA/ICV. Buscando número de portal en CartoCiudad y contrastando con Catastro INSPIRE…', 'waiting');
+      setGpsStatus('Calle identificada por GVA/ICV. Comprobando el número de portal en CartoCiudad…', 'waiting');
       try {
         const portal = await queryCartoCiudadPortal(position.coords.longitude, position.coords.latitude, match.streetName, position.coords.accuracy);
         if (requestId !== state.lookupRequestId) return;
@@ -2991,8 +3045,6 @@ async function runLookup(position, strictAccuracy) {
             portalCandidateStreet: portal.candidateStreet || ''
           };
         } else if (portal) {
-          const cadastreCheck = await checkCatastroAddress(portal);
-          if (requestId !== state.lookupRequestId) return;
           const selectedPortal = chooseStreetPortalNumber(match.number, portal);
           initialMatch = {
             ...match,
@@ -3009,10 +3061,7 @@ async function runLookup(position, strictAccuracy) {
               : portal.source,
             cartociudadNumber: selectedPortal.cartociudadNumber,
             cartociudadDistance: selectedPortal.cartociudadDistance,
-            cartociudadSource: portal.source,
-            portalReference: portal.reference,
-            cartociudadAddressCheck: cadastreCheck,
-            catastroAddressCheck: cadastreCheck
+            cartociudadSource: portal.source
           };
         } else {
           initialMatch = {
@@ -3032,15 +3081,26 @@ async function runLookup(position, strictAccuracy) {
           cartociudadStatus: `CartoCiudad no disponible: ${portalError.message}`
         };
       }
-      // La información catastral se consulta y se muestra exclusivamente cuando
-      // el clasificador oficial ha determinado que el resultado es una calle.
-      try {
-        setStreetCadastreStatus('Consultando Catastro por las coordenadas exactas del GPS…', 'loading');
-        const cadastralInfo = await queryCadastralParcel(position);
-        if (requestId !== state.lookupRequestId) return;
-        initialMatch = { ...initialMatch, cadastralInfo };
-      } catch (cadastreError) {
-        initialMatch = { ...initialMatch, cadastralInfo: { status: 'error', message: `No se pudo completar la consulta catastral: ${cadastreError.message}` } };
+
+      // Si Callejero.Calles/Portales no publica el municipio, lo resolvemos
+      // mediante la intersección puntual con los límites administrativos ICV/IGN.
+      if (!initialMatch.municipality) {
+        try {
+          const pointUtm = lonLatToUtm30(position.coords.longitude, position.coords.latitude);
+          const municipality = await municipalityAtPoint(pointUtm);
+          if (requestId !== state.lookupRequestId) return;
+          if (municipality) {
+            initialMatch = {
+              ...initialMatch,
+              municipality: [municipality.name, municipality.province].filter(Boolean).join(' · '),
+              municipalityName: municipality.name,
+              municipalityProvince: municipality.province || '',
+              municipalitySource: municipality.source || 'Delimitaciones administrativas ICV/IGN'
+            };
+          }
+        } catch (_) {
+          // El municipio queda como no disponible; nunca se deduce por proximidad.
+        }
       }
     }
     state.match = initialMatch;
@@ -3387,59 +3447,6 @@ function displayPathInfo(pathInfo, position, matchType) {
     $('pathStatus').textContent = pathStatusText(info);
   }
 }
-function setStreetCadastreStatus(message, status = 'loading') {
-  const card = $('streetCadastreCard');
-  const label = $('streetCadastreStatus');
-  if (!card || !label) return;
-  card.hidden = false;
-  label.textContent = message;
-  label.className = `cadastral-status ${status}`;
-}
-
-function displayStreetCadastre(info) {
-  const card = $('streetCadastreCard');
-  const status = $('streetCadastreStatus');
-  const content = $('streetCadastreContent');
-  const map = $('streetCadastreMap');
-  if (!card || !status || !content || !map) return;
-  card.hidden = !info;
-  content.replaceChildren();
-  map.hidden = true;
-  if (!info) return;
-  const isFound = info.status === 'found' || info.status === 'partial';
-  status.textContent = info.message || (info.status === 'found' ? 'Parcela identificada mediante Catastro.' : info.status === 'partial' ? 'Parcela identificada parcialmente; algunos datos no están disponibles.' : 'No se ha podido identificar la parcela catastral.');
-  status.className = `cadastral-status ${info.status === 'found' ? 'good' : info.status === 'partial' ? 'partial' : 'error'}`;
-  if (!isFound) return;
-  const ref = info.parcelReference || info.reference || '';
-  if (ref) {
-    const block = document.createElement('div'); block.className = 'cadastral-reference-block';
-    const label = document.createElement('span'); label.textContent = 'REFERENCIA CATASTRAL DE LA PARCELA';
-    const value = document.createElement('strong'); value.textContent = ref;
-    block.append(label, value); content.append(block);
-  }
-  const rows = [
-    ['Municipio', info.municipality], ['Provincia', info.province],
-    ['Domicilio asociado al punto GPS', info.pointAddress && (info.pointAddress.addressText || info.pointAddress.rawAddress)],
-    ['Domicilio de la parcela', info.parcelAddress && (info.parcelAddress.addressText || info.parcelAddress.rawAddress)],
-    ['Superficie de parcela', info.parcelGeometry && info.parcelGeometry.areaValue ? `${info.parcelGeometry.areaValue} ${info.parcelGeometry.areaUnit || 'm²'}` : ''],
-    ['Método de identificación', info.pointMethod]
-  ];
-  rows.forEach(([name, value]) => { if (value) { const row = document.createElement('div'); row.className = 'detail-row'; const k = document.createElement('span'); k.textContent = name; const v = document.createElement('strong'); v.textContent = String(value); row.append(k, v); content.append(row); } });
-  (info.details || []).slice(0, 8).forEach((item, i) => {
-    const section = document.createElement('div'); section.className = 'cadastral-subsection';
-    const heading = document.createElement('strong'); heading.textContent = `Datos del inmueble ${i + 1}`; section.append(heading);
-    const list = document.createElement('ul');
-    const vals = [['Uso', item.builtUse], ['Superficie construida', item.builtSurface ? `${item.builtSurface} m²` : ''], ['Superficie de parcela', item.plotSurface ? `${item.plotSurface} m²` : ''], ['Año de construcción', item.age], ['Tipo de finca', item.estateType]];
-    vals.forEach(([k,v]) => { if (v) { const li=document.createElement('li'); li.textContent=`${k}: ${v}`; list.append(li); } });
-    (item.units || []).forEach(unit => { const li=document.createElement('li'); li.textContent=`Unidad: ${[unit.use, unit.surface ? `${unit.surface} m²` : '', unit.typology].filter(Boolean).join(' · ')}`; list.append(li); });
-    if (list.children.length) section.append(list); else { const p=document.createElement('p'); p.textContent='Sin datos descriptivos adicionales publicados.'; section.append(p); }
-    content.append(section);
-  });
-  if (info.wfsErrors && info.wfsErrors.length) { const note=document.createElement('div'); note.className='cadastral-wfs-notes'; note.textContent=`Servicios cartográficos con incidencias: ${info.wfsErrors.join(' · ')}`; content.append(note); }
-  content.hidden = false;
-  if (state.currentPosition) { map.href = buildCatastroMapUrl(state.currentPosition, info); map.hidden = false; }
-}
-
 function displayIntersectionInfo(items) {
   const card=$('intersectionResult'), list=$('intersectionList'), count=$('intersectionCount');
   if(!card||!list||!count) return;
@@ -3468,8 +3475,6 @@ function displayMatch(match) {
   $('roadResult').hidden = match.type !== 'road';
   $('streetResult').hidden = match.type !== 'street';
   $('pathResult').hidden = match.type !== 'path';
-  if (match.type === 'street' && !match.cadastralInfo) setStreetCadastreStatus('Consultando la parcela correspondiente a las coordenadas GPS…', 'loading');
-  displayStreetCadastre(match.type === 'street' ? (match.cadastralInfo || null) : null);
   $('resultTitle').textContent = match.type === 'road' ? 'Carretera localizada'
     : match.type === 'street' ? 'Calle localizada'
       : match.type === 'path' ? 'Camino localizado' : 'Sin coincidencia próxima';
@@ -3488,8 +3493,8 @@ function displayMatch(match) {
     renderViarioDetails('roadViarioDetails', match, 'Carretera');
     if (match.interpolated) {
       $('pkValue').textContent = formatPk(match.interpolated.km);
-      $('pkMethod').textContent = 'PK calculado sobre el eje entre dos hitos oficiales del mismo vial';
-      $('resultNote').textContent = 'El PK mostrado es una interpolación geométrica sobre el eje cartográfico. No es un valor emitido directamente por el ICV ni un PK certificado. El hito oficial más próximo se indica como referencia.';
+      $('pkMethod').textContent = 'PK calculado al metro sobre el eje entre dos hitos oficiales del mismo vial';
+      $('resultNote').textContent = 'El PK mostrado está calculado y redondeado al metro mediante interpolación geométrica sobre el eje entre dos hitos oficiales del mismo vial. No es una lectura de un receptor de carretera ni un PK certificado por el ICV. El hito oficial más próximo se indica como referencia.';
     } else if (match.nearestPk && match.nearestPk.numberRaw !== undefined) {
       $('pkValue').textContent = 'No se puede calcular';
       $('pkMethod').textContent = 'Solo se ha localizado un hito oficial de referencia';
@@ -3501,7 +3506,8 @@ function displayMatch(match) {
     }
   } else if (match.type === 'street') {
     $('roadCodeRow').hidden = true;
-    $('streetName').textContent = match.streetName;
+    $('streetName').textContent = match.streetName || 'Calle sin nombre publicado';
+    $('streetMunicipality').textContent = match.municipality || 'Municipio no disponible';
     $('streetNumber').textContent = match.number || 'No se ha identificado un portal coincidente';
     const numberSource = match.numberSource || match.portalSource || 'Fuente no disponible';
     const portalDistanceText = Number.isFinite(match.portalDistance)
@@ -3510,11 +3516,11 @@ function displayMatch(match) {
       ? ` CartoCiudad ofrece como referencia secundaria el número ${match.cartociudadNumber} a ${Number(match.cartociudadDistance).toFixed(1)} m; no sustituye al número principal del ICV.`
       : '';
     $('streetMethod').textContent = match.number
-      ? `${numberSource} · contraste del candidato CartoCiudad/Catastro ${match.catastroAddressCheck ? match.catastroAddressCheck.status : 'no disponible'}`
+      ? `${numberSource}${portalDistanceText}`
       : (match.portalSource || 'Sin portal coincidente');
     const addressNote = match.number
-      ? `Número de portal: ${match.number}. Fuente del número: ${numberSource}.${portalDistanceText}${cartoComparisonText} ${match.catastroAddressCheck ? match.catastroAddressCheck.note : 'Sin contraste catastral disponible.'}`
-      : `No se ha encontrado un portal válido que coincida con esta calle. ${match.portalSource || ''}`;
+      ? `Dirección identificada: ${match.municipality || 'municipio no disponible'}, ${match.streetName}, ${match.number}. Fuente del número: ${numberSource}.${portalDistanceText}${cartoComparisonText}`
+      : `Calle identificada: ${match.municipality || 'municipio no disponible'}, ${match.streetName}. No se ha encontrado un número de portal coincidente. ${match.portalSource || ''}`;
     renderViarioDetails('streetViarioDetails', match, match.viarioAttributes && match.viarioAttributes.vialType ? match.viarioAttributes.vialType : 'Calle urbana');
     $('resultNote').textContent = match.catalogUrbanFallback
       ? `El Catálogo del Sistema Viario confirma una vía urbana. ${addressNote}`
@@ -3594,10 +3600,10 @@ function resultAsText() {
   if (!match) return coords;
   let details = '';
   if (match.type === 'road') {
-    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (calculado por interpolación)` : 'No calculable con los hitos disponibles';
+    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (calculado al metro sobre el eje)` : 'No calculable con los hitos disponibles';
     details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}`;
   } else if (match.type === 'street') {
-    details = `\nCalle: ${match.streetName}\nNúmero de portal: ${match.number || 'No identificado'}\nDirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}\nFuente del número de portal: ${match.numberSource || match.portalSource || match.streetSource || 'No disponible'}${match.cartociudadNumber ? `\nNúmero CartoCiudad para contraste: ${match.cartociudadNumber} (${Number(match.cartociudadDistance).toFixed(1)} m)` : ''}${match.catastroAddressCheck ? `\nContraste del candidato CartoCiudad con Catastro: ${match.catastroAddressCheck.note}` : ''}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
+    details = `\nLocalidad / municipio: ${match.municipality || 'No disponible'}\nCalle: ${match.streetName}\nNúmero de portal: ${match.number || 'No identificado'}\nFuente del número de portal: ${match.numberSource || match.portalSource || match.streetSource || 'No disponible'}${match.cartociudadNumber ? `\nNúmero CartoCiudad para contraste: ${match.cartociudadNumber} (${Number(match.cartociudadDistance).toFixed(1)} m)` : ''}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
   } else if (match.type === 'path') {
     const pi = match.pathInfo || {};
     const start = Array.isArray(pi.startCoordinates) ? `${pi.startCoordinates[1].toFixed(7)}, ${pi.startCoordinates[0].toFixed(7)}` : 'No disponible';
@@ -3607,8 +3613,7 @@ function resultAsText() {
   }
   const intersectionText = match.intersections && match.intersections.length ? `\n\nINTERSECCIÓN VIARIA\n${match.intersections.map(item => `${item.kind === 'road' ? 'Carretera' : 'Camino'}: ${item.name}${item.code ? ` (${item.code})` : ''}\nPK: ${item.interpolated ? formatPk(item.interpolated.km) + ' (interpolado)' : 'No calculable con hitos del mismo vial'}`).join('\n')}` : '';
   const viario = viarioTextLines(match).length ? `\n${viarioTextLines(match).join('\n')}` : '';
-  const cadastreText = match.type === 'street' && match.cadastralInfo ? `\n\nINFORMACIÓN CATASTRAL\n${cadastralLines(match.cadastralInfo).join('\n')}` : '';
-  return `${coords}${details}${intersectionText}${viario}${cadastreText}\n\nFuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · Institut Cartogràfic Valencià.`;
+  return `${coords}${details}${intersectionText}${viario}\n\nFuentes: Institut Cartogràfic Valencià · IGN/CNIG · CartoCiudad.`;
 }
 
 function reportSections() {
@@ -3626,7 +3631,7 @@ function reportSections() {
     { type: 'row', text: altitudeText() }
   ];
   if (match.type === 'road') {
-    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} · calculado por interpolación` : 'No calculable con los hitos disponibles';
+    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} · calculado al metro sobre el eje` : 'No calculable con los hitos disponibles';
     sections.push(
       { type: 'heading', text: 'CARRETERA · CATÁLOGO DEL SISTEMA VIARIO' },
       { type: 'row', text: `Carretera: ${match.roadName}` },
@@ -3636,13 +3641,12 @@ function reportSections() {
     );
   } else if (match.type === 'street') {
     sections.push(
-      { type: 'heading', text: 'CALLE · EJE ICV + DOMICILIO CATASTRAL POR COORDENADAS' },
+      { type: 'heading', text: 'DIRECCIÓN · CALLE Y PORTAL' },
+      { type: 'row', text: `Localidad / municipio: ${match.municipality || 'No disponible'}` },
       { type: 'row', text: `Calle: ${match.streetName}` },
-      { type: 'row', text: `Portal más cercano de la misma calle: ${match.number || 'No identificado'}${Number.isFinite(match.portalDistance) ? ` · a ${match.portalDistance.toFixed(1)} m` : ''}` },
-      { type: 'row', text: `Dirección catastral: ${match.cadastralAddress || (match.cadastralAddressStatus === 'ambiguous' ? (match.cadastralAddressOptions || []).join(' / ') : 'No disponible')}` },
+      { type: 'row', text: `Número de portal: ${match.number || 'No identificado'}${Number.isFinite(match.portalDistance) ? ` · GPS a ${match.portalDistance.toFixed(1)} m` : ''}` },
       { type: 'row', text: `Fuente del número de portal: ${match.numberSource || match.portalSource || match.streetSource || 'No disponible'}` },
       ...(match.cartociudadNumber ? [{ type: 'row', text: `Número CartoCiudad para contraste: ${match.cartociudadNumber}${Number.isFinite(match.cartociudadDistance) ? ` · a ${match.cartociudadDistance.toFixed(1)} m` : ''}` }] : []),
-      ...(match.catastroAddressCheck ? [{ type: 'row', text: `Contraste del candidato CartoCiudad con Catastro: ${match.catastroAddressCheck.note}` }] : []),
       ...(match.postalCode ? [{ type: 'row', text: `Código postal: ${match.postalCode}` }] : []),
       ...(match.streetCode ? [{ type: 'row', text: `Código de vía ICV: ${match.streetCode}` }] : [])
     );
@@ -3666,18 +3670,13 @@ function reportSections() {
     sections.push({ type: 'heading', text: 'RESULTADO CARTOGRÁFICO' }, { type: 'row', text: match.note || 'Sin coincidencia próxima.' });
   }
   viarioTextLines(match).forEach(line => sections.push({ type: 'row', text: line }));
-  const cadastreRows = match.type === 'street' && match.cadastralInfo ? cadastralLines(match.cadastralInfo) : [];
-  if (cadastreRows.length) {
-    sections.push({ type: 'heading', text: 'INFORMACIÓN PARCELARIA · DIRECCIÓN GENERAL DEL CATASTRO' });
-    cadastreRows.forEach(line => sections.push({ type: 'row', text: line }));
-  }
   if (match.strictAccuracy === false) sections.push({ type: 'warning', text: `ADVERTENCIA: ubicación aceptada manualmente con precisión superior a ${state.targetAccuracyMeters} m (± ${accuracy.toFixed(1)} m). Comprueba la posición antes de utilizarla como referencia técnica.` });
   if (match.intersections && match.intersections.length) {
     sections.push({ type: 'heading', text: 'INTERSECCIÓN VIARIA' });
     match.intersections.forEach(item => sections.push({ type: 'row', text: `${item.kind === 'road' ? 'Carretera' : 'Camino'}: ${item.name} · PK: ${item.interpolated ? formatPk(item.interpolated.km) + ' (interpolado)' : 'No calculable con hitos del mismo vial'}` }));
   }
   if (match.type === 'road' && match.interpolated) sections.push({ type: 'note', text: 'El PK interpolado es una estimación geométrica y no un dato certificado emitido directamente por el ICV.' });
-  sections.push({ type: 'footer', text: 'Fuentes: Institut Cartogràfic Valencià · Dirección General del Catastro · IGN/CNIG MDT05. Coordenadas WGS84.' });
+  sections.push({ type: 'footer', text: 'Fuentes: Institut Cartogràfic Valencià · IGN/CNIG MDT05 · CartoCiudad. Coordenadas WGS84.' });
   return sections;
 }
 
