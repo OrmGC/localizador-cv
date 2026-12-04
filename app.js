@@ -1459,31 +1459,79 @@ async function queryOsmPath(position) {
   }
   return { status: 'unavailable', error: errors.join(' · ') || 'OpenStreetMap no disponible.' };
 }
-async function queryCatalogPaths(bbox, userPoint) {
-  const layer=await discoverPathsLayer();
-  const nearby=await fetchWfs(layer.name,bbox,3000);
-  const pathFeatures=nearby.filter(isOfficialPathFeature);
-  let features=pathFeatures, candidates=reconstructPathCandidates(features,userPoint), nearest=candidates[0]||null;
-  let fullVialRetrieved=false, fullVialError='';
-  if(nearest&&nearest.id) {
-    try {
-      const all=await fetchWfsByVialId(layer.name,nearest.id,10000);
-      const same=all.filter(f=>isOfficialPathFeature(f) && normVialId(getProperty(f.properties||{},['id_vial','ID_VIAL','idvial']))===nearest.id);
-      if(same.length) { features=same; candidates=reconstructPathCandidates(features,userPoint); nearest=candidates[0]||nearest; fullVialRetrieved=true; }
-      else fullVialError='El filtro por id_vial no devolvió segmentos coincidentes.';
-    } catch(error) { fullVialError=error.message; }
+async function queryCatalogPaths(bbox, userPoint, accuracy = 5) {
+  const layer = await discoverPathsLayer();
+  let nearby = [];
+  let wfsError = '';
+  try {
+    nearby = await fetchWfs(layer.name, bbox, 3000);
+  } catch (error) {
+    wfsError = error.message || String(error);
   }
-  if(!nearest) return {status:'not-found',layerName:layer.name,layerTitle:layer.title||layer.name,featureCount:nearby.length,distance:null,candidates:[]};
-  const withinRange=nearest.projection.distance<=CONFIG.pathSnapLimitMeters;
-  const continuity=fullVialRetrieved
-    ? `Se han recuperado ${nearest.segmentCount} segmento(s) con el mismo id_vial y reconstruido sus tramos conectados.`
-    : `No se ha podido verificar el trazado completo por id_vial${fullVialError?`: ${fullVialError}`:''}. El inicio y la longitud corresponden al componente cartográfico recuperado, no necesariamente al extremo absoluto del camino.`;
-  return {status:withinRange?'found':'not-found',layerName:layer.name,layerTitle:layer.title||layer.name,
-    featureCount:features.length,candidates,name:nearest.name,attributes:extractViarioAttributes(nearest.props,'path'),
-    distance:nearest.projection.distance,nearestName:nearest.name,nearestDistance:nearest.projection.distance,
-    vialId:nearest.id||'',segmentCount:nearest.segmentCount,startCoordinates:nearest.startCoordinates,endCoordinates:nearest.endCoordinates,
-    distanceFromStart:nearest.distanceFromStart,totalLength:nearest.totalLength,componentCount:nearest.componentCount,
-    reconstructed:nearest.reconstructed,fullVialRetrieved,fullVialError,continuity};
+  const pathFeatures = nearby.filter(isOfficialPathFeature);
+  let features = pathFeatures;
+  let candidates = reconstructPathCandidates(features, userPoint);
+  let nearest = candidates[0] || null;
+  let fullVialRetrieved = false;
+  let fullVialError = '';
+
+  // Recover the full id_vial only when the nearest official path is already
+  // inside the GPS snap tolerance; a distant Camino must not delay fallback.
+  if (nearest && nearest.id && nearest.projection.distance <= CONFIG.pathSnapLimitMeters) {
+    try {
+      const all = await fetchWfsByVialId(layer.name, nearest.id, 10000);
+      const same = all.filter(feature =>
+        isOfficialPathFeature(feature)
+        && normVialId(getProperty(feature.properties || {}, ['id_vial', 'ID_VIAL', 'idvial'])) === nearest.id
+      );
+      if (same.length) {
+        features = same;
+        candidates = reconstructPathCandidates(features, userPoint);
+        nearest = candidates[0] || nearest;
+        fullVialRetrieved = true;
+      } else {
+        fullVialError = 'El filtro por id_vial no devolvió segmentos coincidentes.';
+      }
+    } catch (error) {
+      fullVialError = error.message || String(error);
+    }
+  }
+
+  if (nearest && nearest.projection.distance <= CONFIG.pathSnapLimitMeters) {
+    const continuity = fullVialRetrieved
+      ? `Se han recuperado ${nearest.segmentCount} segmento(s) con el mismo id_vial y reconstruido sus tramos conectados.`
+      : `No se ha podido verificar el trazado completo por id_vial${fullVialError ? `: ${fullVialError}` : ''}. El inicio y la longitud corresponden al componente cartográfico recuperado, no necesariamente al extremo absoluto del camino.`;
+    return {
+      status: 'found', layerName: layer.name, layerTitle: layer.title || layer.name,
+      featureCount: features.length, candidates, name: nearest.name,
+      attributes: extractViarioAttributes(nearest.props, 'path'),
+      distance: nearest.projection.distance, nearestName: nearest.name,
+      nearestDistance: nearest.projection.distance, vialId: nearest.id || '',
+      segmentCount: nearest.segmentCount, startCoordinates: nearest.startCoordinates,
+      endCoordinates: nearest.endCoordinates, distanceFromStart: nearest.distanceFromStart,
+      totalLength: nearest.totalLength, componentCount: nearest.componentCount,
+      reconstructed: nearest.reconstructed, fullVialRetrieved, fullVialError, continuity
+    };
+  }
+
+  // V61 only searched the ICV road-catalogue Camino class here. Manual search
+  // used IGN and NTV as well, so restore those same official sources to GPS.
+  const externalFallback = await queryNearbyNamedPathFallback(userPoint, accuracy).catch(error => ({
+    status: 'not-found', error: error.message || String(error)
+  }));
+  if (externalFallback && externalFallback.status === 'found') return externalFallback;
+
+  return {
+    status: 'not-found',
+    layerName: layer.name,
+    layerTitle: layer.title || layer.name,
+    featureCount: nearby.length,
+    distance: nearest ? nearest.projection.distance : null,
+    nearestDistance: nearest ? nearest.projection.distance : null,
+    candidates: [],
+    error: [wfsError, externalFallback && externalFallback.error].filter(Boolean).join(' · ')
+      || 'No se ha encontrado un camino con nombre publicado dentro del umbral GPS.'
+  };
 }
 
 function makeBBox(point, radius) {
@@ -1500,7 +1548,15 @@ function catalogSegmentClass(props) {
   const vialType = normalizeLayerText(getProperty(props, [
     'dtipovial', 'tipo_vial', 'tipovial', 'tipo'
   ]) || '');
-  const roadCode = normalizeLayerText(getProperty(props, ['clau', 'codigo_carretera', 'codi_carretera']) || '');
+  const roadCode = normalizeLayerText(getProperty(props, [
+    'clau', 'codigo_carretera', 'codi_carretera', 'cod_carretera', 'carretera'
+  ]) || '');
+  const designationText = getProperty(props, [
+    'designacion', 'designació', 'nom_actual_catvias', 'nombre', 'name',
+    'cod_carretera', 'codi_carretera', 'codigo_carretera', 'carretera', 'clau'
+  ]);
+  const hasExplicitRoadDesignation = typeof extractRoadDesignationCodes === 'function'
+    && extractRoadDesignationCodes(designationText || '').length > 0;
 
   // These are the ICV model's actual discriminators: jerarquia, clase and
   // dtipovial. Use the road/street type as well as the physical class; relying
@@ -1523,7 +1579,8 @@ function catalogSegmentClass(props) {
   // clau is the CEGESEM road code. The physical class "Carretera
   // convencional" is also an explicit road designation; a generic name alone
   // must never turn a street into a carretera. Urban/path classes take priority.
-  const road = !explicitStreet && !path && (mainRoadHierarchy || physicalRoad || Boolean(roadCode));
+  const road = !explicitStreet && !path
+    && (mainRoadHierarchy || physicalRoad || hasExplicitRoadDesignation);
   const urban = explicitStreet;
   return {
     kind: road ? 'road' : urban ? 'street' : path ? 'path' : 'other',
@@ -1563,9 +1620,29 @@ function roadCandidates(features, userPoint) {
     if (classification.kind !== 'road') continue;
 
     const categoryKey = `${classification.hierarchy}|${classification.physicalClass}|${classification.vialType}`;
-    const key = `${id || `feature-${groups.size}`}|${categoryKey}`;
-    if (!groups.has(key)) groups.set(key, { id, props, parts: [], classification });
-    groups.get(key).parts.push(...geometryLineParts(feature.geometry));
+    // One id_vial is one linear identity even when hierarchy/class/type changes
+    // between adjacent catalogue fragments. Splitting the graph by those
+    // descriptive attributes used to break PK interpolation and junctions.
+    const featureIdentity = feature.id || feature.fid || `feature-${groups.size}`;
+    const key = id ? `id:${id}` : `feature:${featureIdentity}|${categoryKey}`;
+    if (!groups.has(key)) groups.set(key, {
+      id, props: { ...props }, propDistance: candidate.projection.distance,
+      parts: [], features: [], classification
+    });
+    const group = groups.get(key);
+    if (candidate.projection.distance < group.propDistance) {
+      group.props = { ...group.props, ...props };
+      group.propDistance = candidate.projection.distance;
+    } else {
+      for (const [property, value] of Object.entries(props)) {
+        if ((group.props[property] === null || group.props[property] === undefined || String(group.props[property]).trim() === '')
+          && value !== null && value !== undefined && String(value).trim() !== '') {
+          group.props[property] = value;
+        }
+      }
+    }
+    group.parts.push(...geometryLineParts(feature.geometry));
+    group.features.push(feature);
   }
   const roads = [];
   for (const group of groups.values()) {
@@ -1575,6 +1652,69 @@ function roadCandidates(features, userPoint) {
   }
   roads.sort((a,b) => a.projection.distance-b.projection.distance);
   return { road: roads[0] || null, roads, urban: nearestUrban, path: nearestPathCandidate };
+}
+
+function rebuildGpsRoadCandidate(features, seedRoad, userPoint) {
+  if (!seedRoad || !seedRoad.id) return null;
+  const wantedId = normVialId(seedRoad.id);
+  const sameVial = uniqueFeaturesByGeometry(features || []).filter(feature =>
+    normVialId(getProperty(feature.properties || {}, ['id_vial', 'ID_VIAL', 'idvial'])) === wantedId
+  );
+  const usable = sameVial.filter(feature => {
+    const classification = catalogSegmentClass(feature.properties || {});
+    // The local seed has already established this id_vial as a road. Keep
+    // same-vial fragments with incomplete metadata, but never mix in an
+    // expressly urban or Camino-classified segment.
+    return classification.kind !== 'street' && classification.kind !== 'path';
+  });
+  const parts = usable.flatMap(feature => geometryLineParts(feature.geometry));
+  const paths = mergeConnectedLines(parts);
+  const projection = nearestPath(userPoint, paths);
+  if (!projection) return null;
+  const nearestFeature = usable.map(feature => ({
+    feature,
+    projected: projectFeatureLines(feature, userPoint)
+  })).filter(item => item.projected)
+    .sort((a, b) => a.projected.projection.distance - b.projected.projection.distance)[0];
+  const props = nearestFeature ? nearestFeature.feature.properties || {} : seedRoad.props || {};
+  return {
+    ...seedRoad,
+    props,
+    features: usable,
+    paths,
+    projection,
+    classification: catalogSegmentClass(props),
+    segmentCount: usable.length,
+    componentCount: paths.length,
+    reconstructed: usable.length > 1
+  };
+}
+
+async function recoverGpsRoadForPk(road, userPoint, pkFeatures) {
+  if (!road || !road.id) return { road, pkFeatures: pkFeatures || [], recovered: false };
+  const seedLines = road.features || [];
+  const seedMarkers = (pkFeatures || []).filter(feature =>
+    normVialId(getProperty(feature.properties || {}, ['id_vial', 'ID_VIAL', 'idvial'])) === normVialId(road.id)
+  );
+  const [lineResult, markerResult] = await Promise.allSettled([
+    fetchWfsByVialId('CatalogoViarioCV.RedCarreteras', road.id, 10000, seedLines),
+    fetchWfsByVialId('CatalogoViarioCV.PKs', road.id, 10000, seedMarkers)
+  ]);
+  const lineFeatures = lineResult.status === 'fulfilled' ? lineResult.value : [];
+  const recoveredMarkers = markerResult.status === 'fulfilled' ? markerResult.value : [];
+  const combinedRoad = rebuildGpsRoadCandidate([...seedLines, ...lineFeatures], road, userPoint);
+  const combinedMarkers = uniqueFeaturesByGeometry([...(pkFeatures || []), ...recoveredMarkers]);
+  const roadDistanceLimit = Math.max(CONFIG.roadSnapLimitMeters, road.projection.distance + 5);
+  const usableRoad = combinedRoad && combinedRoad.projection.distance <= roadDistanceLimit
+    ? combinedRoad : road;
+  return {
+    road: usableRoad,
+    pkFeatures: combinedMarkers,
+    recovered: lineResult.status === 'fulfilled' || markerResult.status === 'fulfilled',
+    errors: [lineResult, markerResult]
+      .filter(result => result.status === 'rejected')
+      .map(result => result.reason && result.reason.message || String(result.reason))
+  };
 }
 
 function findNearestPk(features, idVial, userPoint) {
@@ -1615,8 +1755,21 @@ function interpolatePk(pkFeatures, road, userPoint) {
     projectedMarkers.push({ along: proj.along, km, raw, feature, distance: distance(userPoint, xy), props });
   }
   projectedMarkers.sort((a, b) => a.along - b.along);
-  if (projectedMarkers.length < 2) return null;
+  if (!projectedMarkers.length) return null;
   const here = road.projection.along;
+  // At (or just beyond) a published PK marker there may be no second marker
+  // on the short returned axis fragment. In that case the closest official
+  // marker is a valid result only when the projected station is within 8 m.
+  const nearestMarker = projectedMarkers.reduce((best, marker) =>
+    !best || Math.abs(marker.along - here) < Math.abs(best.along - here) ? marker : best, null);
+  if (nearestMarker && Math.abs(nearestMarker.along - here) <= 8
+    && nearestMarker.distance <= Math.max(12, road.projection.distance + 8)) {
+    return {
+      km: nearestMarker.km, before: nearestMarker, after: nearestMarker, span: 0,
+      exactMarker: true, markerDistance: nearestMarker.distance
+    };
+  }
+  if (projectedMarkers.length < 2) return null;
   let before = null;
   let after = null;
   for (const marker of projectedMarkers) {
@@ -3336,9 +3489,9 @@ function buildIntersectionCandidates(roadCandidatesList, pathCandidatesList, str
   }
   // Limitar los cálculos geométricos a los candidatos próximos para evitar que
   // las capas de una zona urbana densa multipliquen innecesariamente los pares.
-  const eligible = [...byKind.road.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,14),
-    ...byKind.path.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,14),
-    ...byKind.street.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,18)];
+  const eligible = [...byKind.road.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,32),
+    ...byKind.path.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,24),
+    ...byKind.street.sort((a,b)=>a.projection.distance-b.projection.distance).slice(0,36)];
   if (eligible.length < 2) return [];
 
   const junctions = [];
@@ -3456,7 +3609,7 @@ async function lookupLocation(position, strictAccuracy) {
     fetchWfs('CatalogoViarioCV.RedCarreteras', routeBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
     fetchWfs('Callejero.Portales', portalBBox, 5000).then(features => ({ features })).catch(error => ({ error })),
     fetchWfs('Callejero.Calles', urbanBBox).then(features => ({ features })).catch(error => ({ error })),
-    queryCatalogPaths(routeBBox, userPoint).then(paths => ({ paths })).catch(pathError => ({ pathError }))
+    queryCatalogPaths(routeBBox, userPoint, accuracy).then(paths => ({ paths })).catch(pathError => ({ pathError }))
   ]);
   const [pkResult, roadResult, portalResult, streetResult, pathsResult] = requests;
   const baseResults = [pkResult, roadResult, portalResult, streetResult];
@@ -3472,36 +3625,23 @@ async function lookupLocation(position, strictAccuracy) {
     layerTitle: 'Caminos',
     error: pathsResult.pathError ? pathsResult.pathError.message : 'La capa Caminos no ha devuelto datos.'
   };
-  const pkFeatures = pkResult.features || [];
+  let pkFeatures = pkResult.features || [];
   const roadFeatures = roadResult.features || [];
   const portalFeatures = portalResult.features || [];
   const streetFeatures = streetResult.features || [];
   const catalogCandidates = roadCandidates(roadFeatures, userPoint);
   const streetCandidatesForIntersections = buildStreetIntersectionCandidates(streetFeatures, userPoint);
-  const intersectionCandidates = buildIntersectionCandidates(
-    catalogCandidates.roads,
-    pathInfo.candidates || [],
-    streetCandidatesForIntersections,
-    pkFeatures,
-    portalFeatures,
-    userPoint,
-    accuracy
-  );
-  const intersections = intersectionCandidates.length >= 2 ? intersectionCandidates : [];
 
-  const road = catalogCandidates.road;
+  let road = catalogCandidates.road;
   const catalogUrban = catalogCandidates.urban;
   const catalogPath = catalogCandidates.path;
-  const matchedPkList = findNearestPk(pkFeatures, road ? road.id : '', userPoint);
-  const nearestPk = matchedPkList[0] || null;
-
   const street = nearestStreet(streetFeatures, userPoint);
   const portal = nearestPortal(portalFeatures, street, userPoint);
   const streetLineName = street && street.name ? String(street.name).trim() : '';
   const streetDistance = street ? street.projection.distance : null;
   // The ICV street-axis layer owns the street name. A portal number is accepted
-  // only when the portal can be linked to that same street by an explicit vial ID
-  // only by exact id_vial equality; proximity or name alone never assigns a number.
+  // only when the portal can be linked to that same street by exact id_vial
+  // equality; proximity or name alone never assigns a number.
   const portalLimit = Math.min(CONFIG.portalSnapLimitMeters, Math.max(25, (Number(accuracy) || 5) * 1.5 + 15));
   const streetUsable = Boolean(street && streetDistance <= CONFIG.streetSnapLimitMeters);
   const portalHasStreetLink = Boolean(portal && portal.sameStreet);
@@ -3517,15 +3657,70 @@ async function lookupLocation(position, strictAccuracy) {
   ].filter(Number.isFinite);
   const nearestStreetEvidence = streetEvidenceDistances.length ? Math.min(...streetEvidenceDistances) : null;
   const streetMatchAvailable = streetUsable || portalUsable || catalogUrbanUsable;
+  const pathDistance = pathInfo && pathInfo.status === 'found'
+    ? Number(pathInfo.distance ?? pathInfo.nearestDistance) : Infinity;
+  const pathUsable = Number.isFinite(pathDistance) && pathDistance <= CONFIG.pathSnapLimitMeters;
 
-  // A road wins over a Camino at an intersection. If a Callejero edge or
-  // portal is materially closer than the road axis, however, report the street;
-  // within a 5 m tie the road keeps priority to avoid unstable flip-flopping.
-  const roadWithinSnap = Boolean(road && road.projection.distance <= CONFIG.roadSnapLimitMeters);
-  const roadWins = roadWithinSnap && (!streetMatchAvailable
-    || road.projection.distance <= nearestStreetEvidence + 5);
+  // Compare all nearby evidence, not just street evidence. A nearby named
+  // Camino must not be hidden by a street lying farther from the GPS position.
+  // Official roads retain priority only within a 5 m tie.
+  let roadWithinSnap = Boolean(road && road.projection.distance <= CONFIG.roadSnapLimitMeters);
+  const competingDistances = [
+    streetMatchAvailable ? nearestStreetEvidence : Infinity,
+    pathUsable ? pathDistance : Infinity
+  ].filter(Number.isFinite);
+  const nearestCompetingDistance = competingDistances.length ? Math.min(...competingDistances) : Infinity;
+  let roadWins = roadWithinSnap
+    && (!Number.isFinite(nearestCompetingDistance) || road.projection.distance <= nearestCompetingDistance + 5);
+  let pathWins = pathUsable
+    && (!roadWithinSnap || pathDistance + 5 < road.projection.distance)
+    && (!streetMatchAvailable || pathDistance + 5 < nearestStreetEvidence);
+
+  // A local BBOX can return only part of a road axis. If a valid road wins the
+  // GPS match but the first PK interpolation fails, recover the complete
+  // RedCarreteras and PK series for that exact id_vial, then retry. This avoids
+  // adding network requests to positions whose first interpolation succeeds.
+  let roadInterpolation = roadWins ? interpolatePk(pkFeatures, road, userPoint) : null;
+  if (roadWins && road && road.id && !roadInterpolation) {
+    try {
+      const recovered = await recoverGpsRoadForPk(road, userPoint, pkFeatures);
+      if (recovered.road) {
+        road = recovered.road;
+        catalogCandidates.road = road;
+        const roadIndex = catalogCandidates.roads.findIndex(item => item.id === road.id);
+        if (roadIndex >= 0) catalogCandidates.roads[roadIndex] = road;
+        catalogCandidates.roads.sort((a, b) => a.projection.distance - b.projection.distance);
+      }
+      pkFeatures = recovered.pkFeatures || pkFeatures;
+      roadInterpolation = interpolatePk(pkFeatures, road, userPoint);
+      roadWithinSnap = Boolean(road && road.projection.distance <= CONFIG.roadSnapLimitMeters);
+      roadWins = roadWithinSnap
+        && (!Number.isFinite(nearestCompetingDistance) || road.projection.distance <= nearestCompetingDistance + 5);
+      pathWins = pathUsable
+        && (!roadWithinSnap || pathDistance + 5 < road.projection.distance)
+        && (!streetMatchAvailable || pathDistance + 5 < nearestStreetEvidence);
+    } catch (error) {
+      // A failure to expand the same vial must not discard the original local
+      // road candidate or prevent the rest of the GPS result from rendering.
+      roadInterpolation = interpolatePk(pkFeatures, road, userPoint);
+    }
+  }
+
+  const matchedPkList = findNearestPk(pkFeatures, road ? road.id : '', userPoint);
+  const nearestPk = matchedPkList[0] || null;
+  const intersectionCandidates = buildIntersectionCandidates(
+    catalogCandidates.roads,
+    pathInfo.candidates || [],
+    streetCandidatesForIntersections,
+    pkFeatures,
+    portalFeatures,
+    userPoint,
+    accuracy
+  );
+  const intersections = intersectionCandidates.length >= 2 ? intersectionCandidates : [];
+
   if (roadWins) {
-    const interpolated = interpolatePk(pkFeatures, road, userPoint);
+    const interpolated = roadInterpolation;
     const roadCode = fieldName([{ properties: road.props }], [
       'designacion', 'designació', 'codigo', 'codi', 'cod_carretera', 'carretera', 'clau', 'id_vial'
     ]);
@@ -3542,6 +3737,18 @@ async function lookupLocation(position, strictAccuracy) {
         || pathInfo.status === 'found',
       intersections,
       sourceCounts: { pks: pkFeatures.length, roads: roadFeatures.length }
+    };
+  }
+
+  if (pathWins) {
+    const osmPathInfo = await queryOsmPath(position).catch(error => ({ status: 'unavailable', error: error.message }));
+    return {
+      type: 'path', pathInfo: { ...pathInfo, osm: osmPathInfo },
+      pathName: pathInfo.name, intersections,
+      viarioAttributes: pathInfo.attributes || {},
+      pathDistance,
+      accuracy, strictAccuracy, position,
+      pathSource: pathInfo.layerTitle || pathInfo.layerName
     };
   }
 
@@ -3591,16 +3798,6 @@ async function lookupLocation(position, strictAccuracy) {
   // Only a dedicated feature type discovered by exact layer name/title can be
   // presented as the Caminos layer. An explicit service-road type from the
   // viario catalogue is a separate, clearly identified fallback.
-  if (pathInfo.status === 'found') {
-    const osmPathInfo = await queryOsmPath(position).catch(error => ({ status: 'unavailable', error: error.message }));
-    return {
-      type: 'path', pathInfo: { ...pathInfo, osm: osmPathInfo }, pathName: pathInfo.name, intersections,
-      viarioAttributes: pathInfo.attributes || {},
-      pathDistance: pathInfo.distance,
-      accuracy, strictAccuracy, position,
-      pathSource: pathInfo.layerTitle || pathInfo.layerName
-    };
-  }
   if (catalogPath && catalogPath.projection.distance <= CONFIG.pathSnapLimitMeters) {
     const osmPathInfo = await queryOsmPath(position).catch(error => ({ status: 'unavailable', error: error.message }));
     const props = catalogPath.props || {};
@@ -3769,8 +3966,12 @@ function displayMatch(match) {
     renderViarioDetails('roadViarioDetails', match, 'Carretera');
     if (match.interpolated) {
       $('pkValue').textContent = formatPk(match.interpolated.km);
-      $('pkMethod').textContent = 'PK calculado al metro sobre el eje entre dos hitos oficiales del mismo vial';
-      $('resultNote').textContent = 'El PK mostrado está calculado y redondeado al metro mediante interpolación geométrica sobre el eje entre dos hitos oficiales del mismo vial. No es una lectura de un receptor de carretera ni un PK certificado por el ICV. El hito oficial más próximo se indica como referencia.';
+      $('pkMethod').textContent = match.interpolated.exactMarker
+        ? `Hito oficial coincidente con el eje GPS (separación GPS–hito ${Number(match.interpolated.markerDistance).toFixed(1)} m)`
+        : 'PK calculado al metro sobre el eje entre dos hitos oficiales del mismo vial';
+      $('resultNote').textContent = match.interpolated.exactMarker
+        ? 'La posición proyectada está a 8 m o menos de un hito PK oficial del mismo vial; se muestra la numeración publicada por el ICV, sin extrapolar más allá del tramo.'
+        : 'El PK mostrado está calculado y redondeado al metro mediante interpolación geométrica sobre el eje entre dos hitos oficiales del mismo vial. No es una lectura de un receptor de carretera ni un PK certificado por el ICV. El hito oficial más próximo se indica como referencia.';
     } else if (match.nearestPk && match.nearestPk.numberRaw !== undefined) {
       $('pkValue').textContent = 'No se puede calcular';
       $('pkMethod').textContent = 'Solo se ha localizado un hito oficial de referencia';
@@ -3876,7 +4077,9 @@ function resultAsText() {
   if (!match) return coords;
   let details = '';
   if (match.type === 'road') {
-    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} (calculado al metro sobre el eje)` : 'No calculable con los hitos disponibles';
+    const pk = match.interpolated
+      ? `${formatPk(match.interpolated.km)} (${match.interpolated.exactMarker ? 'hito oficial próximo al eje GPS' : 'calculado al metro sobre el eje'})`
+      : 'No calculable con los hitos disponibles';
     details = `\nCarretera: ${match.roadName}${match.roadCode ? `\nCódigo / designación: ${match.roadCode}` : ''}\nPunto kilométrico: ${pk}\nPK oficial de referencia: ${match.nearestPk ? match.nearestPk.numberRaw : 'No disponible'}`;
   } else if (match.type === 'street') {
     details = `\nLocalidad / municipio: ${match.municipality || 'No disponible'}\nCalle: ${match.streetName}\nNúmero de portal: ${match.number || 'No identificado'}\nFuente del número de portal: ${match.numberSource || match.portalSource || match.streetSource || 'No disponible'}${match.cartociudadNumber ? `\nNúmero CartoCiudad para contraste: ${match.cartociudadNumber} (${Number(match.cartociudadDistance).toFixed(1)} m)` : ''}${match.postalCode ? `\nCódigo postal: ${match.postalCode}` : ''}${match.streetCode ? `\nCódigo de vía ICV: ${match.streetCode}` : ''}`;
@@ -3908,7 +4111,9 @@ function reportSections() {
     { type: 'row', text: altitudeText() }
   ];
   if (match.type === 'road') {
-    const pk = match.interpolated ? `${formatPk(match.interpolated.km)} · calculado al metro sobre el eje` : 'No calculable con los hitos disponibles';
+    const pk = match.interpolated
+      ? `${formatPk(match.interpolated.km)} · ${match.interpolated.exactMarker ? 'hito oficial próximo al eje GPS' : 'calculado al metro sobre el eje'}`
+      : 'No calculable con los hitos disponibles';
     sections.push(
       { type: 'heading', text: 'CARRETERA · CATÁLOGO DEL SISTEMA VIARIO' },
       { type: 'row', text: `Carretera: ${match.roadName}` },
@@ -6053,7 +6258,6 @@ async function discoverNtvLineLayers() {
   // Prioritize local/detail layers first (cv05, cv10, cv25, ...), because
   // small-scale overview layers omit many minor paths and farm tracks.
   discovered.sort((a, b) => ntvLayerScaleRank(a.layerName) - ntvLayerScaleRank(b.layerName));
-  NTV_LINE_LAYER_DESCRIPTORS = discovered;
   if (!discovered.length) {
     // Last-resort known layer published by the ICV: cv250_lineal (ID 10).
     // Local-scale layers are preferred whenever the service root is reachable.
@@ -6065,6 +6269,7 @@ async function discoverNtvLineLayers() {
       maxRecordCount: 1000, supportsPagination: true
     });
   }
+  NTV_LINE_LAYER_DESCRIPTORS = discovered;
   return NTV_LINE_LAYER_DESCRIPTORS;
 }
 
@@ -6380,6 +6585,240 @@ function ntvFeatureIsPath(feature) {
   return explicitPathName && !explicitlyNonPath;
 }
 
+
+// GPS reverse lookup for named rural paths. The manual path search already
+// uses NTV and IGN, but V61's GPS classifier queried only RedCarreteras. This
+// reuses those official line sources spatially so a named path can be found
+// even when it is absent from the ICV road-catalogue Camino class.
+function buildNearbyNamedPathCandidates(features, userPoint, sourceType) {
+  const groups = new Map();
+  for (const feature of features || []) {
+    const props = feature && (feature.properties || feature.attributes) || {};
+    if (sourceType === 'ntv' && !ntvFeatureIsPath(feature)) continue;
+    const name = sourceType === 'ntv'
+      ? ntvNameOfFeature(feature)
+      : (pathFeatureNamesFromProperties(props)[0] || '');
+    if (!String(name || '').trim()) continue;
+    const identity = normalizeNtvSearchName(name);
+    if (!identity) continue;
+    const id = getProperty(props, sourceType === 'ntv'
+      ? ['toponimo_id', 'toponimoId', 'OBJECTID', 'objectid']
+      : ['Vial_id', 'vial_id', 'id_tramo', 'OBJECTID', 'objectid'])
+      || feature.id || feature.fid || '';
+    const key = `${sourceType}|${identity}`;
+    const parts = geometryLineParts(feature.geometry);
+    if (!parts.length) continue;
+    if (!groups.has(key)) groups.set(key, {
+      id: String(id || key), name: String(name).trim(), props, features: [], parts: []
+    });
+    const group = groups.get(key);
+    group.features.push(feature);
+    group.parts.push(...parts);
+    if (String(name).length > group.name.length) group.name = String(name).trim();
+  }
+
+  const candidates = [];
+  for (const group of groups.values()) {
+    const paths = mergeConnectedLines(group.parts, 3);
+    const projection = nearestPath(userPoint, paths);
+    if (!projection) continue;
+    const selectedLine = projection.path || paths[projection.pathIndex];
+    const start = selectedLine && selectedLine.length ? selectedLine[0] : null;
+    const end = selectedLine && selectedLine.length ? selectedLine[selectedLine.length - 1] : null;
+    candidates.push({
+      kind: 'path',
+      id: group.id,
+      name: group.name,
+      props: group.props,
+      attributes: { source: sourceType === 'ntv' ? 'Nomenclàtor Toponímic ICV' : 'IGN/CNIG · Caminos y sendas' },
+      paths,
+      projection,
+      featureCount: group.features.length,
+      features: group.features,
+      startCoordinates: start ? utm30ToLonLat(start[0], start[1]) : null,
+      endCoordinates: end ? utm30ToLonLat(end[0], end[1]) : null,
+      distanceFromStart: projection.along,
+      totalLength: projection.total,
+      segmentCount: group.features.length,
+      source: sourceType === 'ntv' ? 'ICV · Nomenclàtor Toponímic' : 'IGN-CNIG · Caminos y sendas'
+    });
+  }
+  return candidates.sort((a, b) => a.projection.distance - b.projection.distance);
+}
+
+async function queryNtvPathsNearPoint(userPoint, radiusMeters = 300) {
+  const layers = await discoverNtvLineLayers();
+  // Local-scale layers are ordered first by discoverNtvLineLayers(). Keep the
+  // request bounded: detailed layers contain the relevant minor paths.
+  const selectedLayers = (layers || []).slice(0, 6);
+  if (!selectedLayers.length) throw new Error('No hay capas lineales del Nomenclàtor disponibles.');
+  const bbox = {
+    xmin: userPoint[0] - radiusMeters,
+    ymin: userPoint[1] - radiusMeters,
+    xmax: userPoint[0] + radiusMeters,
+    ymax: userPoint[1] + radiusMeters,
+    spatialReference: { wkid: 25830 }
+  };
+  const layerResults = await Promise.all(selectedLayers.map(async layer => {
+    const pageSize = Math.min(800, Number(layer.maxRecordCount) || 800);
+    const collected = [];
+    let offset = 0;
+    for (let page = 0; page < 2; page++) {
+      const params = new URLSearchParams({
+        where: '1=1',
+        outFields: '*',
+        returnGeometry: 'true',
+        outSR: '25830',
+        returnZ: 'false',
+        returnM: 'false',
+        geometry: JSON.stringify(bbox),
+        geometryType: 'esriGeometryEnvelope',
+        inSR: '25830',
+        spatialRel: 'esriSpatialRelIntersects',
+        resultRecordCount: String(pageSize),
+        f: 'json'
+      });
+      if (layer.supportsPagination) params.set('resultOffset', String(offset));
+      const { response, data } = await fetchJsonWithTimeout(`${layer.url}?${params.toString()}`, {
+        method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+      }, 6500, `Consulta GPS ${layer.layerName} del Nomenclàtor`);
+      if (!response.ok) throw new Error(`${layer.layerName} respondió HTTP ${response.status}`);
+      if (data.error) throw new Error(data.error.message || `Error en ${layer.layerName}`);
+      const rows = Array.isArray(data.features) ? data.features : [];
+      rows.forEach((feature, index) => {
+        const converted = arcgisLineFeatureToGeoJson(feature, offset + index);
+        if (converted) {
+          converted.properties.sourceLayer = layer.layerName;
+          converted.properties.sourceTitle = layer.title;
+          collected.push(converted);
+        }
+      });
+      offset += rows.length;
+      if (!layer.supportsPagination || !data.exceededTransferLimit || rows.length < pageSize) break;
+    }
+    return collected;
+  }));
+  return layerResults.flat();
+}
+
+
+function buildRasoAnchoredGpsPathCandidates(features, userPoint, anchor) {
+  if (!anchor) return [];
+  const parts = (features || []).flatMap(feature => geometryLineParts(feature && feature.geometry))
+    .map(part => part.map(featureXY).filter(Boolean))
+    .filter(part => part.length >= 2);
+  const lines = mergeConnectedLines(parts, 3);
+  const candidates = [];
+  for (const line of lines) {
+    const projection = projectOnLine(userPoint, line);
+    if (!projection || projection.distance > CONFIG.pathSnapLimitMeters) continue;
+    const references = pathLineReferenceProjections(line, anchor).filter(item => item.withinLimit);
+    // Require at least two independent municipal/legal reference points so a
+    // different unnamed Camino is not relabelled as Camino del Raso by chance.
+    if (references.length < 2) continue;
+    const start = line[0], end = line[line.length - 1];
+    candidates.push({
+      kind: 'path',
+      id: 'camino-del-raso-reference',
+      name: 'Camino del Raso',
+      props: (features || []).find(feature =>
+        geometryLineParts(feature && feature.geometry).some(part => part.length >= 2)
+      )?.properties || {},
+      attributes: { source: 'IGN-CNIG · geometría contrastada con referencias municipales y legales' },
+      paths: [line],
+      projection: { ...projection, path: line, pathIndex: 0 },
+      featureCount: (features || []).length,
+      features: features || [],
+      startCoordinates: utm30ToLonLat(start[0], start[1]),
+      endCoordinates: utm30ToLonLat(end[0], end[1]),
+      distanceFromStart: projection.along,
+      totalLength: polylineLength(line),
+      segmentCount: parts.length,
+      source: 'IGN-CNIG · Camino del Raso (referencias municipales/legales)',
+      referencePointCount: references.length
+    });
+  }
+  return candidates.sort((a, b) => a.projection.distance - b.projection.distance);
+}
+
+async function queryNearbyNamedPathFallback(userPoint, accuracy = 5) {
+  const searchRadius = Math.max(220, Math.min(400, (Number(accuracy) || 5) * 5 + 160));
+  const snapLimit = CONFIG.pathSnapLimitMeters;
+  const errors = [];
+
+  // IGN's national transport layer explicitly classifies features as Camino.
+  try {
+    const ignFeatures = await queryIgnCaminosLayer(
+      '', { xy: userPoint }, false, searchRadius, 7500
+    );
+    const ignCandidates = buildNearbyNamedPathCandidates(ignFeatures, userPoint, 'ign');
+    const nearestIgn = ignCandidates.find(candidate => candidate.projection.distance <= snapLimit);
+    if (nearestIgn) return buildNearbyPathInfo(nearestIgn, 'IGN-CNIG · Caminos y sendas');
+  } catch (error) {
+    errors.push(`IGN: ${error.message || String(error)}`);
+  }
+
+  // The NTV line layers contain locally named paths that are not always coded
+  // as Camino in RedCarreteras or in the national transport network.
+  try {
+    const ntvFeatures = await queryNtvPathsNearPoint(userPoint, searchRadius);
+    const ntvCandidates = buildNearbyNamedPathCandidates(ntvFeatures, userPoint, 'ntv');
+    const nearestNtv = ntvCandidates.find(candidate => candidate.projection.distance <= snapLimit);
+    if (nearestNtv) return buildNearbyPathInfo(nearestNtv, 'ICV · Nomenclàtor Toponímic');
+  } catch (error) {
+    errors.push(`Nomenclàtor: ${error.message || String(error)}`);
+  }
+
+  // Camino del Raso has documented PAM IF 2025 and PRUG control references.
+  // Some IGN features are geometrically correct but carry only a short label
+  // or no matching full name; accept that line only when it passes at least
+  // two independent published references and the GPS itself snaps to it.
+  try {
+    const rasoAnchor = osmPathOfficialReferenceAnchor('Camino del Raso');
+    if (rasoAnchor && distance(userPoint, rasoAnchor.xy) <= 2500) {
+      const rasoFeatures = await queryIgnCaminosLayer(
+        'Camino del Raso', rasoAnchor, false, 2500, 10000
+      );
+      const rasoCandidates = buildRasoAnchoredGpsPathCandidates(rasoFeatures, userPoint, rasoAnchor);
+      if (rasoCandidates.length) {
+        const pathInfo = buildNearbyPathInfo(rasoCandidates[0], 'IGN-CNIG · referencias municipales y legales');
+        pathInfo.layerName = 'IGN-CNIG · Camino del Raso';
+        pathInfo.layerTitle = 'Camino del Raso · geometría contrastada con referencias públicas';
+        pathInfo.continuity = `Geometría IGN contrastada con ${rasoCandidates[0].referencePointCount} referencias municipales/legales y ajustada a ${rasoCandidates[0].projection.distance.toFixed(1)} m del GPS.`;
+        return pathInfo;
+      }
+    }
+  } catch (error) {
+    errors.push(`Referencia del Camino del Raso: ${error.message || String(error)}`);
+  }
+  return errors.length ? { status: 'not-found', error: errors.join(' · ') } : null;
+}
+
+function buildNearbyPathInfo(candidate, layerTitle) {
+  const line = candidate.projection.path || candidate.paths[candidate.projection.pathIndex];
+  return {
+    status: 'found',
+    layerName: candidate.source || layerTitle,
+    layerTitle,
+    name: candidate.name,
+    distance: candidate.projection.distance,
+    nearestName: candidate.name,
+    nearestDistance: candidate.projection.distance,
+    candidates: [candidate],
+    attributes: candidate.attributes || {},
+    startCoordinates: candidate.startCoordinates,
+    endCoordinates: candidate.endCoordinates,
+    distanceFromStart: candidate.distanceFromStart,
+    totalLength: candidate.totalLength,
+    segmentCount: candidate.segmentCount,
+    componentCount: candidate.paths.length,
+    reconstructed: candidate.features?.length > 1,
+    fullVialRetrieved: false,
+    continuity: `Geometría lineal próxima al GPS recuperada de ${layerTitle}; nombre publicado: ${candidate.name}.`,
+    source: layerTitle
+  };
+}
+
 function ntvNameOfFeature(feature, requestedName) {
   const props = feature && feature.properties || {};
   const names = [...new Set([props.name, ...(Array.isArray(props.nameVariants) ? props.nameVariants : [])]
@@ -6488,6 +6927,7 @@ async function searchPathPkNtv(name, targetKm, municipalityFilter = '') {
     const group = groups.get(key);
     group.features.push(feature);
     group.parts.push(...geometryLineParts(feature.geometry));
+    group.features.push(feature);
   }
   for (const group of groups.values()) {
     const uniqueParts = new Map();
@@ -6898,6 +7338,7 @@ async function searchPathPkCv05(name, targetKm, municipalityFilter = '') {
     const group = groups.get(key);
     group.features.push(feature);
     group.parts.push(...geometryLineParts(feature.geometry));
+    group.features.push(feature);
     const ficha = normalizeCv05Fichas(getProperty(props, ['FICHA']));
     if (ficha) group.fichas.add(ficha);
   }
@@ -7597,7 +8038,7 @@ function ignPathFeatureToGeoJson(feature, index, fallbackSpatialReference = null
       : { type: 'MultiLineString', coordinates: parts }
   };
 }
-async function queryIgnCaminosLayer(name, officialAnchor, exactNameOnly = true) {
+async function queryIgnCaminosLayer(name, officialAnchor, exactNameOnly = true, searchDistanceOverride = null, timeoutMs = 16000) {
   const normalized = normalizeSearchName(name).toUpperCase();
   const tokens = normalized.split(' ').filter(token => token.length >= 4 && !['CAMINO','CAMINOS','CAMI','CAMINS','SENDA','SENDAS','PISTA'].includes(token));
   const token = tokens.sort((a, b) => b.length - a.length)[0] || normalized;
@@ -7621,7 +8062,9 @@ async function queryIgnCaminosLayer(name, officialAnchor, exactNameOnly = true) 
     params.set('geometryType', 'esriGeometryPoint');
     params.set('inSR', '25830');
     params.set('spatialRel', 'esriSpatialRelIntersects');
-    params.set('distance', exactNameOnly ? '5000' : '2500');
+    const searchDistance = Number(searchDistanceOverride);
+    params.set('distance', Number.isFinite(searchDistance) && searchDistance > 0
+      ? String(Math.round(searchDistance)) : (exactNameOnly ? '5000' : '2500'));
     params.set('units', 'esriSRUnit_Meter');
   } else {
     // For ordinary searches, use a distinctive toponym token globally.
@@ -7629,7 +8072,7 @@ async function queryIgnCaminosLayer(name, officialAnchor, exactNameOnly = true) 
   }
   const { response, data } = await fetchJsonWithTimeout(`${IGN_CAMINOS_LAYER_QUERY}?${params.toString()}`, {
     method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-  }, 16000, 'Red de caminos y sendas IGN-CNIG');
+  }, timeoutMs, 'Red de caminos y sendas IGN-CNIG');
   if (!response.ok) throw new Error(`IGN Caminos y sendas HTTP ${response.status}`);
   if (data.error) throw new Error(data.error.message || 'El servicio IGN de caminos devolvió un error.');
   const features = (data.features || []).map((feature, index) => ignPathFeatureToGeoJson(feature, index, data.spatialReference || null)).filter(Boolean);
@@ -7891,6 +8334,7 @@ async function searchPathPkInternal(name, pkText, municipalityFilter = '') {
         const group = groups.get(key);
         group.features.push(feature);
         group.parts.push(...geometryLineParts(feature.geometry));
+    group.features.push(feature);
       }
 
       const provisional = [];

@@ -1,11 +1,11 @@
-const CACHE_NAME = 'localizador-cv-shell-v61';
+const CACHE_NAME = 'localizador-cv-shell-v62';
 const CORE_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=61',
-  './app.js?v=61',
-  './manifest.json?v=61',
-  './manifest.webmanifest?v=61',
+  './styles.css?v=62',
+  './app.js?v=62',
+  './manifest.json?v=62',
+  './manifest.webmanifest?v=62',
   './favicon.ico',
   './favicon-v10.ico'
 ];

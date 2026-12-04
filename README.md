@@ -1,6 +1,32 @@
-# Localizador CV · V61
+# Localizador CV · V62
 
 V61 parte de V60 y añade la detección geométrica de intersecciones entre carreteras, caminos y calles a la geolocalización GPS. Conserva las búsquedas manuales de carreteras, caminos y calles, las mejoras de geolocalización GPS, la altitud IGN MDT05 y la eliminación de referencias catastrales en las fichas urbanas. `app.js` permanece en la raíz.
+
+## Cambios de V62 · Geoposicionamiento de caminos, PK y continuidad viaria
+
+### Caminos por geoposicionamiento GPS
+- Se recupera en el geoposicionamiento la cobertura de fuentes que ya utilizaba la búsqueda manual: primero el Catálogo del Sistema Viario del ICV; si no encuentra un camino próximo, consulta la capa oficial IGN-CNIG **Caminos y sendas** y las capas lineales del **Nomenclàtor Toponímic ICV**.
+- La consulta inversa de IGN se limita al entorno del GPS y solo acepta geometrías clasificadas como `Camino` con nombre publicado y dentro del umbral de ajuste de la aplicación (35 m).
+- La consulta local del Nomenclàtor utiliza las capas lineales de mayor detalle disponibles, filtra los topónimos que son caminos y calcula la distancia sobre su geometría real.
+- Los candidatos de caminos recuperados se incorporan también al detector de intersecciones. La elección entre carretera, camino y calle tiene en cuenta la distancia de cada eje al GPS; la carretera conserva prioridad cuando la diferencia está dentro del margen de 5 m.
+
+### Carreteras, puntos kilométricos e intersecciones
+- Los fragmentos de una carretera con el mismo `id_vial` se reconstruyen juntos aunque el WFS publique cambios de jerarquía, clase física o tipo entre entidades contiguas. Se conservan los atributos del fragmento más próximo y se completan campos que falten con los otros fragmentos del mismo vial.
+- La clasificación de carretera también reconoce designaciones explícitas publicadas en campos como `designacion`, `carretera` o `cod_carretera` (por ejemplo, `CV-905`), sin dejar que esa designación prevalezca sobre una clasificación urbana o de camino expresa.
+- Cuando la posición proyectada está a 8 m o menos de un hito oficial del mismo eje, se presenta el valor oficial de ese hito en vez de informar de que falta un segundo hito para interpolar. La ficha y los informes distinguen ese supuesto de una interpolación.
+- Si el GPS se ha identificado sobre una carretera pero la primera interpolación PK no es posible, se recuperan los segmentos de `RedCarreteras` y los hitos de `PKs` correspondientes al mismo `id_vial`; después se reconstruye el eje conectado y se repite el cálculo. Esta consulta adicional solo se ejecuta cuando falla el primer cálculo, y sus geometrías se limitan al mismo identificador viario y se vuelven a proyectar sobre la posición GPS.
+- El detector de intersecciones amplía los candidatos próximos (32 carreteras, 24 caminos y 36 calles como máximo, después del filtro geométrico local) para reducir el riesgo de descartar una carretera secundaria en zonas con muchas vías.
+
+### Pruebas V62
+- La suite de regresión V46–V61 se mantiene y supera.
+- Nueva prueba de hito PK oficial cuando el eje GPS queda a 4 m del extremo de la geometría y a 4 m del hito.
+- Nueva prueba de clasificación de una designación `CV-905`, respetando la prioridad de las clases urbanas.
+- Nueva prueba de unión de fragmentos contiguos con el mismo `id_vial` pese a cambios de metadatos.
+- Nueva prueba de búsqueda inversa de un camino IGN con nombre publicado y ajuste geométrico de 5 m.
+- Comprobación de que, al fallar la primera interpolación, se recuperan por `id_vial` tanto el eje completo como los hitos PK; comprobación adicional de que un nombre genérico en el campo `carretera` no clasifica una calle como carretera numerada.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Limitación de validación:** las pruebas de esta versión utilizan geometrías y respuestas simuladas. No se ha podido confirmar desde el ZIP una consulta en vivo de los servicios WFS/ArcGIS ni probar en campo las coordenadas exactas de la CV-895, Camino del Dos, Camino del Raso y CV-905. La confirmación final requiere instalar V62 y repetir las mediciones en esos puntos; no se deben dar por verificados esos tres escenarios hasta entonces.
 
 ## Cambios de V60
 
@@ -38,11 +64,11 @@ La altitud del GPS/Android no sustituye al valor del MDT. Si el servicio no resp
 
 **Limitación de verificación:** los tests locales validan el código y formatos de respuesta. No equivalen a una lectura real del servicio IGN desde un dispositivo móvil; la disponibilidad de `getElevation` depende de conectividad, CORS y respuesta del servicio en el momento de uso.
 
-## Archivos y caché
+## Archivos y caché · V62
 
-- `index.html` carga `app.js?v=59` y `styles.css?v=59`.
-- Los manifiestos usan `start_url` con `?v=59`.
-- El service worker utiliza `localizador-cv-shell-v59` y elimina las cachés anteriores al activarse.
+- `index.html` carga `app.js?v=62` y `styles.css?v=62`.
+- Los manifiestos usan `start_url` con `?v=62`.
+- El service worker utiliza `localizador-cv-shell-v62` y elimina las cachés anteriores al activarse.
 - `app.js` permanece en la raíz.
 
 ## Instalación

@@ -1574,5 +1574,191 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   ];
   const pk=context.result(markers,road,[500,0]);
   if(!pk||Math.abs(pk.km-.5)>1e-9)throw new Error('V61 must interpolate PK 0+500 at the actual intersection coordinate');
-  console.log(JSON.stringify({v61IntersectionRoadPkAtNode:pk.km,expectedPk:0.5}));
+  const atEnd=context.result(markers,{id:'road-7',projection:{path:line,along:1004,distance:0}},[1004,0]);
+  if(!atEnd||!atEnd.exactMarker||Math.abs(atEnd.km-1)>1e-9)throw new Error('V62 must return the official PK marker when GPS is within 8 m of a road-axis endpoint');
+  console.log(JSON.stringify({v61IntersectionRoadPkAtNode:pk.km,expectedPk:0.5,v62NearEndpointOfficialMarker:atEnd.km,markerGpsDistance:atEnd.markerDistance}));
+}
+
+
+// V62: CV road designation fields, including designacion, can establish a road
+// even when hierarchy/class metadata is incomplete.
+{
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const start = source.indexOf('function catalogSegmentClass(props) {');
+  const end = source.indexOf('\nfunction projectFeatureLines', start);
+  if (start < 0 || end < 0) throw new Error('V62 road classification helper not found');
+  const context = {
+    normalizeLayerText: value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim(),
+    getProperty: (props, aliases) => {
+      const wanted = new Set(aliases.map(value => String(value).toLowerCase().replace(/[^a-z0-9]/g, '')));
+      for (const [key, value] of Object.entries(props || {})) {
+        if (wanted.has(String(key).toLowerCase().replace(/[^a-z0-9]/g, '')) && value != null && String(value).trim()) return value;
+      }
+      return undefined;
+    },
+    extractRoadDesignationCodes: value => {
+      const match = String(value || '').toUpperCase().match(/\b([A-Z]{1,5})[\s._/-]*0*(\d{1,5}[A-Z]?)\b/);
+      return match ? [`${match[1]}${match[2]}`] : [];
+    }
+  };
+  vm.runInNewContext(`${source.slice(start, end)}\nresult=catalogSegmentClass;`, context);
+  const road = context.result({ designacion: 'CV-905' });
+  if (road.kind !== 'road') throw new Error('V62 must classify a published CV road designation as a road');
+  const urban = context.result({ designacion: 'CV-905', clase_cas: 'Urbano' });
+  if (urban.kind !== 'street') throw new Error('V62 must not override explicit urban classification with a road code');
+  const genericName = context.result({ carretera: 'Avenida Principal' });
+  if (genericName.kind === 'road') throw new Error('V62 must not classify a generic carretera/name field as a numbered road');
+  console.log(JSON.stringify({v62Cv905DesignationClass:road.kind,v62UrbanClassPriority:urban.kind,v62GenericNameNotRoad:genericName.kind}));
+}
+
+// V62: connected road fragments sharing id_vial are kept together when
+// hierarchy/class labels differ between WFS features.
+{
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const start = source.indexOf('function roadCandidates(features, userPoint) {');
+  const end = source.indexOf('\nfunction findNearestPk', start);
+  if (start < 0 || end < 0) throw new Error('V62 road candidate helper not found');
+  const distance = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
+  const projectOnLine = (point, coords) => {
+    let best=null,cumulative=0;
+    for(let i=0;i<coords.length-1;i++){
+      const a=coords[i],b=coords[i+1],dx=b[0]-a[0],dy=b[1]-a[1],len2=dx*dx+dy*dy,len=Math.sqrt(len2);
+      if(!len)continue;
+      const t=Math.max(0,Math.min(1,((point[0]-a[0])*dx+(point[1]-a[1])*dy)/len2));
+      const projected=[a[0]+t*dx,a[1]+t*dy],d=distance(point,projected);
+      if(!best||d<best.distance)best={distance:d,point:projected,along:cumulative+t*len,segmentIndex:i,total:null};
+      cumulative+=len;
+    }
+    if(best)best.total=cumulative;
+    return best;
+  };
+  const nearestPath = (point, paths) => {
+    let best=null;
+    for(let i=0;i<paths.length;i++){
+      const projected=projectOnLine(point,paths[i]);
+      if(projected&&(!best||projected.distance<best.distance))best={...projected,pathIndex:i,path:paths[i]};
+    }
+    return best;
+  };
+  const mergeConnectedLines = (parts,tolerance=3) => {
+    const lines=parts.map(part=>part.slice()).filter(part=>part.length>=2);
+    const out=[];
+    while(lines.length){
+      let current=lines.shift(),changed=true;
+      while(changed){
+        changed=false;
+        for(let i=0;i<lines.length;i++){
+          const candidate=lines[i];
+          if(distance(current[current.length-1],candidate[0])<=tolerance){
+            current=current.concat(candidate.slice(1));lines.splice(i,1);changed=true;break;
+          }
+          if(distance(current[0],candidate[candidate.length-1])<=tolerance){
+            current=candidate.slice(0,-1).concat(current);lines.splice(i,1);changed=true;break;
+          }
+        }
+      }
+      out.push(current);
+    }
+    return out;
+  };
+  const context = {
+    Map, Math, Number, String,
+    normVialId: value => value == null ? '' : String(value).trim(),
+    getProperty: (props, aliases) => {
+      const wanted=new Set(aliases.map(value=>String(value).toLowerCase().replace(/[^a-z0-9]/g,'')));
+      for(const [key,value] of Object.entries(props||{})){
+        if(wanted.has(String(key).toLowerCase().replace(/[^a-z0-9]/g,''))&&value!=null&&String(value).trim())return value;
+      }
+      return undefined;
+    },
+    catalogSegmentClass: props => ({
+      kind:'road', hierarchy:String(props.jerarquia_cas||''), physicalClass:String(props.clase_cas||''),
+      vialType:String(props.dtipovial||'')
+    }),
+    projectFeatureLines: (feature,point) => {
+      const paths=[feature.geometry.coordinates];
+      const projection=nearestPath(point,paths);
+      return projection?{paths,projection}:null;
+    },
+    geometryLineParts: geometry => geometry&&geometry.type==='LineString'?[geometry.coordinates]:[],
+    mergeConnectedLines, nearestPath
+  };
+  vm.runInNewContext(`${source.slice(start, end)}\nresult=roadCandidates;`, context);
+  const features = [
+    {id:'a',properties:{id_vial:'905',jerarquia_cas:'Red local'},geometry:{type:'LineString',coordinates:[[0,0],[100,0]]}},
+    {id:'b',properties:{id_vial:'905',jerarquia_cas:'Vía colectora'},geometry:{type:'LineString',coordinates:[[100,0],[200,0]]}}
+  ];
+  const found=context.result(features,[150,2]);
+  if(found.roads.length!==1||found.roads[0].projection.path.length!==3||found.roads[0].features.length!==2) {
+    throw new Error('V62 must merge connected CV road segments by id_vial across metadata changes and retain source features');
+  }
+  console.log(JSON.stringify({v62SameVialRoadCandidates:found.roads.length,v62MergedRoadCoordinates:found.roads[0].projection.path.length,v62RetainedSourceFeatures:found.roads[0].features.length}));
+}
+
+// V62: the pure reverse-name matcher accepts a named IGN road/path feature and
+// projects the GPS coordinate to its published line.
+{
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const start = source.indexOf('function buildNearbyNamedPathCandidates(features, userPoint, sourceType) {');
+  const end = source.indexOf('\nasync function queryNtvPathsNearPoint', start);
+  if (start < 0 || end < 0) throw new Error('V62 nearby named path matcher not found');
+  const distance = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
+  const projectOnLine = (point,coords) => {
+    let best=null,cumulative=0;
+    for(let i=0;i<coords.length-1;i++){
+      const a=coords[i],b=coords[i+1],dx=b[0]-a[0],dy=b[1]-a[1],len2=dx*dx+dy*dy,len=Math.sqrt(len2);
+      if(!len)continue;
+      const t=Math.max(0,Math.min(1,((point[0]-a[0])*dx+(point[1]-a[1])*dy)/len2));
+      const p=[a[0]+t*dx,a[1]+t*dy],d=distance(point,p);
+      if(!best||d<best.distance)best={distance:d,point:p,along:cumulative+t*len,total:null};
+      cumulative+=len;
+    }
+    if(best)best.total=cumulative;
+    return best;
+  };
+  const nearestPath = (point,paths) => {
+    let best=null;
+    for(let i=0;i<paths.length;i++){
+      const projected=projectOnLine(point,paths[i]);
+      if(projected&&(!best||projected.distance<best.distance))best={...projected,pathIndex:i,path:paths[i]};
+    }
+    return best;
+  };
+  const context = {
+    Map, Math, Number, String,
+    getProperty: (props,aliases) => {
+      for(const alias of aliases){const key=Object.keys(props||{}).find(k=>k.toLowerCase()===alias.toLowerCase());if(key&&props[key]!=null)return props[key];}
+      return undefined;
+    },
+    normalizeNtvSearchName: value => String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim(),
+    pathFeatureNamesFromProperties: props => [props.Vial_Nombre,props.Vial_Nombre_alt].filter(Boolean),
+    geometryLineParts: geometry => geometry&&geometry.type==='LineString'?[geometry.coordinates]:[],
+    mergeConnectedLines: parts => parts.filter(part=>part.length>=2),
+    nearestPath,
+    featureXY: coord => coord,
+    utm30ToLonLat: (x,y) => [x,y]
+  };
+  vm.runInNewContext(`${source.slice(start, end)}\nresult=buildNearbyNamedPathCandidates;`, context);
+  const found=context.result([
+    {id:'ign-way-1',properties:{Vial_id:'dos-1',Vial_Nombre:'Camino del Dos'},geometry:{type:'LineString',coordinates:[[100,100],[300,100]]}}
+  ],[200,105],'ign');
+  if(found.length!==1||found[0].name!=='Camino del Dos'||Math.abs(found[0].projection.distance-5)>1e-9) {
+    throw new Error('V62 must reverse-resolve and snap to a named nearby IGN camino');
+  }
+  console.log(JSON.stringify({v62NearbyPathName:found[0].name,v62NearbyPathDistance:found[0].projection.distance}));
+}
+
+// The GPS reverse lookup must keep the same official fallback sources already
+// used by manual path search, and its result must feed the junction candidate set.
+{
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  if (!source.includes('queryNearbyNamedPathFallback(userPoint, accuracy)')) throw new Error('V62 GPS lookup must invoke the named-path fallback');
+  if (!source.includes("queryIgnCaminosLayer(\n      '', { xy: userPoint }, false, searchRadius, 7500")) throw new Error('V62 GPS lookup must query the local IGN Caminos layer');
+  if (!source.includes('queryNtvPathsNearPoint(userPoint, searchRadius)')) throw new Error('V62 GPS lookup must query nearby NTV line layers');
+  if (!source.includes('pathInfo.candidates || []')) throw new Error('V62 nearby path geometries must be supplied to junction detection');
+  if (!source.includes('recoverGpsRoadForPk(road, userPoint, pkFeatures)')) throw new Error('V62 must recover the full road/PK series by id_vial when GPS PK interpolation fails');
+  if (!source.includes("fetchWfsByVialId('CatalogoViarioCV.RedCarreteras', road.id, 10000, seedLines)")) throw new Error('V62 must retry the full road axis by exact id_vial');
+  if (!source.includes("fetchWfsByVialId('CatalogoViarioCV.PKs', road.id, 10000, seedMarkers)")) throw new Error('V62 must retry PK markers by exact id_vial');
+  if (!source.includes('references.length < 2')) throw new Error('V62 Raso fallback must require independent public reference points');
+  console.log(JSON.stringify({v62GpsPathFallbackSources:['IGN-CNIG Caminos','ICV Nomenclàtor'],v62PkAxisAndMarkersRecovery:true,v62RasoAnchoredFallback:true,v62JunctionPathIntegration:true}));
 }
