@@ -1,4 +1,32 @@
-# Localizador CV · V65
+# Localizador CV · V66
+
+V66 parte de V65 y ajusta la selección de caminos y el origen del PK geométrico. La búsqueda trata cada recorrido lineal conectado completo como una sola alternativa, aunque cruce varios términos municipales. No hay selección intermedia por provincia ni por municipio: si solo existe un recorrido válido, se muestra directamente; si hay varios caminos homónimos, se presentan todos juntos para elegir, indicando para cada uno la provincia o provincias y todos los municipios atravesados.
+
+## Cambios de V66 · Selección solo de caminos homónimos y PK desde el primer extremo
+
+- La búsqueda agrupa y reconstruye la geometría completa de cada recorrido conectado. Cruzar un límite municipal no crea un camino nuevo ni una opción adicional.
+- Si queda un único recorrido distinto, la aplicación lo selecciona automáticamente y muestra el resultado; no solicita elegir provincia ni término municipal.
+- Si hay dos o más recorridos geométricos distintos con el mismo nombre, aparece una lista única de alternativas. Cada alternativa indica la provincia o provincias verificadas y la lista de todos los términos municipales intersectados por la geometría completa. No aparece un selector de provincia previo.
+- Los municipios se utilizan únicamente para describir el recorrido completo, nunca para dividirlo o filtrarlo. Los recorridos desconectados con el mismo topónimo permanecen como opciones diferentes.
+- Se eliminan las opciones de medir desde el extremo contrario y desde referencias documentales intermedias. El punto solicitado se calcula exclusivamente sobre el recorrido completo, desde el primer extremo (primera coordenada) de la geometría publicada/reconstruida, respetando el orden de sus coordenadas.
+- Los candidatos duplicados de varias fuentes se deduplican por la geometría del recorrido, incluso cuando una fuente lo digitaliza en sentido inverso; el PK de la alternativa conservada sigue el primer extremo de la geometría que la fuente ha publicado.
+- Se actualiza la caché del service worker a `localizador-cv-shell-v66`, los recursos a `?v=66` y `start_url` a `?v=66`.
+
+### Pruebas V66
+- Un único recorrido que atraviesa dos municipios produce una sola opción y no ofrece selector municipal ni provincial.
+- Dos caminos homónimos desconectados permanecen como dos alternativas con provincia y municipios del recorrido.
+- Una misma línea publicada en sentidos opuestos se reconoce como un único recorrido.
+- El PK se calcula únicamente desde el primer extremo y no se genera punto alternativo desde el extremo contrario ni desde una referencia intermedia.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Limitación de verificación:** los tests locales utilizan geometrías y respuestas de servicios simuladas. La lista real de provincias y municipios depende de que ICV o IGN devuelvan los polígonos que intersectan la geometría completa de cada camino. La orientación del PK sigue fielmente el orden de coordenadas que publique la fuente cartográfica.
+
+## Instalación
+
+Sustituye los archivos de la raíz del repositorio GitHub Pages por los incluidos en este ZIP. Mantén `app.js` en la raíz y sustituye especialmente `index.html`, `styles.css`, los manifiestos y `sw.js`. Cierra y vuelve a abrir la PWA; si conserva la interfaz anterior, borra los datos del sitio en Chrome Android.
+
+---
+
 
 V65 parte de V64 y completa la reconstrucción de caminos que atraviesan varios términos municipales: cada alternativa representa el recorrido lineal conectado completo, e incluye todos los municipios cuyos polígonos intersecta. Los caminos homónimos desconectados dentro de una provincia continúan presentándose por separado. La búsqueda mantiene la provincia como ámbito de desambiguación y conserva las funciones anteriores: geolocalización GPS, cálculo de PK, detección geométrica de intersecciones, altitud IGN MDT05 y búsqueda manual de calles. `app.js` permanece en la raíz.
 

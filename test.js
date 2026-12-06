@@ -1353,7 +1353,8 @@ if (!v58Html.includes('value="path"') || !v58Html.includes('id="searchPathName"'
 }
 if (!v58App.includes("async function searchPathPk(name, pkText, provinceFilter = '')")) throw new Error('V60 must retain the corrected manual path search engine');
 if (!v58App.includes("await searchPathPk(name, requestedValue, '')")) throw new Error('V60 must search the path name first, without demanding the municipality before the search');
-if (!v58App.includes('search-province-continue') || !v58App.includes('selectedProvinceKey') || !v58App.includes('allCandidates') || !v58App.includes('provinceGroups')) throw new Error('V64 must offer province selection after path-name results and preserve all same-province homonyms as separate geometry candidates');
+if (v58App.includes('search-province-continue') || v58App.includes('selectedProvinceKey') || v58App.includes('provinceGroups')) throw new Error('V66 must not ask for a province before the user chooses among named path routes');
+if (!v58App.includes('function pathChainagePointFromPublishedStart') || !v58App.includes('candidate.routeMunicipalityNames')) throw new Error('V66 must measure paths from the published start and label homonymous routes with full municipality coverage');
 if (!v58App.includes("const isPath = result.type === 'path'")) throw new Error('V60 manual result card must distinguish a path from a road and a street');
 if (!v58Html.includes('manualSearchResultValueLabel')) throw new Error('V58 result card must change from PK label to requested portal number for street results');
 
@@ -1827,15 +1828,16 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   console.log(JSON.stringify({v64SameProvinceDifferentMunicipalities:2,v64ProvinceGroups:2,v64ProvinceFilterRetainsAllHomonyms:true,v64ProvinceWithoutMunicipality:true}));
 }
 
-// V64: the manual alternatives UI asks for province, never for municipality;
-// CartoCiudad candidate IDs must remain separate for same-name paths.
+// V66: the manual alternatives UI asks only when multiple complete routes exist;
+// every alternative shows province and all traversed municipalities.
 {
   const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
-  const start = source.indexOf('function showManualSearchAlternatives(candidates, options = {}) {');
+  const start = source.indexOf('function showManualSearchAlternatives(candidates) {');
   const end = source.indexOf('\n\nasync function runManualSearch', start);
   const ui = source.slice(start, end);
-  if (!ui.includes('provinceGroups') || !ui.includes('selectedProvinceKey') || !ui.includes('Selecciona la provincia')) throw new Error('V64 path UI must present province-level disambiguation');
-  if (ui.includes('municipalityGroups') || ui.includes('selectedMunicipalityKey') || ui.includes('Término municipal')) throw new Error('V64 path UI must not partition candidates by municipal terms');
+  if (ui.includes('provinceGroups') || ui.includes('selectedProvinceKey') || ui.includes('Selecciona la provincia')) throw new Error('V66 must not ask for a province before path selection');
+  if (!ui.includes('candidate.routeMunicipalityNames') || !ui.includes('Provincia:') || !ui.includes('Municipios:')) throw new Error('V66 path alternatives must show province and all municipalities crossed');
+  if (ui.includes('municipalityGroups') || ui.includes('selectedMunicipalityKey')) throw new Error('V66 must not partition a continuous path by municipality');
   const cartoStart = source.indexOf('async function searchPathPkCartoCiudad(');
   const cartoEnd = source.indexOf('\n// IGN-CNIG national reference transport network', cartoStart);
   const carto = source.slice(cartoStart, cartoEnd);
@@ -1848,7 +1850,7 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!internal.includes("searchPathPkIgnTransport(name, targetKm, '', false)") || !internal.includes("searchPathPkIgnTransport(name, targetKm, '', true)")) {
     throw new Error('V64 special local references must supplement, not limit, the broad same-name search');
   }
-  console.log(JSON.stringify({v64ProvinceSelector:true,v64NoMunicipalityPartition:true,v65CartoCiudadConnectedReconstruction:true,v64BroadBeforeLocalAnchor:true}));
+  console.log(JSON.stringify({v64NoMunicipalityPartition:true,v65CartoCiudadConnectedReconstruction:true,v64BroadBeforeLocalAnchor:true}));
 }
 
 
@@ -1902,13 +1904,13 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   }
   if(!section.includes('queryMunicipalitiesIntersectingPathIgn') || !section.includes('municipalCoverageVerified')) throw new Error('V65 must use IGN as fallback and flag complete municipal coverage');
   if(!source.includes('allVialIds') || !source.includes('connectedPathLines = mergeConnectedLines([...uniqueFeatureParts.values()], 3)')) throw new Error('V65 ICV paths must rejoin connected sections even when municipal id_vial changes');
-  const uiStart=source.indexOf('function showManualSearchAlternatives(candidates, options = {}) {');
+  const uiStart=source.indexOf('function showManualSearchAlternatives(candidates) {');
   const uiEnd=source.indexOf('\n\nasync function runManualSearch',uiStart);
   const pathUi=source.slice(uiStart,uiEnd);
   if(!pathUi.includes('candidate.routeMunicipalityNames') || !pathUi.includes('candidate.municipalCoverageVerified')) throw new Error('V65 alternatives must show every municipality crossed by each separate path');
   if(!section.includes("method: 'POST'") || !section.includes('body: params.toString()')) throw new Error('V65 must POST the full route geometry so long paths do not exceed URL limits');
   const ntvStart=source.indexOf("function ntvPathGroupKey(feature, requestedName = '') {");
-  const ntvEnd=source.indexOf('function pathChainagePointsFromBothEnds',ntvStart);
+  const ntvEnd=source.indexOf('function pathChainagePointFromPublishedStart',ntvStart);
   const ntvContext={normalizeNtvSearchName:value=>String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim()};
   vm.runInNewContext(source.slice(ntvStart,ntvEnd)+'\nresult=ntvPathGroupKey;',ntvContext);
   const pathGroupKey=ntvContext.result;
@@ -1962,4 +1964,80 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
     if(item.pathLine!==undefined) throw new Error('V65 should not retain bulky path geometry after municipal coverage is resolved');
     console.log(JSON.stringify({v65MunicipalitiesAlongWholePath:['Guardamar del Segura','Rojales'],v65VerifiedRouteCoverage:true}));
   }).catch(error=>{throw error;});
+}
+
+
+// V66: one connected route is one result even if it traverses multiple municipalities;
+// only genuinely different same-name paths are selectable, with their full admin coverage.
+{
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const start = source.indexOf('function pathChainagePointFromPublishedStart(line, distanceMeters) {');
+  const end = source.indexOf('\nfunction pathLinesRepresentSameRoute', start);
+  if (start < 0 || end < 0) throw new Error('V66 published-start chainage helper not found');
+  const context = {
+    Array, Number, Math,
+    pointAlongLine: (line, wanted) => {
+      let left = wanted;
+      for (let i = 1; i < line.length; i++) {
+        const a = line[i - 1], b = line[i];
+        const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (left <= length) {
+          const t = length ? left / length : 0;
+          return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        }
+        left -= length;
+      }
+      return null;
+    }
+  };
+  vm.runInNewContext(source.slice(start, end) + '\nresult=pathChainagePointFromPublishedStart;', context);
+  const pointFromStart = context.result([[0, 0], [1000, 0], [3000, 0]], 500);
+  if (!pointFromStart || Math.abs(pointFromStart.xy[0] - 500) > 0.001 || pointFromStart.direction !== 'Desde el primer extremo de la geometría publicada') {
+    throw new Error('V66 PK must be measured only from the first published geometry endpoint');
+  }
+  if (source.includes('pathChainagePointsFromBothEnds(') || /(?<!function )addReferenceChainageCandidates\(/.test(source)) {
+    throw new Error('V66 active path search must not use the opposite endpoint or intermediate documented chainage origins');
+  }
+
+  const identityStart = source.indexOf('function pathLinesRepresentSameRoute(first, second) {');
+  const identityEnd = source.indexOf('function canonicalPathProvinceName(value) {', identityStart);
+  const identityContext = {
+    Math, Number, Array, JSON,
+    distance: (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]),
+    polylineLength: line => line.slice(1).reduce((sum, p, i) => sum + Math.hypot(p[0] - line[i][0], p[1] - line[i][1]), 0),
+    pointAlongLine: context.pointAlongLine,
+    lonLatToUtm30: point => point
+  };
+  vm.runInNewContext(source.slice(identityStart, identityEnd) + '\nresult={pathLinesRepresentSameRoute,uniquePathCandidatesByCoordinates};', identityContext);
+  const route = [[0, 0], [1000, 0], [2000, 0]];
+  const duplicateReverse = route.slice().reverse();
+  const otherRoute = [[0, 1000], [1000, 1000], [2000, 1000]];
+  const distinct = identityContext.result.uniquePathCandidatesByCoordinates([
+    {type: 'path', name: 'Camino del Dos', point: [500, 0], pathLine: route},
+    {type: 'path', name: 'Camino del Dos', point: [1500, 0], pathLine: duplicateReverse},
+    {type: 'path', name: 'Camino del Dos', point: [500, 1000], pathLine: otherRoute}
+  ], 2);
+  if (distinct.length !== 2) throw new Error('V66 must merge duplicate source geometries but preserve two disconnected homonymous routes');
+
+  const uiStart = source.indexOf('function showManualSearchAlternatives(candidates) {');
+  const uiEnd = source.indexOf('\n\nasync function runManualSearch', uiStart);
+  const ui = source.slice(uiStart, uiEnd);
+  if (uiStart < 0 || !ui.includes('candidate.routeMunicipalityNames') || !ui.includes('Provincia:') || !ui.includes('Municipios:')) {
+    throw new Error('V66 each route choice must show province and all municipalities crossed');
+  }
+  if (ui.includes('selectedProvinceKey') || ui.includes('search-province-continue') || ui.includes('provinceGroups')) {
+    throw new Error('V66 must not create an intermediate province-selection step');
+  }
+  if (!ui.includes('desde el primer extremo de la geometría publicada')) throw new Error('V66 choices must clearly state the fixed published-start PK origin');
+  const provinceStart = source.indexOf('function getPathCandidateProvince(candidate) {');
+  const provinceEnd = source.indexOf('\nfunction getPathCandidateLocality', provinceStart);
+  const provinceContext = {
+    String, Array, Set,
+    normalizeSearchName: value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(),
+    canonicalPathProvinceName: value => value === 'Alacant' ? 'Alicante' : value
+  };
+  vm.runInNewContext(source.slice(provinceStart, provinceEnd) + '\nresult=getPathCandidateProvince;', provinceContext);
+  const provinces = provinceContext.result({routeProvinces: ['Alicante', 'Valencia']});
+  if (provinces !== 'Alicante, Valencia') throw new Error('V66 should report every province crossed by a route');
+  console.log(JSON.stringify({v66PublishedStartOnlyPk:pointFromStart.xy,v66DuplicateSourceRouteDeduplicated:true,v66DistinctHomonymsRemainSelectable:distinct.length,v66NoProvinceOrMunicipalitySelectionStep:true,v66RouteProvinces:provinces}));
 }

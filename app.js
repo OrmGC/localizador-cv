@@ -6867,15 +6867,13 @@ function ntvPathGroupKey(feature, requestedName = '') {
   return `${sourceLayer}|${identity}`;
 }
 
-function pathChainagePointsFromBothEnds(line, distanceMeters) {
-  const fromPublishedStart = pointAlongLine(line, distanceMeters);
-  const fromOppositeEnd = pointAlongLine(line.slice().reverse(), distanceMeters);
-  const results = [];
-  if (fromPublishedStart) results.push({ xy: fromPublishedStart, direction: 'Desde el primer extremo de la geometría publicada' });
-  if (fromOppositeEnd && (!fromPublishedStart || distance(fromPublishedStart, fromOppositeEnd) > 2)) {
-    results.push({ xy: fromOppositeEnd, direction: 'Desde el extremo contrario de la geometría publicada' });
-  }
-  return results;
+// V66: el PK geométrico se mide exclusivamente desde el primer vértice de la
+// geometría publicada/reconstruida. No se ofrece el extremo contrario ni se
+// desplaza el origen a referencias documentales intermedias.
+function pathChainagePointFromPublishedStart(line, distanceMeters) {
+  if (!Array.isArray(line) || line.length < 2 || !Number.isFinite(distanceMeters) || distanceMeters < 0) return null;
+  const xy = pointAlongLine(line, distanceMeters);
+  return xy ? { xy, direction: 'Desde el primer extremo de la geometría publicada' } : null;
 }
 
 function pathLinesRepresentSameRoute(first, second) {
@@ -6902,12 +6900,14 @@ function uniquePathCandidatesByCoordinates(candidates, toleranceMeters = 2) {
   const unique = [];
   for (const candidate of candidates || []) {
     const duplicate = unique.some(existing => {
-      if (!candidate.point || !existing.point) return false;
-      if (distance(lonLatToUtm30(candidate.point[0], candidate.point[1]), lonLatToUtm30(existing.point[0], existing.point[1])) > toleranceMeters) return false;
+      // The route geometry, not the calculated PK point, defines a path.
+      // Two providers may digitize the same complete route in opposite
+      // directions; that is still one selectable path, not two alternatives.
       if (Array.isArray(candidate.pathLine) && Array.isArray(existing.pathLine)) {
         return pathLinesRepresentSameRoute(candidate.pathLine, existing.pathLine);
       }
-      return true;
+      if (!candidate.point || !existing.point) return false;
+      return distance(lonLatToUtm30(candidate.point[0], candidate.point[1]), lonLatToUtm30(existing.point[0], existing.point[1])) <= toleranceMeters;
     });
     if (!duplicate) unique.push(candidate);
   }
@@ -6928,6 +6928,10 @@ function canonicalPathProvinceName(value) {
 }
 
 function getPathCandidateProvince(candidate) {
+  const routeProvinces = candidate && (candidate.routeProvinces || candidate.routeProvinceNames);
+  if (Array.isArray(routeProvinces) && routeProvinces.length) {
+    return [...new Set(routeProvinces.map(canonicalPathProvinceName).filter(Boolean))].join(', ');
+  }
   const data = candidate && candidate.municipalityData || {};
   const direct = String(
     candidate && (candidate.province || candidate.provincia)
@@ -7044,8 +7048,7 @@ async function searchPathPkNtv(name, targetKm, provinceFilter = '', useLocalAnch
       const sourceLayer = group.sourceLayer;
       const referenceProjection = anchor ? bestPathReferenceProjection(line, anchor) : null;
       if (anchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
-      const lineVariants = pathChainagePointsFromBothEnds(line, Math.min(distanceMeters, length));
-      if (anchor) lineVariants.push(...addReferenceChainageCandidates(line, anchor, distanceMeters));
+      const lineVariants = [pathChainagePointFromPublishedStart(line, Math.min(distanceMeters, length))].filter(Boolean);
       for (const variant of lineVariants) {
         const xy = variant.xy;
         if (!xy) continue;
@@ -7056,7 +7059,7 @@ async function searchPathPkNtv(name, targetKm, provinceFilter = '', useLocalAnch
           referenceMunicipality: variant.referenceMunicipality || '',
           name: group.name, pk: targetKm, type: 'path', source: `ICV · Nomenclàtor Toponímic Valencià (ArcGIS REST · ${sourceLayer})`,
           layerName: sourceLayer, pathLength: length, pathLine: line, segmentCount: group.features.length,
-          note: 'El Nomenclàtor no define un origen ni un sentido oficial para el PK del camino. Se ofrecen las dos orientaciones de la misma geometría; selecciona el extremo que corresponda a tu referencia. La distancia es acumulada sobre la línea y no es un PK oficial.'
+          note: 'El Nomenclàtor no publica un PK cero oficial para este camino. La distancia se acumula siguiendo el orden de coordenadas de la geometría publicada, desde su primer extremo; no se ofrece una orientación alternativa.'
         });
       }
     }
@@ -7456,7 +7459,7 @@ async function searchPathPkCv05(name, targetKm, provinceFilter = '') {
       const length = polylineLength(line);
       if (length > 0) lengths.push(length);
       if (length + 0.01 < targetKm * 1000) continue;
-      for (const variant of pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length))) {
+      for (const variant of [pathChainagePointFromPublishedStart(line, Math.min(targetKm * 1000, length))].filter(Boolean)) {
         if (!variant.xy) continue;
         provisional.push({
           xy: variant.xy,
@@ -7472,7 +7475,7 @@ async function searchPathPkCv05(name, targetKm, provinceFilter = '') {
           featureClasses: [...group.fichas],
           chainageDirection: variant.direction,
           method: `PK geométrico medido ${variant.direction.toLowerCase()} sobre la geometría CV05 de 1:5.000; no es un PK oficial`,
-          note: 'La geometría procede de CV05ComuRed (cartografía oficial ICV 1:5.000), agrupada por ID_TOPO y conectada por sus extremos. El Nomenclàtor no publica un origen ni un sentido oficial para este camino; la distancia desde el extremo indicado es orientativa.'
+          note: 'La geometría procede de CV05ComuRed (cartografía oficial ICV 1:5.000), agrupada por ID_TOPO y conectada por sus extremos. El Nomenclàtor no publica un PK cero oficial para este camino; la distancia se mide siguiendo el orden de coordenadas desde el primer extremo de la geometría publicada.'
         });
       }
     }
@@ -7792,8 +7795,7 @@ async function searchPathPkOsm(name, targetKm, provinceFilter = '', useLocalAnch
       const referenceProjection = officialAnchor ? bestPathReferenceProjection(line, officialAnchor) : null;
       if (officialAnchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
       const anchorProjection = officialAnchor ? projectOnLine(officialAnchor.xy, line) : null;
-      const chainageVariants = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
-      if (officialAnchor) chainageVariants.push(...addReferenceChainageCandidates(line, officialAnchor, targetKm * 1000));
+      const chainageVariants = [pathChainagePointFromPublishedStart(line, Math.min(targetKm * 1000, length))].filter(Boolean);
       for (const variant of chainageVariants) {
         if (!variant.xy) continue;
         provisional.push({
@@ -7909,8 +7911,7 @@ async function searchPathPkNominatim(name, targetKm, provinceFilter = '', useLoc
       if (length + 0.01 < targetKm * 1000) continue;
       const referenceProjection = anchor ? bestPathReferenceProjection(line, anchor) : null;
       if (anchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
-      const chainageVariants = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
-      if (anchor) chainageVariants.push(...addReferenceChainageCandidates(line, anchor, targetKm * 1000));
+      const chainageVariants = [pathChainagePointFromPublishedStart(line, Math.min(targetKm * 1000, length))].filter(Boolean);
       for (const variant of chainageVariants) {
         if (!variant.xy) continue;
         provisional.push({
@@ -7930,7 +7931,7 @@ async function searchPathPkNominatim(name, targetKm, provinceFilter = '', useLoc
             : `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría Nominatim/OpenStreetMap; no es un PK oficial`,
           nominatimMunicipality: group.municipalityName,
           nominatimProvince: group.province,
-          note: `Geometría lineal obtenida de OpenStreetMap mediante Nominatim. © OpenStreetMap contributors. El camino no publica un origen kilométrico ni un sentido oficial; la distancia acumulada desde el extremo indicado es orientativa.`
+          note: `Geometría lineal obtenida de OpenStreetMap mediante Nominatim. © OpenStreetMap contributors. El camino no publica un origen kilométrico oficial; la distancia acumulada se mide desde el primer extremo de la geometría publicada y es orientativa.`
         });
       }
     }
@@ -8009,8 +8010,7 @@ async function searchPathPkCartoCiudad(name, targetKm, provinceFilter = '', useL
       const referenceProjection = anchor ? bestPathReferenceProjection(line, anchor) : null;
       if (anchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
       const anchorProjection = anchor ? projectOnLine(anchor.xy, line) : null;
-      const chainageVariants = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
-      if (anchor) chainageVariants.push(...addReferenceChainageCandidates(line, anchor, targetKm * 1000));
+      const chainageVariants = [pathChainagePointFromPublishedStart(line, Math.min(targetKm * 1000, length))].filter(Boolean);
       for (const variant of chainageVariants) {
         if (!variant.xy) continue;
         provisional.push({
@@ -8027,7 +8027,7 @@ async function searchPathPkCartoCiudad(name, targetKm, provinceFilter = '', useL
           method: variant.direction.includes('referencia documental')
             ? `Distancia geométrica de ${formatPk(targetKm)} desde ${variant.referenceLabel || 'una referencia documental del Camino El Raso'}; no es un PK oficial`
             : `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría lineal CartoCiudad; no es un PK oficial`,
-          note: `Geometría lineal de CartoCiudad/IGN-CNIG para «${candidateName}». El origen kilométrico no está definido oficialmente; la distancia acumulada es orientativa.`
+          note: `Geometría lineal de CartoCiudad/IGN-CNIG para «${candidateName}». El origen kilométrico no está definido oficialmente; la distancia se mide desde el primer extremo de la geometría publicada y es orientativa.`
         });
       }
     }
@@ -8307,11 +8307,7 @@ async function searchPathPkIgnTransport(name, targetKm, provinceFilter = '', use
       const referenceProjection = anchor ? bestPathReferenceProjection(line, anchor) : null;
       if (anchor && (!referenceProjection || !referenceProjection.withinLimit)) continue;
       const anchorProjection = anchor ? projectOnLine(anchor.xy, line) : null;
-      const candidates = pathChainagePointsFromBothEnds(line, Math.min(targetKm * 1000, length));
-      // PAM IF 2025 y Decreto 36/2010 fijan varias referencias a lo largo del
-      // camino. Probar cada una permite obtener candidatos en Rojales aunque
-      // el fragmento más próximo al punto PAM se publique en otro municipio.
-      if (anchor) candidates.push(...addReferenceChainageCandidates(line, anchor, targetKm * 1000));
+      const candidates = [pathChainagePointFromPublishedStart(line, Math.min(targetKm * 1000, length))].filter(Boolean);
       for (const variant of candidates) {
         if (!variant.xy) continue;
         provisional.push({
@@ -8334,7 +8330,7 @@ async function searchPathPkIgnTransport(name, targetKm, provinceFilter = '', use
           method: variant.direction.includes('referencia documental')
             ? `Distancia geométrica de ${formatPk(targetKm)} desde el punto de referencia publicado por el Ayuntamiento de Rojales; no es un PK oficial`
             : `PK geométrico orientativo ${variant.direction.toLowerCase()} sobre la geometría lineal IGN-CNIG; no es un PK oficial`,
-          note: `${spatialReferenceFallback ? 'La geometría IGN-CNIG se ha identificado por su proximidad a referencias documentales del Camino El Raso, aunque el nombre del atributo no coincide. ' : `Nombre de la vía en IGN: ${group.name}. `}${referenceProjection ? `El trazado pasa a ${referenceProjection.distance.toFixed(1)} m de «${referenceProjection.reference.label || 'una referencia documental'}» (${referenceProjection.reference.source || anchor.source}). ` : ''}${anchorProjection ? `Distancia a la referencia PAM IF 2025: ${anchorProjection.distance.toFixed(1)} m. ` : ''}La capa IGN Caminos y sendas proporciona geometría lineal independiente. No publica origen ni sentido kilométrico oficial; las distancias desde cada extremo o desde las referencias documentales son orientativas.`,
+          note: `${spatialReferenceFallback ? 'La geometría IGN-CNIG se ha identificado por su proximidad a referencias documentales del Camino El Raso, aunque el nombre del atributo no coincide. ' : `Nombre de la vía en IGN: ${group.name}. `}${referenceProjection ? `El trazado pasa a ${referenceProjection.distance.toFixed(1)} m de «${referenceProjection.reference.label || 'una referencia documental'}» (${referenceProjection.reference.source || anchor.source}). ` : ''}${anchorProjection ? `Distancia a la referencia PAM IF 2025: ${anchorProjection.distance.toFixed(1)} m. ` : ''}La capa IGN Caminos y sendas proporciona geometría lineal independiente. No publica origen ni sentido kilométrico oficial; la distancia se mide desde el primer extremo de la geometría publicada y es orientativa.`,
           municipalityReference: anchor ? anchor.source : ''
         });
       }
@@ -8419,7 +8415,7 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
     const externalPathResults = prioritizePathCandidatesByProvince(
       externalPathChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || [])
     );
-    if (externalPathResults.length) return uniqueByCoordinates(externalPathResults, 2);
+    if (externalPathResults.length) return uniquePathCandidatesByCoordinates(externalPathResults, 2);
     externalPathChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Fuente externa de caminos: ${item.reason && item.reason.message || item.reason}`));
   }
 
@@ -8490,7 +8486,7 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
         const length = polylineLength(line);
         if (length > 0) availableLengths.push(length);
         if (distanceMeters > length + 0.01) continue;
-        for (const variant of pathChainagePointsFromBothEnds(line, Math.min(distanceMeters, length))) {
+        for (const variant of [pathChainagePointFromPublishedStart(line, Math.min(distanceMeters, length))].filter(Boolean)) {
           if (!variant.xy) continue;
           provisional.push({
             xy: variant.xy, point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
@@ -8499,7 +8495,7 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
             name, pk: targetKm, type: 'path', source: `ICV · ${layer.name}`,
             layerName: layer.name, pathLength: length, pathLine: line, segmentCount: allCompleteFeatures.length,
             vialId: [...allVialIds].join(', '),
-            note: 'El Catálogo Viario no define un origen kilométrico oficial para este camino. Los tramos publicados con distintos identificadores se han unido solo cuando sus extremos conectan geométricamente; los componentes desconectados se mantienen como caminos distintos. Se ofrecen las dos orientaciones de la geometría conectada; la distancia acumulada no es un PK oficial.'
+            note: 'El Catálogo Viario no define un origen kilométrico oficial para este camino. Los tramos publicados con distintos identificadores se han unido solo cuando sus extremos conectan geométricamente; los componentes desconectados se mantienen como caminos distintos. La distancia acumulada se mide desde el primer extremo de la geometría conectada, siguiendo el orden de coordenadas publicado; no es un PK oficial.'
           });
         }
       }
@@ -8665,6 +8661,7 @@ async function enrichPathCandidatesWithMunicipalities(candidates) {
         routeMunicipalities: records,
         routeMunicipalityNames: names,
         routeProvinces: provinces,
+        province: provinces.join(', '),
         municipalitiesLabel: names.join(', '),
         municipalCoverageVerified: true,
         municipality: `${names.join(', ')}${provinceSummary}`,
@@ -8695,7 +8692,8 @@ async function searchPathPk(name, pkText, provinceFilter = '') {
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const candidates = await searchPathPkInternal(name, pkText, provinceFilter);
-    return await enrichPathCandidatesWithMunicipalities(candidates);
+    const distinctRoutes = uniquePathCandidatesByCoordinates(candidates, 2);
+    return await enrichPathCandidatesWithMunicipalities(distinctRoutes);
   } catch (error) {
     if (controller.signal.aborted) {
       throw new Error(`La búsqueda de «${name}» se ha detenido al alcanzar el límite de ${Math.round(timeoutMs / 1000)} segundos. Se han cancelado las consultas pendientes; puedes repetir la búsqueda sin que siga trabajando en segundo plano.`);
@@ -8964,7 +8962,7 @@ function updateManualSearchFields() {
   $('manualSearchFormatNote').textContent = road
     ? 'Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros.'
     : path
-      ? 'Introduce el nombre del camino y el PK en formato km+metros. La aplicación buscará los caminos por nombre en la provincia y separará los homónimos de otras provincias; dentro de una provincia podrás distinguir cada trazado por los municipios que atraviesa. Los caminos no siempre tienen un PK cero oficial.'
+      ? 'Introduce el nombre del camino y el PK en formato km+metros. La búsqueda reconstruye cada recorrido completo, aunque atraviese varios municipios. Solo tendrás que elegir cuando existan varios caminos distintos con el mismo nombre; cada opción indicará la provincia y todos los municipios que atraviesa. El PK geométrico se mide desde el primer extremo publicado.'
       : 'Indica la localidad o municipio, el nombre de la calle y el número exacto del portal. No se aceptará un número aproximado ni otra localidad.';
   $('manualSearchResultCard').hidden = true;
   $('manualSearchAlternatives').hidden = true;
@@ -8973,7 +8971,7 @@ function updateManualSearchFields() {
   setManualSearchStatus(road
     ? 'Introduce el nombre de la carretera y su punto kilométrico.'
     : path
-      ? 'Introduce el nombre del camino y su punto kilométrico. Si hay homónimos en varias provincias, podrás elegir la provincia; dentro de ella se mostrarán los trazados por separado y los términos municipales de cada recorrido completo.'
+      ? 'Introduce el nombre del camino y su punto kilométrico. Si existe un único recorrido, se mostrará directamente. Si hay varios caminos distintos con el mismo nombre, podrás elegir el recorrido viendo su provincia y todos los términos municipales que atraviesa.'
       : 'Introduce la localidad, el nombre de la calle y el número del portal.');
 }
 
@@ -9019,7 +9017,7 @@ function selectManualSearchResult(result) {
   $('manualSearchResultNote').textContent = result.note || (isStreet
     ? 'La ubicación corresponde al portal del número indicado. Comprueba la localidad, el nombre de la calle y el número antes de utilizar las coordenadas.'
     : isPath
-      ? 'El Catálogo Viario no publica un origen kilométrico oficial para este camino. La distancia indicada se calcula geométricamente desde un extremo de la línea publicada; comprueba la orientación con tu referencia.'
+      ? 'El Catálogo Viario no publica un origen kilométrico oficial para este camino. La distancia indicada se calcula geométricamente desde el primer extremo de la geometría publicada y sigue el orden de sus coordenadas.'
       : 'La posición se ha obtenido de un hito oficial o se ha calculado sobre el eje viario utilizando referencias del mismo vial.');
   const viewerUrl = buildManualSearchViewerUrl(result);
   $('manualGvaViewerOpen').href = viewerUrl;
@@ -9031,99 +9029,51 @@ function selectManualSearchResult(result) {
   $('manualSearchResultCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-function showManualSearchAlternatives(candidates, options = {}) {
+function showManualSearchAlternatives(candidates) {
   const container = $('manualSearchAlternatives');
   container.replaceChildren();
-  const allCandidates = options.allCandidates || candidates || [];
-  const pathCandidates = allCandidates.filter(candidate => candidate.type === 'path');
-  const provinceGroups = new Map();
-  if (pathCandidates.length) {
-    for (const candidate of pathCandidates) {
-      const province = getPathCandidateProvince(candidate) || 'Provincia no verificada';
-      const key = normalizeSearchName(province) || 'provincia-no-verificada';
-      if (!provinceGroups.has(key)) provinceGroups.set(key, { key, label: province, candidates: [] });
-      provinceGroups.get(key).candidates.push(candidate);
-    }
-  }
-
-  // Solo se pregunta por provincia. Los municipios no crean grupos ni filtros:
-  // los caminos homónimos dentro de la misma provincia se muestran juntos como
-  // alternativas geométricas independientes para que el usuario los distinga.
-  if (pathCandidates.length && provinceGroups.size > 1 && !options.selectedProvinceKey) {
-    const heading = document.createElement('strong');
-    heading.textContent = `Se han encontrado caminos con el nombre «${pathCandidates[0].name}» en ${provinceGroups.size} provincias. Selecciona la provincia:`;
-    container.appendChild(heading);
-    const field = document.createElement('label');
-    field.className = 'search-province-choice';
-    field.textContent = 'Provincia';
-    const select = document.createElement('select');
-    select.className = 'search-province-select';
-    const blank = document.createElement('option'); blank.value = ''; blank.textContent = 'Selecciona una provincia';
-    select.appendChild(blank);
-    for (const group of provinceGroups.values()) {
-      const option = document.createElement('option');
-      option.value = group.key;
-      option.textContent = `${group.label} (${group.candidates.length} ${group.candidates.length === 1 ? 'opción' : 'opciones'})`;
-      select.appendChild(option);
-    }
-    field.appendChild(select);
-    const continueButton = document.createElement('button');
-    continueButton.type = 'button';
-    continueButton.className = 'search-province-continue';
-    continueButton.textContent = 'Continuar con esta provincia';
-    continueButton.disabled = true;
-    select.addEventListener('change', () => { continueButton.disabled = !select.value; });
-    continueButton.addEventListener('click', () => {
-      const group = provinceGroups.get(select.value);
-      if (group) showManualSearchAlternatives(group.candidates, { selectedProvinceKey: group.key, allCandidates });
-    });
-    container.append(field, continueButton);
-    container.hidden = false;
-    return;
-  }
-
-  const selectedGroup = options.selectedProvinceKey
-    ? provinceGroups.get(options.selectedProvinceKey)
-    : null;
-  const visibleCandidates = selectedGroup ? selectedGroup.candidates : candidates;
+  const visibleCandidates = candidates || [];
+  const pathCandidates = visibleCandidates.filter(candidate => candidate.type === 'path');
   const heading = document.createElement('strong');
+
   if (pathCandidates.length) {
-    const provinceLabel = selectedGroup ? selectedGroup.label : getPathCandidateProvince(visibleCandidates[0]);
-    heading.textContent = visibleCandidates.some(candidate => candidate.chainageDirection)
-      ? `${provinceLabel ? `Provincia: ${provinceLabel}. ` : ''}Los caminos no tienen un PK cero oficial; elige el trazado y la orientación de medida. La localidad se muestra solo como referencia para distinguir trazados homónimos:`
-      : `${provinceLabel ? `Provincia: ${provinceLabel}. ` : ''}Se muestran los trazados coincidentes por separado. Selecciona el camino que necesitas:`;
+    heading.textContent = `Se han encontrado ${pathCandidates.length} caminos distintos con el nombre «${pathCandidates[0].name}». Selecciona el recorrido correcto según su provincia y los términos municipales que atraviesa:`;
   } else if (visibleCandidates.some(candidate => candidate.type === 'street')) {
     heading.textContent = 'Se han encontrado varias coincidencias exactas de la dirección. Selecciona el portal correcto:';
   } else {
     heading.textContent = 'Se han encontrado varios puntos kilométricos posibles. Selecciona el que necesitas:';
   }
   container.appendChild(heading);
+
   visibleCandidates.forEach((candidate, index) => {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'search-alternative-button';
     const title = document.createElement('strong');
-    title.textContent = candidate.type === 'street'
-      ? `${index + 1}. ${candidate.name} · ${candidate.municipality || 'Localidad no publicada'}`
-      : candidate.type === 'path'
-        ? `${index + 1}. ${candidate.name} · ${candidate.municipalCoverageVerified && candidate.routeMunicipalityNames && candidate.routeMunicipalityNames.length ? candidate.routeMunicipalityNames.join(', ') : getPathCandidateLocality(candidate) || 'Municipios no verificados'}${getPathCandidateProvince(candidate) ? ` (${getPathCandidateProvince(candidate)})` : ''} · ${formatPk(candidate.pk)}`
-        : `${index + 1}. ${candidate.name} · ${formatPk(candidate.pk)}`;
+    if (candidate.type === 'street') {
+      title.textContent = `${index + 1}. ${candidate.name} · ${candidate.municipality || 'Localidad no publicada'}`;
+    } else if (candidate.type === 'path') {
+      const province = getPathCandidateProvince(candidate) || 'Provincia no verificada';
+      const municipalities = candidate.municipalCoverageVerified
+        && Array.isArray(candidate.routeMunicipalityNames)
+        && candidate.routeMunicipalityNames.length
+        ? candidate.routeMunicipalityNames.join(', ')
+        : 'Términos municipales no verificados';
+      title.textContent = `${index + 1}. ${candidate.name} · Provincia: ${province} · Municipios: ${municipalities}`;
+    } else {
+      title.textContent = `${index + 1}. ${candidate.name} · ${formatPk(candidate.pk)}`;
+    }
     const coords = document.createElement('span');
-    coords.textContent = `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.chainageDirection || candidate.source || candidate.method || ''}`;
+    coords.textContent = candidate.type === 'path'
+      ? `${formatPk(candidate.pk)} desde el primer extremo de la geometría publicada · ${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${(Number(candidate.pathLength || 0) / 1000).toFixed(3)} km de recorrido`
+      : `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.source || candidate.method || ''}`;
     button.append(title, coords);
     button.addEventListener('click', () => selectManualSearchResult(candidate));
     container.appendChild(button);
   });
-  if (options.selectedProvinceKey && provinceGroups.size > 1) {
-    const back = document.createElement('button');
-    back.type = 'button';
-    back.className = 'search-province-back';
-    back.textContent = 'Cambiar provincia';
-    back.addEventListener('click', () => showManualSearchAlternatives(allCandidates));
-    container.appendChild(back);
-  }
   container.hidden = false;
 }
+
 
 async function runManualSearch(event) {
   event.preventDefault();
@@ -9155,7 +9105,7 @@ async function runManualSearch(event) {
   setManualSearchStatus(road
     ? 'Buscando el punto kilométrico en el catálogo oficial y las fuentes viarias alternativas…'
     : path
-      ? 'Buscando el nombre del camino en la cartografía y agrupando las coincidencias por provincia…'
+      ? 'Buscando el nombre del camino, reconstruyendo los recorridos completos y comprobando los municipios que atraviesa cada uno…'
       : `Buscando el portal ${requestedValue} de «${name}» en «${municipality}» mediante CartoCiudad y fuentes complementarias…`, 'waiting');
   try {
     const candidates = road
@@ -9169,21 +9119,19 @@ async function runManualSearch(event) {
     if (candidates.length === 1) {
       selectManualSearchResult(candidates[0]);
       setManualSearchStatus(pathResults
-        ? 'Camino localizado. Comprueba la provincia, la ubicación del trazado y la orientación del PK geométrico indicados en el resultado.'
+        ? 'Camino localizado. El PK geométrico se ha medido desde el primer extremo de la geometría publicada.'
         : road
           ? 'Punto kilométrico localizado. El visor GVA muestra su posición.'
           : path
-            ? 'Camino localizado. Comprueba la provincia, la ubicación del trazado y la orientación del PK geométrico indicados en el resultado.'
+            ? 'Camino localizado. El PK geométrico se ha medido desde el primer extremo de la geometría publicada.'
             : `Dirección localizada: ${name} ${requestedValue}, ${municipality}. El visor GVA muestra el portal.`, 'good');
     } else {
       showManualSearchAlternatives(candidates);
-      setManualSearchStatus((path || pathResults) && candidates.some(candidate => candidate.chainageDirection)
-        ? `Se han encontrado ${candidates.length} trazados u orientaciones. Si hay varias provincias, selecciona primero la provincia; después elige el trazado y su sentido de medición.`
-        : (path || pathResults) && candidates.some(candidate => candidate.municipality)
-          ? `Se han encontrado ${candidates.length} trazados. Selecciona el que necesitas; la localidad se muestra solo como referencia y no limita la búsqueda.`
-          : street
-            ? `Se han encontrado ${candidates.length} portales que coinciden con la dirección indicada. Selecciona el correcto.`
-            : `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona el punto kilométrico correcto.`, 'waiting');
+      setManualSearchStatus(path || pathResults
+        ? `Se han encontrado ${candidates.length} caminos distintos con ese nombre. Cada alternativa indica la provincia y todos los términos municipales que atraviesa; selecciona el recorrido correcto.`
+        : street
+          ? `Se han encontrado ${candidates.length} portales que coinciden con la dirección indicada. Selecciona el correcto.`
+          : `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona el punto kilométrico correcto.`, 'waiting');
     }
   } catch (error) {
     if (requestId !== state.searchRequestId) return;
