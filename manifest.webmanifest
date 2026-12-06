@@ -4,7 +4,7 @@
   "short_name": "Localizador CV",
   "description": "Geolocalización GPS con carreteras y PK, caminos con nombre disponible, calles con localidad y número de portal, y altitud del terreno mediante el IGN/CNIG.",
   "lang": "es-ES",
-  "start_url": "./?v=62",
+  "start_url": "./?v=65",
   "scope": "./",
   "display": "standalone",
   "display_override": [

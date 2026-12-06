@@ -1,6 +1,65 @@
-# Localizador CV · V62
+# Localizador CV · V65
 
-V61 parte de V60 y añade la detección geométrica de intersecciones entre carreteras, caminos y calles a la geolocalización GPS. Conserva las búsquedas manuales de carreteras, caminos y calles, las mejoras de geolocalización GPS, la altitud IGN MDT05 y la eliminación de referencias catastrales en las fichas urbanas. `app.js` permanece en la raíz.
+V65 parte de V64 y completa la reconstrucción de caminos que atraviesan varios términos municipales: cada alternativa representa el recorrido lineal conectado completo, e incluye todos los municipios cuyos polígonos intersecta. Los caminos homónimos desconectados dentro de una provincia continúan presentándose por separado. La búsqueda mantiene la provincia como ámbito de desambiguación y conserva las funciones anteriores: geolocalización GPS, cálculo de PK, detección geométrica de intersecciones, altitud IGN MDT05 y búsqueda manual de calles. `app.js` permanece en la raíz.
+
+
+## Cambios de V65 · Recorrido completo y municipios atravesados
+
+- La búsqueda conserva cada geometría de camino como recorrido completo, no únicamente el punto PK solicitado.
+- Para cada trazado se consulta la intersección de la línea completa con los polígonos oficiales de términos municipales del ICV. Si el servicio ICV no responde o no devuelve municipios, se intenta la capa administrativa oficial del IGN-CNIG.
+- El resultado muestra todos los términos municipales que atraviesa el trazado continuo, además de la provincia o provincias verificadas. No se asigna al camino únicamente el municipio en el que cae el PK solicitado.
+- Cuando existen varios caminos homónimos en una misma provincia, cada componente lineal conectado se presenta como alternativa independiente junto con la relación de municipios que recorre.
+- La unión de tramos de Nomenclàtor, Nominatim y CartoCiudad se hace por continuidad geométrica entre extremos, no por el municipio o el ID individual de la entidad. Las líneas que no conectan siguen siendo caminos alternativos separados.
+- La deduplicación de resultados tiene en cuenta también la identidad geométrica del recorrido para no descartar dos caminos homónimos distintos solo porque sus puntos PK coincidan en una intersección.
+- Si los servicios administrativos no permiten verificar toda la línea, la interfaz lo indica expresamente y no presenta el municipio del punto PK como si fuera la lista completa del recorrido.
+- Se mantiene la medición orientativa del PK a lo largo de la geometría lineal completa; no se convierte en PK oficial.
+
+### Pruebas V65
+- Reconstrucción de un camino dividido en tramos conectados en municipios distintos.
+- Conservación de dos caminos homónimos desconectados dentro de la misma provincia.
+- Consulta administrativa espacial con la geometría de toda la línea (no solo el punto PK).
+- Presentación de la lista de municipios atravesados en las alternativas y en la ficha final.
+- Verificación de que los fallos de consulta administrativa se etiquetan como cobertura no verificada.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Limitación de validación:** las pruebas automatizadas simulan las respuestas de las capas administrativas. La relación definitiva de municipios depende de que ICV o IGN devuelvan los polígonos que intersectan la geometría de cada camino en el momento de la búsqueda.
+
+## Cambios de V64 · Caminos identificados por provincia
+
+- La búsqueda manual de caminos deja de separar, filtrar o solicitar una elección por término municipal. La provincia es ahora el ámbito administrativo de desambiguación.
+- Cuando existen coincidencias del mismo nombre en varias provincias, la aplicación ofrece primero elegir la provincia. Dentro de una misma provincia muestra los trazados coincidentes individualmente; la localidad/municipio puede aparecer como dato descriptivo para ayudar a reconocer el recorrido, pero no crea un filtro ni bloquea resultados.
+- La validación administrativa de los candidatos exige provincia comprobada, no que cada trazado se trate como un camino distinto por su municipio.
+- Se amplía la búsqueda de nombres especiales como Camino El Raso a toda la cobertura disponible antes de aplicar sus referencias documentales locales de Rojales. La referencia legal se conserva como complemento y no debe ocultar caminos homónimos de otras localidades/provincias.
+- CartoCiudad conserva cada geometría de camino por el identificador de su entidad, evitando concatenar todos los resultados con el mismo nombre en una sola ruta.
+- Se mantiene la información municipal en la ficha como referencia descriptiva; la selección funcional se realiza por provincia y por trazado/geométrica.
+- En V64 la caché del service worker era `localizador-cv-shell-v64` y las referencias de recursos eran `?v=64`; V65 las incrementa a `v=65`.
+
+### Pruebas V64
+- Candidatos con el mismo nombre en dos municipios de Alicante permanecen en el mismo grupo provincial y no activan selector municipal.
+- Los alias Alicante/Alacant y Castellón/Castelló se normalizan para no dividir una provincia por diferencias lingüísticas entre fuentes.
+- Homónimos en Alicante y Valencia se separan por provincia.
+- Cada geometría homónima de CartoCiudad se procesa mediante el ID de entidad y permanece separada aunque comparta topónimo.
+- Camino El Raso se busca primero sin anclaje municipal y conserva la búsqueda local documentada como complemento.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Limitación de validación:** las pruebas automatizadas verifican la lógica con candidatos y geometrías simulados. No confirman por sí solas que todos los servicios externos devuelvan el inventario completo de caminos de una provincia; la disponibilidad y cobertura dependen de cada fuente cartográfica.
+
+## Cambios de V63 · Derivación automática de nombres de caminos
+
+- La búsqueda manual conserva primero la consulta de hitos oficiales `CatalogoViarioCV.PKs` cuando se introduce un nombre que podría corresponder a un vial catalogado. Esto mantiene el resultado oficial existente para caminos como Camino del Dos si el ICV publica hitos asociados.
+- Si no se recupera ningún hito y el nombre comienza por un tipo explícito de camino (Camino/Camí, Senda, Sendero, Pista, Assagador, Vereda, Carrerada o Vía pecuaria), la búsqueda deriva automáticamente al motor geométrico específico de caminos.
+- Para Camino El Raso se aprovechan las fuentes y referencias documentales municipales ya integradas en V62. El resultado se identifica como PK geométrico orientativo y no como hito oficial.
+- Si el motor de caminos tampoco consigue verificar una geometría, el mensaje final explica ambos intentos: ausencia de hitos oficiales y resultado del motor de caminos, evitando presentar el diagnóstico de PK de carretera como si fuera el único intento.
+- El estado de la búsqueda manual identifica correctamente un resultado `path` aunque la consulta se hubiera iniciado desde la pestaña Carreteras.
+- Se incrementa la caché del service worker a `localizador-cv-shell-v63` para forzar la actualización de los archivos.
+
+### Pruebas V63
+- Detección de prefijos explícitos de caminos en castellano y valenciano.
+- Rechazo de designaciones viarias que no son nombres de caminos (por ejemplo CV-905 y Carretera del Raso).
+- Comprobación de que la búsqueda de PK de carretera mantiene prioridad y solo deriva al motor de caminos cuando no recupera hitos.
+- Suite de regresión V46–V62, `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Validación:** el cambio corrige el flujo de búsqueda en el código, pero la resolución final de Camino El Raso depende de que las fuentes IGN/ICV/OSM disponibles en el dispositivo devuelvan una geometría que supere los controles de proximidad y continuidad. El resultado seguirá etiquetado como geométrico orientativo si no existe un origen PK oficial.
 
 ## Cambios de V62 · Geoposicionamiento de caminos, PK y continuidad viaria
 
@@ -64,11 +123,11 @@ La altitud del GPS/Android no sustituye al valor del MDT. Si el servicio no resp
 
 **Limitación de verificación:** los tests locales validan el código y formatos de respuesta. No equivalen a una lectura real del servicio IGN desde un dispositivo móvil; la disponibilidad de `getElevation` depende de conectividad, CORS y respuesta del servicio en el momento de uso.
 
-## Archivos y caché · V62
+## Archivos y caché · V65
 
-- `index.html` carga `app.js?v=62` y `styles.css?v=62`.
+- `index.html` carga `app.js?v=65` y `styles.css?v=65`.
 - Los manifiestos usan `start_url` con `?v=62`.
-- El service worker utiliza `localizador-cv-shell-v62` y elimina las cachés anteriores al activarse.
+- El service worker utiliza `localizador-cv-shell-v63` y elimina las cachés anteriores al activarse.
 - `app.js` permanece en la raíz.
 
 ## Instalación
@@ -81,8 +140,8 @@ Sustituye los 17 archivos de la raíz del repositorio GitHub Pages por los inclu
 - Se recupera en el formulario manual el tipo **Caminos** junto a **Carreteras** y **Calles**.
 - El formulario de caminos solicita exclusivamente nombre del camino y punto kilométrico. No pregunta el municipio antes de buscar.
 - Se conserva el motor de búsqueda de caminos incorporado y corregido en V57: Nomenclátor Toponímic Valencià, Catálogo Viario ICV/RedCarreteras cuando la capa está disponible, capa nacional IGN de caminos, CartoCiudad, Nominatim y OpenStreetMap/Overpass como fuente complementaria.
-- Se conservan las equivalencias de nombres castellano/valenciano, agrupación por geometría y escala, lectura GML 2D/3D, referencias locales documentadas para El Raso y comprobación del municipio del punto.
-- Si el mismo nombre tiene geometrías verificadas en varios términos municipales, el selector de municipio aparece **después** de la búsqueda. Tras elegir municipio, se muestran las orientaciones y trazados posibles.
+- Se conservan las equivalencias de nombres castellano/valenciano, agrupación por geometría y escala, lectura GML 2D/3D, referencias locales documentadas para El Raso y consulta administrativa del punto para obtener su provincia y localidad descriptiva.
+- **V64 sustituye la antigua desambiguación municipal:** ya no se filtran ni agrupan los caminos por término municipal. Si el mismo nombre existe en varias provincias, se ofrece elegir provincia; dentro de ella se muestran por separado los trazados geométricos coincidentes, aunque pertenezcan a municipios distintos.
 - Se avisa de que los caminos no necesariamente tienen PK cero ni sentido kilométrico oficial; el resultado es una distancia geométrica desde uno de los extremos de la línea publicada.
 - La búsqueda manual de calles de V60 permanece intacta: localidad, calle y número de portal, con coincidencia estricta y sin referencia catastral.
 - La búsqueda de carreteras, geolocalización GPS, elevación puntual IGN MDT05 y apertura de Google Maps se mantienen.
