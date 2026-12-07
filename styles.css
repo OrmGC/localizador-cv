@@ -325,13 +325,14 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 .search-kind-choice input { width:16px; height:16px; margin:0; accent-color:var(--teal); }
 .manual-search-fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
 .street-search-fields { grid-template-columns:1fr 1.35fr .65fr; }
-.path-search-fields { grid-template-columns:1fr 1fr; }
+.path-search-fields { grid-template-columns:1.35fr .85fr .8fr; }
+.path-search-fields .path-name-field { min-width:0; }
 .street-search-fields .street-number-field { min-width:0; }
-@media (max-width:560px) { .street-search-fields { grid-template-columns:1fr 1fr; } .street-search-fields .search-field:first-child { grid-column:1/-1; } }
+@media (max-width:560px) { .street-search-fields { grid-template-columns:1fr 1fr; } .street-search-fields .search-field:first-child { grid-column:1/-1; } .path-search-fields { grid-template-columns:1fr 1fr; } .path-search-fields .path-name-field { grid-column:1/-1; } }
 .search-field { display:flex; flex-direction:column; gap:7px; min-width:0; }
 .search-field span { color:var(--ink-soft); font-size:10px; font-weight:750; }
-.search-field input { width:100%; min-width:0; min-height:46px; border:1px solid #dce7e3; border-radius:10px; padding:0 11px; background:#fff; color:var(--ink); font:inherit; font-size:12px; outline:none; }
-.search-field input:focus { border-color:var(--teal); box-shadow:0 0 0 3px rgba(8,124,120,.1); }
+.search-field input, .search-field select { width:100%; min-width:0; min-height:46px; border:1px solid #dce7e3; border-radius:10px; padding:0 11px; background:#fff; color:var(--ink); font:inherit; font-size:12px; outline:none; }
+.search-field input:focus, .search-field select:focus { border-color:var(--teal); box-shadow:0 0 0 3px rgba(8,124,120,.1); }
 .search-field input::placeholder { color:#9aa9a8; }
 .search-format-note { margin:10px 0 0; color:var(--muted); font-size:9px; line-height:1.45; }
 .search-submit-button { margin-top:13px; }

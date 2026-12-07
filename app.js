@@ -5846,7 +5846,7 @@ async function searchRoadPkInternal(name, pkText) {
 
     if (isExplicitPathName(requested)) {
       try {
-        const pathResults = await searchPathPkInternal(requested, pkText, '');
+        const pathResults = await searchPathPk(requested, pkText, '');
         if (pathResults && pathResults.length) return pathResults;
         throw new Error('El motor de caminos no ha devuelto ubicaciones verificables.');
       } catch (pathError) {
@@ -6873,7 +6873,286 @@ function ntvPathGroupKey(feature, requestedName = '') {
 function pathChainagePointFromPublishedStart(line, distanceMeters) {
   if (!Array.isArray(line) || line.length < 2 || !Number.isFinite(distanceMeters) || distanceMeters < 0) return null;
   const xy = pointAlongLine(line, distanceMeters);
-  return xy ? { xy, direction: 'Desde el primer extremo de la geometría publicada' } : null;
+  return xy ? { xy, direction: 'Desde el primer extremo de la geometría publicada/reconstruida' } : null;
+}
+
+// V67: integra las secciones publicadas por varias fuentes antes de calcular
+// el PK. Las secciones pueden tener distintos IDs o sentidos de digitalización.
+const PATH_GEOMETRY_JOIN_TOLERANCE_METERS = 6;
+
+function cleanPathGeometryPart(part) {
+  const coordinates = (part || []).map(featureXY).filter(Boolean).map(point => [Number(point[0]), Number(point[1])]);
+  const clean = [];
+  for (const point of coordinates) {
+    if (!clean.length || distance(clean[clean.length - 1], point) > 0.05) clean.push(point);
+  }
+  return clean.length >= 2 ? clean : null;
+}
+
+function pathPartCanonicalKey(line, precision = 0.5) {
+  const coords = (line || []).map(point => [Math.round(point[0] / precision), Math.round(point[1] / precision)]);
+  const forward = JSON.stringify(coords);
+  const reverse = JSON.stringify(coords.slice().reverse());
+  return forward < reverse ? forward : reverse;
+}
+
+function pathLineCoveredBy(longer, shorter, toleranceMeters = 3.5) {
+  const longLength = polylineLength(longer);
+  const shortLength = polylineLength(shorter);
+  if (!(longLength > shortLength + 1)) return false;
+  if (shortLength > longLength * 0.985) return false;
+  for (const fraction of [0, 0.2, 0.4, 0.6, 0.8, 1]) {
+    const point = pointAlongLine(shorter, shortLength * fraction);
+    const projection = point && projectOnLine(point, longer);
+    if (!projection || projection.distance > toleranceMeters) return false;
+  }
+  return true;
+}
+
+function slicePathLineByDistances(line, cuts) {
+  const lengths = [0];
+  for (let index = 1; index < line.length; index++) {
+    lengths.push(lengths[index - 1] + distance(line[index - 1], line[index]));
+  }
+  const total = lengths[lengths.length - 1];
+  const boundaries = [0, ...cuts.filter(value => value > 0.05 && value < total - 0.05), total]
+    .sort((a, b) => a - b)
+    .filter((value, index, values) => index === 0 || value - values[index - 1] > 0.05);
+  const output = [];
+  for (let partIndex = 0; partIndex < boundaries.length - 1; partIndex++) {
+    const from = boundaries[partIndex], to = boundaries[partIndex + 1];
+    const segment = [pointAlongLine(line, from)];
+    for (let index = 1; index < line.length - 1; index++) {
+      if (lengths[index] > from + 0.05 && lengths[index] < to - 0.05) segment.push(line[index].slice());
+    }
+    segment.push(pointAlongLine(line, to));
+    if (segment.every(Boolean) && segment.length >= 2 && polylineLength(segment) > 0.05) output.push(segment);
+  }
+  return output;
+}
+
+function splitPathLinesAtEndpointJunctions(lines, toleranceMeters = PATH_GEOMETRY_JOIN_TOLERANCE_METERS) {
+  const cuts = lines.map(() => []);
+  const endpoints = [];
+  lines.forEach((line, lineIndex) => {
+    endpoints.push({ lineIndex, point: line[0] });
+    endpoints.push({ lineIndex, point: line[line.length - 1] });
+  });
+  for (const endpoint of endpoints) {
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+      if (lineIndex === endpoint.lineIndex) continue;
+      const projection = projectOnLine(endpoint.point, lines[lineIndex]);
+      if (!projection) continue;
+      if (projection.distance <= toleranceMeters
+        && projection.along > toleranceMeters * 0.5
+        && projection.along < projection.total - toleranceMeters * 0.5) {
+        cuts[lineIndex].push(projection.along);
+      }
+    }
+  }
+  return lines.flatMap((line, index) => slicePathLineByDistances(line, cuts[index]));
+}
+
+// Tras dividir en los puntos de solape, elimina las piezas equivalentes
+// publicadas por varias fuentes. Esto evita que un tramo compartido se cuente
+// dos veces y produzca ramales artificiales al volver a unir la geometría.
+function pathPartsRepresentSameSegment(first, second, toleranceMeters = 3.5) {
+  if (!Array.isArray(first) || !Array.isArray(second) || first.length < 2 || second.length < 2) return false;
+  const firstLength = polylineLength(first);
+  const secondLength = polylineLength(second);
+  if (!firstLength || !secondLength) return false;
+  if (Math.abs(firstLength - secondLength) > Math.max(2, Math.max(firstLength, secondLength) * 0.015)) return false;
+  for (const fraction of [0, 0.25, 0.5, 0.75, 1]) {
+    const firstPoint = pointAlongLine(first, firstLength * fraction);
+    const secondPoint = pointAlongLine(second, secondLength * fraction);
+    const firstToSecond = firstPoint && projectOnLine(firstPoint, second);
+    const secondToFirst = secondPoint && projectOnLine(secondPoint, first);
+    if (!firstToSecond || !secondToFirst
+      || firstToSecond.distance > toleranceMeters
+      || secondToFirst.distance > toleranceMeters) return false;
+  }
+  return true;
+}
+
+function deduplicateSplitPathParts(parts, toleranceMeters = 3.5) {
+  const output = [];
+  const canonical = new Set();
+  for (const part of parts || []) {
+    if (!Array.isArray(part) || part.length < 2) continue;
+    const key = pathPartCanonicalKey(part, 0.25);
+    if (canonical.has(key)) continue;
+    if (output.some(existing => pathPartsRepresentSameSegment(existing, part, toleranceMeters))) continue;
+    canonical.add(key);
+    output.push(part);
+  }
+  return output;
+}
+
+function snapPathLineEndpoints(lines, toleranceMeters = PATH_GEOMETRY_JOIN_TOLERANCE_METERS) {
+  const endpoints = [];
+  lines.forEach((line, lineIndex) => {
+    endpoints.push({ lineIndex, side: 0, point: line[0] });
+    endpoints.push({ lineIndex, side: 1, point: line[line.length - 1] });
+  });
+  const parent = endpoints.map((_, index) => index);
+  const find = value => parent[value] === value ? value : (parent[value] = find(parent[value]));
+  const unite = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[rb] = ra; };
+  for (let i = 0; i < endpoints.length; i++) {
+    for (let j = i + 1; j < endpoints.length; j++) {
+      if (endpoints[i].lineIndex === endpoints[j].lineIndex) continue;
+      if (distance(endpoints[i].point, endpoints[j].point) <= toleranceMeters) unite(i, j);
+    }
+  }
+  const clusters = new Map();
+  endpoints.forEach((endpoint, index) => {
+    const root = find(index);
+    if (!clusters.has(root)) clusters.set(root, []);
+    clusters.get(root).push(endpoint.point);
+  });
+  const snapped = lines.map(line => line.map(point => point.slice()));
+  endpoints.forEach((endpoint, index) => {
+    const cluster = clusters.get(find(index));
+    if (cluster.length < 2) return;
+    const average = [
+      cluster.reduce((sum, point) => sum + point[0], 0) / cluster.length,
+      cluster.reduce((sum, point) => sum + point[1], 0) / cluster.length
+    ];
+    snapped[endpoint.lineIndex][endpoint.side === 0 ? 0 : snapped[endpoint.lineIndex].length - 1] = average;
+  });
+  return snapped;
+}
+
+function pathSourcePriority(candidate) {
+  const source = String(candidate && candidate.source || '').toLowerCase();
+  if (/icv/.test(source)) return 0;
+  if (/ign|cnig/.test(source)) return 1;
+  if (/openstreetmap|overpass/.test(source)) return 2;
+  if (/cartociudad/.test(source)) return 3;
+  return 4;
+}
+
+function orientPathLineFromPublishedParts(line, originalParts, toleranceMeters = PATH_GEOMETRY_JOIN_TOLERANCE_METERS, partPriorities = []) {
+  if (!Array.isArray(line) || line.length < 2) return { line, method: 'No disponible' };
+  const first = line[0], last = line[line.length - 1];
+  // Respeta primero el orden de la fuente de mayor prioridad disponible
+  // (ICV, IGN, OSM, CartoCiudad). No mezcla votos de fuentes que pueden
+  // digitalizar el mismo vial en sentidos contrarios.
+  const priorities = [...new Set((originalParts || []).map((_, index) => Number(partPriorities[index] ?? 99)))].sort((a, b) => a - b);
+  for (const priority of priorities) {
+    let firstVotes = 0, lastVotes = 0;
+    for (let index = 0; index < (originalParts || []).length; index++) {
+      if (Number(partPriorities[index] ?? 99) !== priority) continue;
+      const part = originalParts[index];
+      if (!Array.isArray(part) || part.length < 2) continue;
+      if (distance(part[0], first) <= toleranceMeters) firstVotes++;
+      else if (distance(part[0], last) <= toleranceMeters) lastVotes++;
+    }
+    const sourceLabel = ['ICV', 'IGN-CNIG', 'OpenStreetMap', 'CartoCiudad', 'otra fuente cartográfica'][priority] || 'fuente cartográfica';
+    if (firstVotes > lastVotes) return { line, method: `orden de coordenadas publicado por ${sourceLabel}` };
+    if (lastVotes > firstVotes) return { line: line.slice().reverse(), method: `orden de coordenadas publicado por ${sourceLabel}` };
+  }
+
+  // Fallback: sigue el primer sentido de la geometría de la fuente prioritaria
+  // que tenga un extremo coincidente con el recorrido unido.
+  for (const part of originalParts || []) {
+    if (!Array.isArray(part) || part.length < 2) continue;
+    if (distance(part[0], first) <= toleranceMeters) return { line, method: 'primer extremo de una geometría publicada' };
+    if (distance(part[0], last) <= toleranceMeters) return { line: line.slice().reverse(), method: 'primer extremo de una geometría publicada' };
+    if (distance(part[part.length - 1], first) <= toleranceMeters) return { line: line.slice().reverse(), method: 'primer extremo de una geometría publicada' };
+    if (distance(part[part.length - 1], last) <= toleranceMeters) return { line, method: 'primer extremo de una geometría publicada' };
+  }
+
+  // Sin continuidad direccional publicada, no se puede afirmar cuál es el
+  // inicio oficial. Se usa una orientación reproducible y queda etiquetada.
+  const startIsFirst = first[1] < last[1] || (first[1] === last[1] && first[0] <= last[0]);
+  return startIsFirst
+    ? { line, method: 'orientación geométrica estable; la fuente no publica un origen oficial' }
+    : { line: line.slice().reverse(), method: 'orientación geométrica estable; la fuente no publica un origen oficial' };
+}
+function reconstructCompletePathCandidates(candidates, name, targetKm) {
+  const orderedCandidates = (candidates || []).filter(candidate =>
+    candidate && candidate.type === 'path' && Array.isArray(candidate.pathLine) && candidate.pathLine.length >= 2
+  ).slice().sort((a, b) => pathSourcePriority(a) - pathSourcePriority(b));
+  if (!orderedCandidates.length) throw new Error(`Las fuentes han encontrado el nombre «${name}», pero no han devuelto geometrías lineales utilizables.`);
+
+  const originalParts = [];
+  const originalPartPriorities = [];
+  const canonical = new Set();
+  for (const candidate of orderedCandidates) {
+    const line = cleanPathGeometryPart(candidate.pathLine);
+    if (!line) continue;
+    const key = pathPartCanonicalKey(line, 0.5);
+    if (canonical.has(key)) continue;
+    canonical.add(key);
+    originalParts.push(line);
+    originalPartPriorities.push(pathSourcePriority(candidate));
+  }
+  if (!originalParts.length) throw new Error(`No hay geometrías lineales válidas para reconstruir «${name}».`);
+
+  // Elimina fragmentos que ya están íntegramente contenidos en una geometría
+  // más larga de otra fuente, pero conserva extensiones y recorridos distintos.
+  const partsByLength = originalParts.slice().sort((a, b) => polylineLength(b) - polylineLength(a));
+  const usefulParts = [];
+  for (const part of partsByLength) {
+    if (usefulParts.some(existing => pathLineCoveredBy(existing, part, 3.5))) continue;
+    usefulParts.push(part);
+  }
+
+  const splitParts = splitPathLinesAtEndpointJunctions(usefulParts, PATH_GEOMETRY_JOIN_TOLERANCE_METERS);
+  const uniqueSplitParts = deduplicateSplitPathParts(splitParts, 3.5);
+  const snappedParts = snapPathLineEndpoints(uniqueSplitParts, PATH_GEOMETRY_JOIN_TOLERANCE_METERS);
+  const mergedLines = mergeConnectedLines(snappedParts, 0.35);
+  const uniqueLines = [];
+  for (const merged of mergedLines) {
+    if (!merged || merged.length < 2 || polylineLength(merged) < 1) continue;
+    if (uniqueLines.some(existing => pathLinesRepresentSameRoute(existing.line, merged))) continue;
+    const orientation = orientPathLineFromPublishedParts(merged, originalParts, PATH_GEOMETRY_JOIN_TOLERANCE_METERS, originalPartPriorities);
+    uniqueLines.push({ line: orientation.line, orientationMethod: orientation.method });
+  }
+
+  const targetMeters = targetKm * 1000;
+  const results = [];
+  for (const item of uniqueLines) {
+    const line = item.line;
+    const length = polylineLength(line);
+    if (length + 0.01 < targetMeters) continue;
+    const variant = pathChainagePointFromPublishedStart(line, Math.min(targetMeters, length));
+    if (!variant || !variant.xy) continue;
+    const point = utm30ToLonLat(variant.xy[0], variant.xy[1]);
+    const related = orderedCandidates.filter(candidate => Array.isArray(candidate.pathLine)
+      && (pathLineCoveredBy(line, candidate.pathLine, 10)
+        || pathLineCoveredBy(candidate.pathLine, line, 10)
+        || pathLinesRepresentSameRoute(line, candidate.pathLine)));
+    const base = related[0] || orderedCandidates[0];
+    const sources = [...new Set(related.map(candidate => candidate.source).filter(Boolean))];
+    const sourceLabel = sources.length ? sources.join(' + ') : base.source;
+    const sourcePartCount = related.reduce((sum, candidate) => sum + Number(candidate.segmentCount || 1), 0);
+    results.push({
+      ...base,
+      name: name || base.name,
+      point,
+      pk: targetKm,
+      type: 'path',
+      pathLine: line,
+      pathLength: length,
+      segmentCount: Math.max(sourcePartCount, usefulParts.length),
+      source: sourceLabel,
+      pathStartXY: line[0].slice(0, 2),
+      pathEndXY: line[line.length - 1].slice(0, 2),
+      pathStartLonLat: utm30ToLonLat(line[0][0], line[0][1]),
+      pathEndLonLat: utm30ToLonLat(line[line.length - 1][0], line[line.length - 1][1]),
+      pathOriginMethod: item.orientationMethod,
+      pathGeometryUnified: true,
+      chainageDirection: variant.direction,
+      method: `PK geométrico orientativo ${formatPk(targetKm)} medido desde el primer extremo de la geometría completa (${item.orientationMethod}); no es un PK oficial`,
+      note: `Se han unido todas las secciones conectadas del mismo recorrido en una única geometría (${usefulParts.length} líneas fuente y ${uniqueSplitParts.length} piezas topológicas únicas; ${length.toFixed(1)} m de longitud total). El origen se ha determinado mediante ${item.orientationMethod}. La cartografía consultada no publica un PK cero oficial para este camino.`
+    });
+  }
+  if (!results.length) {
+    const longest = Math.max(...uniqueLines.map(item => polylineLength(item.line)), 0);
+    throw new Error(`Se han reconstruido ${uniqueLines.length} recorrido(s) para «${name}», pero ninguno alcanza el PK ${formatPk(targetKm)} desde el extremo inicial determinado. La longitud máxima reconstruida es ${(longest / 1000).toFixed(3)} km. Comprueba el sentido de inicio y la provincia seleccionada.`);
+  }
+  return results;
 }
 
 function pathLinesRepresentSameRoute(first, second) {
@@ -6888,7 +7167,7 @@ function pathLinesRepresentSameRoute(first, second) {
     for (let index = 0; index <= samples; index++) {
       const aPoint = pointAlongLine(a, firstLength * index / samples);
       const bPoint = pointAlongLine(b, secondLength * index / samples);
-      if (!aPoint || !bPoint || distance(aPoint, bPoint) > 35) return false;
+      if (!aPoint || !bPoint || distance(aPoint, bPoint) > 6) return false;
     }
     return true;
   };
@@ -6978,25 +7257,13 @@ function provinceFilterError(name, province) {
 
 function requireProvinceDisambiguation(candidates, name, provinceFilter = '') {
   const source = candidates || [];
-  const hasProvince = candidate => Boolean(getPathCandidateProvince(candidate));
-  if (provinceFilter) {
-    const filtered = filterPathCandidatesByProvince(source.filter(hasProvince), provinceFilter);
-    if (!filtered.length) {
-      if (source.length && source.every(candidate => !hasProvince(candidate))) {
-        throw new Error(`No se ha podido verificar la provincia de ninguna coincidencia de «${name}». No se mostrarán ubicaciones sin provincia comprobada; revisa la conexión cartográfica y repite la búsqueda.`);
-      }
-      throw new Error(provinceFilterError(name, provinceFilter));
-    }
-    return filtered;
-  }
-  // Los caminos se buscan por topónimo en toda la cobertura cartográfica.
-  // Los límites municipales no separan ni descartan un mismo camino: solo se
-  // conserva la provincia administrativa para agrupar homónimos a ese nivel.
-  const verified = source.filter(hasProvince);
-  if (!verified.length) {
-    throw new Error(`No se ha podido verificar la provincia de ninguna coincidencia de «${name}». No se mostrarán ubicaciones sin provincia comprobada; revisa la conexión cartográfica y repite la búsqueda.`);
-  }
-  return verified.sort(comparePathCandidatesByProvince);
+  // V67: los proveedores no pueden descartar un recorrido por el municipio o
+  // provincia del punto provisional. La provincia se valida después contra
+  // TODOS los polígonos que intersectan la geometría completa reconstruida.
+  if (!provinceFilter) return source.slice().sort(comparePathCandidatesByProvince);
+  const filtered = filterPathCandidatesByProvince(source, provinceFilter);
+  if (!filtered.length) throw new Error(provinceFilterError(name, provinceFilter));
+  return filtered;
 }
 
 async function searchPathPkNtv(name, targetKm, provinceFilter = '', useLocalAnchor = true) {
@@ -8358,73 +8625,62 @@ async function searchPathPkIgnTransport(name, targetKm, provinceFilter = '', use
 }
 
 async function searchPathPkInternal(name, pkText, provinceFilter = '') {
-  const targetKm = parseSearchPkKm(pkText);
-  const distanceMeters = targetKm * 1000;
+  // V67: primero se recupera toda la geometría disponible (PK 0). El PK real
+  // solicitado se calcula DESPUÉS de unir las secciones y comprobar el ámbito
+  // provincial sobre el recorrido completo.
   const sourceErrors = [];
+  const geometryKm = 0;
   const hasOfficialLocalAnchor = Boolean(osmPathOfficialReferenceAnchor(name));
+  let collected = [];
 
-  // For a known municipal path (Camino El Raso), query OSM line geometry from
-  // two independent public interfaces: Nominatim geometry and a small Overpass
-  // around-query. These two local requests run concurrently instead of first
-  // spending the timeout on generic CartoCiudad aliases.
   if (hasOfficialLocalAnchor) {
-    // Primera pasada: buscar todos los homónimos en la cobertura disponible,
-    // sin limitar la consulta a Rojales ni a ningún término municipal.
     const broadChecks = await Promise.allSettled([
-      searchPathPkIgnTransport(name, targetKm, '', false),
-      searchPathPkNtv(name, targetKm, '', false),
-      searchPathPkOsm(name, targetKm, '', false),
-      searchPathPkCartoCiudad(name, targetKm, '', false)
+      searchPathPkIgnTransport(name, geometryKm, '', false),
+      searchPathPkNtv(name, geometryKm, '', false),
+      searchPathPkOsm(name, geometryKm, '', false),
+      searchPathPkCartoCiudad(name, geometryKm, '', false)
     ]);
-    const broadSuccesses = prioritizePathCandidatesByProvince(
-      broadChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || [])
-    );
-    broadChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Búsqueda provincial de caminos: ${item.reason && item.reason.message || item.reason}`));
+    const broadSuccesses = broadChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || []);
+    broadChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Búsqueda general de caminos: ${item.reason && item.reason.message || item.reason}`));
+    collected.push(...broadSuccesses);
 
-    // La referencia legal del Camino del Raso solo complementa la búsqueda
-    // general. Se activa como segunda pasada para no ocultar homónimos de otras
-    // localidades de Alicante ni caminos con el mismo nombre en otras provincias.
     const hasRojalesAreaCandidate = broadSuccesses.some(candidate => {
       const locality = normalizeSearchName(getPathCandidateLocality(candidate));
       return locality === 'rojales' || locality === 'guardamar del segura' || locality === 'guardamar';
     });
-    let localSuccesses = [];
     if (!hasRojalesAreaCandidate) {
-      const localChecks = await Promise.allSettled([
-        searchPathPkIgnTransport(name, targetKm, '', true),
-        searchPathPkNominatim(name, targetKm, '', true),
-        searchPathPkOsm(name, targetKm, '', true),
-        searchPathPkCartoCiudad(name, targetKm, '', true)
-      ]);
-      localSuccesses = prioritizePathCandidatesByProvince(
-        localChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || [])
-      );
-      localChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Referencia local complementaria: ${item.reason && item.reason.message || item.reason}`));
+        const selectedProvinceKey = normalizeSearchName(provinceFilter);
+      const allowsAlicanteAnchor = !selectedProvinceKey || selectedProvinceKey.includes('alicante') || selectedProvinceKey.includes('alacant');
+      if (allowsAlicanteAnchor) {
+        const localChecks = await Promise.allSettled([
+          searchPathPkIgnTransport(name, geometryKm, '', true),
+          searchPathPkNominatim(name, geometryKm, '', true),
+          searchPathPkOsm(name, geometryKm, '', true),
+          searchPathPkCartoCiudad(name, geometryKm, '', true)
+        ]);
+        collected.push(...localChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || []));
+        localChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Referencia local complementaria: ${item.reason && item.reason.message || item.reason}`));
+      }
     }
-    const successes = uniquePathCandidatesByCoordinates([...broadSuccesses, ...localSuccesses], 2);
-    if (successes.length) return successes;
   }
 
-  // CartoCiudad is useful for interurban roads and municipal callejero lines,
-  // but it is not treated as an authoritative database of rural tracks.
+  // Consultar las fuentes principales por el topónimo completo. Se solicita la
+  // geometría sin aplicar el PK ni la provincia del punto provisional: ambos
+  // criterios se aplican al recorrido ya reconstruido.
   if (!hasOfficialLocalAnchor) {
-    const externalPathChecks = await Promise.allSettled([
-      searchPathPkIgnTransport(name, targetKm, provinceFilter),
-      searchPathPkCartoCiudad(name, targetKm, provinceFilter)
+    const generalChecks = await Promise.allSettled([
+      searchPathPkIgnTransport(name, geometryKm, '', false),
+      searchPathPkCartoCiudad(name, geometryKm, '', false),
+      searchPathPkNtv(name, geometryKm, '', false),
+      searchPathPkOsm(name, geometryKm, '', false)
     ]);
-    const externalPathResults = prioritizePathCandidatesByProvince(
-      externalPathChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || [])
-    );
-    if (externalPathResults.length) return uniquePathCandidatesByCoordinates(externalPathResults, 2);
-    externalPathChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Fuente externa de caminos: ${item.reason && item.reason.message || item.reason}`));
+    collected.push(...generalChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || []));
+    generalChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Fuente cartográfica: ${item.reason && item.reason.message || item.reason}`));
   }
 
+  // La RedCarreteras del ICV puede publicar los tramos bajo varios id_vial en
+  // límites municipales. Recuperamos cada id y unimos después por continuidad.
   throwIfManualSearchAborted();
-  // The published GetCapabilities response of the current 0101_BCV05 WFS does
-  // not announce CV05ComuRed. Do not waste the user's search time retrying
-  // guessed typenames; the ICV WFS path is still checked below.
-  sourceErrors.push('CV05ComuRed: el servicio 0101_BCV05 no publica una capa lineal consultable con ese nombre.');
-
   let layer = null;
   try { layer = await discoverPathsLayer(); }
   catch (error) { sourceErrors.push(`RedCarreteras: ${error.message || String(error)}`); }
@@ -8432,114 +8688,77 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
     let features = [];
     try { features = await fetchNamedPathFeatures(layer, name); }
     catch (error) { sourceErrors.push(`RedCarreteras: ${error.message || String(error)}`); }
-
-    if (features.length) {
-      const accepted = features.filter(feature =>
-        getPathFeatureNameVariants(feature.properties || {}).some(candidate => ntvSearchNameMatches(candidate, name))
-      );
+    const accepted = features.filter(feature =>
+      getPathFeatureNameVariants(feature.properties || {}).some(candidate => ntvSearchNameMatches(candidate, name))
+    );
+    if (accepted.length) {
       const groups = new Map();
       for (const feature of accepted) {
         const props = feature.properties || {};
         const vialId = normVialId(getProperty(props, ['id_vial', 'ID_VIAL', 'idvial']));
-        const featureId = feature.id || feature.fid || `segment-${groups.size}`;
+        const featureId = feature.id || feature.fid || `feature-${groups.size}`;
         const key = vialId ? `id:${vialId}` : `feature:${featureId}`;
-        if (!groups.has(key)) groups.set(key, {
-          vialId, features: [], parts: [], name: getPathFeatureName(props, name) || name
-        });
-        const group = groups.get(key);
-        group.features.push(feature);
-        group.parts.push(...geometryLineParts(feature.geometry));
+        if (!groups.has(key)) groups.set(key, { vialId, features: [], name: getPathFeatureName(props, name) || name });
+        groups.get(key).features.push(feature);
       }
-
-      const provisional = [];
-      const availableLengths = [];
-      const allCompleteFeatures = [];
-      const allVialIds = new Set();
+      const completeFeatures = [];
       for (const group of groups.values()) {
-        let completeFeatures = group.features;
+        let recovered = group.features;
         if (group.vialId) {
           try {
-            const recovered = await fetchWfsByVialId(layer.name, group.vialId, 10000, group.features);
-            const pathOnly = recovered.filter(isOfficialPathFeature);
-            if (pathOnly.length) completeFeatures = pathOnly;
-          } catch (_) { /* Se conserva la geometría que coincidió por nombre. */ }
+            const full = await fetchWfsByVialId(layer.name, group.vialId, 10000, group.features);
+            const pathOnly = full.filter(isOfficialPathFeature);
+            if (pathOnly.length) recovered = pathOnly;
+          } catch (_) { /* conserva los tramos recuperados por nombre */ }
         }
-        if (group.vialId) allVialIds.add(group.vialId);
-        allCompleteFeatures.push(...completeFeatures);
+        completeFeatures.push(...recovered);
       }
-      // id_vial can change at an administrative boundary. Rejoin all matching
-      // same-name segments by actual endpoint continuity; disconnected paths
-      // remain distinct components and are offered as separate choices.
-      const uniqueFeatureParts = new Map();
-      for (const feature of allCompleteFeatures) {
-        for (const part of geometryLineParts(feature.geometry)) {
-          const points = (part || []).map(featureXY).filter(Boolean);
-          if (points.length < 2) continue;
-          const forward = JSON.stringify(points.map(point => point.map(value => Number(value.toFixed(1)))));
-          const reverse = JSON.stringify(points.slice().reverse().map(point => point.map(value => Number(value.toFixed(1)))));
-          const key = forward < reverse ? forward : reverse;
-          if (!uniqueFeatureParts.has(key)) uniqueFeatureParts.set(key, part);
+      const uniqueParts = new Map();
+      for (const feature of completeFeatures) {
+        for (const rawPart of geometryLineParts(feature.geometry)) {
+          const part = cleanPathGeometryPart(rawPart);
+          if (!part) continue;
+          const key = pathPartCanonicalKey(part, 0.5);
+          if (!uniqueParts.has(key)) uniqueParts.set(key, part);
         }
       }
-      const connectedPathLines = mergeConnectedLines([...uniqueFeatureParts.values()], 3);
-      for (const line of connectedPathLines) {
+      const rawLines = mergeConnectedLines([...uniqueParts.values()], 3);
+      for (const line of rawLines) {
         const length = polylineLength(line);
-        if (length > 0) availableLengths.push(length);
-        if (distanceMeters > length + 0.01) continue;
-        for (const variant of [pathChainagePointFromPublishedStart(line, Math.min(distanceMeters, length))].filter(Boolean)) {
-          if (!variant.xy) continue;
-          provisional.push({
-            xy: variant.xy, point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
-            method: `PK geométrico medido ${variant.direction.toLowerCase()}; el Catálogo Viario no publica un PK cero oficial para este camino`,
-            chainageDirection: variant.direction,
-            name, pk: targetKm, type: 'path', source: `ICV · ${layer.name}`,
-            layerName: layer.name, pathLength: length, pathLine: line, segmentCount: allCompleteFeatures.length,
-            vialId: [...allVialIds].join(', '),
-            note: 'El Catálogo Viario no define un origen kilométrico oficial para este camino. Los tramos publicados con distintos identificadores se han unido solo cuando sus extremos conectan geométricamente; los componentes desconectados se mantienen como caminos distintos. La distancia acumulada se mide desde el primer extremo de la geometría conectada, siguiendo el orden de coordenadas publicado; no es un PK oficial.'
-          });
-        }
-      }
-
-      const uniqueProvisional = uniquePathCandidatesByCoordinates(provisional, 2);
-      if (uniqueProvisional.length) {
-        const resolved = await mapWithConcurrency(uniqueProvisional, 6, async candidate => {
-          const municipality = await municipalityAtPoint(candidate.xy).catch(() => null);
-          const municipalityLabel = municipality
-            ? [municipality.name, municipality.province].filter(Boolean).join(' · ')
-            : 'Municipio no disponible';
-          const { xy: _xy, ...result } = candidate;
-          return {
-            ...result,
-            municipality: municipalityLabel,
-            municipalityCode: municipality && municipality.code || '',
-            municipalityData: municipality,
-            note: `${candidate.note} Término municipal del punto encontrado: ${municipalityLabel}.`
-          };
+        if (length < 1) continue;
+        const variant = pathChainagePointFromPublishedStart(line, 0);
+        if (!variant || !variant.xy) continue;
+        collected.push({
+          xy: variant.xy,
+          point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
+          name,
+          pk: 0,
+          type: 'path',
+          source: `ICV · ${layer.name}`,
+          layerName: layer.name,
+          pathLength: length,
+          pathLine: line,
+          segmentCount: completeFeatures.length,
+          note: 'Geometría de RedCarreteras recuperada por nombre e id_vial; se completará la unión con otros tramos conectados antes de medir el PK.'
         });
-        try {
-          return requireProvinceDisambiguation(resolved, name, provinceFilter)
-            .sort(comparePathCandidatesByProvince);
-        } catch (error) { sourceErrors.push(`RedCarreteras (provincia): ${error.message || String(error)}`); }
       }
-      const longest = availableLengths.length ? Math.max(...availableLengths) : 0;
-      if (provisional.length === 0) sourceErrors.push(`RedCarreteras contiene «${name}», pero ninguna geometría conectada alcanza ${formatPk(targetKm)}. Longitud máxima recuperada: ${(longest / 1000).toFixed(2)} km.`);
     }
   }
 
-  throwIfManualSearchAborted();
-  try {
-    const ntvResults = await searchPathPkNtv(name, targetKm, provinceFilter);
-    if (ntvResults.length) return ntvResults;
-  } catch (error) { sourceErrors.push(`Nomenclátor: ${error.message || String(error)}`); }
+  // Si las fuentes de alcance regional no han devuelto geometría, se conserva
+  // una última consulta al Nomenclátor/OSM y los diagnósticos de las fuentes.
+  if (!collected.length) {
+    try { collected.push(...await searchPathPkNtv(name, geometryKm, '', false)); }
+    catch (error) { sourceErrors.push(`Nomenclátor: ${error.message || String(error)}`); }
+    try { collected.push(...await searchPathPkOsm(name, geometryKm, '', false)); }
+    catch (error) { sourceErrors.push(`OpenStreetMap: ${error.message || String(error)}`); }
+  }
 
-  // Complemento explícitamente no oficial. Consulta por nombre exacto en la cobertura
-  // disponible y conserva la provincia del punto PK para separar homónimos.
-  try {
-    const osmResults = await searchPathPkOsm(name, targetKm, provinceFilter);
-    if (osmResults.length) return osmResults;
-  } catch (error) { sourceErrors.push(`OpenStreetMap: ${error.message || String(error)}`); }
-
-  throw new Error(`No se ha podido localizar «${name}» con una geometría lineal verificable y provincia identificable. ${sourceErrors.join(' ')}`);
+  const withGeometry = collected.filter(candidate => candidate && Array.isArray(candidate.pathLine) && candidate.pathLine.length >= 2);
+  if (!withGeometry.length) {
+    throw new Error(`No se han podido recuperar geometrías lineales del camino «${name}». ${sourceErrors.join(' ')}`.trim());
+  }
+  return withGeometry;
 }
 
 function pathMunicipalityRecordsFromFeatures(features, source) {
@@ -8639,49 +8858,54 @@ function pathGeometryCacheKey(line) {
 }
 
 async function enrichPathCandidatesWithMunicipalities(candidates) {
-  const pathCandidates = (candidates || []).filter(candidate => candidate && candidate.type === 'path');
-  const coverageCache = new Map();
-  const keys = [...new Set(pathCandidates.map(candidate => pathGeometryCacheKey(candidate.pathLine)).filter(Boolean))];
-  await mapWithConcurrency(keys, 3, async key => {
-    const candidate = pathCandidates.find(item => pathGeometryCacheKey(item.pathLine) === key);
-    coverageCache.set(key, await municipalitiesAlongPath(candidate.pathLine));
-  });
-  return pathCandidates.map(candidate => {
-    const { pathLine, ...result } = candidate;
-    const key = pathGeometryCacheKey(pathLine);
-    const coverage = key ? coverageCache.get(key) : null;
+  const pathCandidates = (candidates || []).filter(candidate => candidate && candidate.type === 'path' && Array.isArray(candidate.pathLine));
+  const output = await mapWithConcurrency(pathCandidates, 3, async candidate => {
+    const line = candidate.pathLine;
+    const coverage = await municipalitiesAlongPath(line);
     const records = coverage && coverage.records || [];
-    if (records.length) {
-      const names = records.map(record => record.name);
-      const provinces = [...new Set(records.map(record => canonicalPathProvinceName(record.province)).filter(Boolean))];
-      const municipalitySummary = `Términos municipales del recorrido completo: ${names.join(', ')}.`;
-      const provinceSummary = provinces.length ? ` Provincia${provinces.length === 1 ? '' : 's'}: ${provinces.join(', ')}.` : '';
-      return {
-        ...result,
-        routeMunicipalities: records,
-        routeMunicipalityNames: names,
-        routeProvinces: provinces,
-        province: provinces.join(', '),
-        municipalitiesLabel: names.join(', '),
-        municipalCoverageVerified: true,
-        municipality: `${names.join(', ')}${provinceSummary}`,
-        municipalityCoverageSource: records[0].source,
-        note: `${result.note || ''} ${municipalitySummary}${provinceSummary} La lista se obtiene al intersectar la geometría continua completa con los polígonos administrativos oficiales (${coverage.source}).`
-      };
-    }
-    const pointLocality = getPathCandidateLocality(result);
-    const limitation = coverage && coverage.errors && coverage.errors.length
-      ? coverage.errors.join(' ')
-      : 'No se ha podido intersectar la geometría completa con los polígonos administrativos.';
+    const startXY = line[0].slice(0, 2);
+    const endXY = line[line.length - 1].slice(0, 2);
+    const [startAdmin, endAdmin] = await Promise.all([
+      municipalityAtPoint(startXY).catch(() => null),
+      municipalityAtPoint(endXY).catch(() => null)
+    ]);
+    const startLonLat = utm30ToLonLat(startXY[0], startXY[1]);
+    const endLonLat = utm30ToLonLat(endXY[0], endXY[1]);
+    const names = records.map(record => record.name);
+    const provinces = [...new Set(records.map(record => canonicalPathProvinceName(record.province)).filter(Boolean))];
+    const municipalitySummary = records.length ? names.join(', ') : '';
+    const provinceSummary = provinces.length ? provinces.join(', ') : '';
+    const endpointLabel = admin => admin ? [admin.name, admin.province].filter(Boolean).join(' · ') : 'Municipio no verificado';
+    const startDescription = `${endpointLabel(startAdmin)} (${startLonLat[1].toFixed(6)}, ${startLonLat[0].toFixed(6)})`;
+    const endDescription = `${endpointLabel(endAdmin)} (${endLonLat[1].toFixed(6)}, ${endLonLat[0].toFixed(6)})`;
+    const coverageVerified = records.length > 0;
+    const note = coverageVerified
+      ? `Recorrido completo reconstruido: ${municipalitySummary}. Provincia(s): ${provinceSummary}. Inicio: ${startDescription}. Final: ${endDescription}. La geometría completa se conserva como una única línea (${Number(candidate.pathLength || polylineLength(line)).toFixed(1)} m).`
+      : `La geometría se conserva como un único recorrido de ${Number(candidate.pathLength || polylineLength(line)).toFixed(1)} m, pero los servicios administrativos no han podido verificar todos los municipios. Inicio: ${startDescription}. Final: ${endDescription}. ${coverage && coverage.errors ? coverage.errors.join(' ') : ''}`;
     return {
-      ...result,
-      routeMunicipalities: [],
-      routeMunicipalityNames: [],
-      municipalitiesLabel: pointLocality || 'No verificados',
-      municipalCoverageVerified: false,
-      note: `${result.note || ''} No se ha podido verificar el recorrido municipal completo; la localidad mostrada corresponde únicamente al punto PK. ${limitation}`
+      ...candidate,
+      pathLine: line,
+      pathGeometry: { type: 'LineString', coordinates: line.map(point => utm30ToLonLat(point[0], point[1])) },
+      pathStartXY: startXY,
+      pathEndXY: endXY,
+      pathStartLonLat: startLonLat,
+      pathEndLonLat: endLonLat,
+      pathStartMunicipality: startAdmin,
+      pathEndMunicipality: endAdmin,
+      pathStartDescription: startDescription,
+      pathEndDescription: endDescription,
+      routeMunicipalities: records,
+      routeMunicipalityNames: names,
+      routeProvinces: provinces,
+      province: provinceSummary,
+      municipalitiesLabel: municipalitySummary || 'No verificados',
+      municipalCoverageVerified: coverageVerified,
+      municipality: coverageVerified ? `${municipalitySummary}${provinceSummary ? ` · ${provinceSummary}` : ''}` : 'Municipios no verificados',
+      municipalityCoverageSource: records[0] && records[0].source || '',
+      note: `${candidate.note || ''} ${note}`.trim()
     };
   });
+  return output;
 }
 
 async function searchPathPk(name, pkText, provinceFilter = '') {
@@ -8691,9 +8915,23 @@ async function searchPathPk(name, pkText, provinceFilter = '') {
   state.searchAbortController = controller;
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const candidates = await searchPathPkInternal(name, pkText, provinceFilter);
-    const distinctRoutes = uniquePathCandidatesByCoordinates(candidates, 2);
-    return await enrichPathCandidatesWithMunicipalities(distinctRoutes);
+    const targetKm = parseSearchPkKm(pkText);
+    const geometryCandidates = await searchPathPkInternal(name, '0', provinceFilter);
+    const completeRoutes = reconstructCompletePathCandidates(geometryCandidates, name, targetKm);
+    const enrichedRoutes = await enrichPathCandidatesWithMunicipalities(completeRoutes);
+    const provinceQuery = normalizeSearchName(provinceFilter);
+    const filtered = provinceQuery
+      ? enrichedRoutes.filter(candidate => (candidate.routeProvinces || []).some(province => {
+          const canonical = normalizeSearchName(canonicalPathProvinceName(province));
+          return canonical === provinceQuery || canonical.includes(provinceQuery) || provinceQuery.includes(canonical);
+        }))
+      : enrichedRoutes;
+    if (!filtered.length) {
+      const verified = enrichedRoutes.some(candidate => Array.isArray(candidate.routeProvinces) && candidate.routeProvinces.length);
+      if (!verified) throw new Error(`Se ha reconstruido «${name}», pero no se ha podido verificar qué provincia(s) atraviesa su geometría completa. No se asignará una provincia por el municipio del PK.`);
+      throw new Error(provinceFilterError(name, provinceFilter));
+    }
+    return filtered.sort(comparePathCandidatesByProvince);
   } catch (error) {
     if (controller.signal.aborted) {
       throw new Error(`La búsqueda de «${name}» se ha detenido al alcanzar el límite de ${Math.round(timeoutMs / 1000)} segundos. Se han cancelado las consultas pendientes; puedes repetir la búsqueda sin que siga trabajando en segundo plano.`);
@@ -8704,7 +8942,6 @@ async function searchPathPk(name, pkText, provinceFilter = '') {
     state.searchAbortController = previousController;
   }
 }
-
 
 function manualNormalizePortalNumber(value) {
   return String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
@@ -8953,7 +9190,7 @@ function updateManualSearchFields() {
   $('pathSearchFields').hidden = !path;
   $('streetSearchFields').hidden = !street;
   ['searchRoadName', 'searchRoadPk'].forEach(id => { $(id).disabled = !road; $(id).required = road; });
-  ['searchPathName', 'searchPathPk'].forEach(id => { $(id).disabled = !path; $(id).required = path; });
+  ['searchPathName', 'searchPathPk', 'searchPathProvince'].forEach(id => { $(id).disabled = !path; $(id).required = path; });
   ['searchStreetMunicipality', 'searchStreetName', 'searchStreetNumber'].forEach(id => {
     $(id).disabled = !street;
     $(id).required = street;
@@ -8962,7 +9199,7 @@ function updateManualSearchFields() {
   $('manualSearchFormatNote').textContent = road
     ? 'Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros.'
     : path
-      ? 'Introduce el nombre del camino y el PK en formato km+metros. La búsqueda reconstruye cada recorrido completo, aunque atraviese varios municipios. Solo tendrás que elegir cuando existan varios caminos distintos con el mismo nombre; cada opción indicará la provincia y todos los municipios que atraviesa. El PK geométrico se mide desde el primer extremo publicado.'
+      ? 'Introduce el nombre del camino, selecciona la provincia y el PK. La aplicación limita los resultados a esa provincia, une los tramos conectados en una sola geometría y mide desde el primer extremo publicado del recorrido reconstruido.'
       : 'Indica la localidad o municipio, el nombre de la calle y el número exacto del portal. No se aceptará un número aproximado ni otra localidad.';
   $('manualSearchResultCard').hidden = true;
   $('manualSearchAlternatives').hidden = true;
@@ -8971,7 +9208,7 @@ function updateManualSearchFields() {
   setManualSearchStatus(road
     ? 'Introduce el nombre de la carretera y su punto kilométrico.'
     : path
-      ? 'Introduce el nombre del camino y su punto kilométrico. Si existe un único recorrido, se mostrará directamente. Si hay varios caminos distintos con el mismo nombre, podrás elegir el recorrido viendo su provincia y todos los términos municipales que atraviesa.'
+      ? 'Selecciona la provincia para limitar la búsqueda. La aplicación unirá las secciones conectadas en un único recorrido y mostrará los municipios de inicio y final y los que atraviesa.'
       : 'Introduce la localidad, el nombre de la calle y el número del portal.');
 }
 
@@ -9014,10 +9251,14 @@ function selectManualSearchResult(result) {
   $('manualSearchResultMunicipality').textContent = result.municipality || '—';
   $('manualSearchResultLengthRow').hidden = !isPath || !Number.isFinite(result.pathLength);
   $('manualSearchResultLength').textContent = Number.isFinite(result.pathLength) ? `${(result.pathLength / 1000).toFixed(3)} km` : '—';
+  $('manualSearchResultStartRow').hidden = !isPath;
+  $('manualSearchResultEndRow').hidden = !isPath;
+  $('manualSearchResultStart').textContent = isPath ? (result.pathStartDescription || 'No disponible') : '—';
+  $('manualSearchResultEnd').textContent = isPath ? (result.pathEndDescription || 'No disponible') : '—';
   $('manualSearchResultNote').textContent = result.note || (isStreet
     ? 'La ubicación corresponde al portal del número indicado. Comprueba la localidad, el nombre de la calle y el número antes de utilizar las coordenadas.'
     : isPath
-      ? 'El Catálogo Viario no publica un origen kilométrico oficial para este camino. La distancia indicada se calcula geométricamente desde el primer extremo de la geometría publicada y sigue el orden de sus coordenadas.'
+      ? 'El Catálogo Viario no publica un origen kilométrico oficial para este camino. La distancia se calcula desde el primer extremo de la geometría publicada o reconstruida. Cuando la fuente no publica sentido/origen oficial, la ficha indica la orientación geométrica utilizada y no presenta el dato como PK oficial.'
       : 'La posición se ha obtenido de un hito oficial o se ha calculado sobre el eje viario utilizando referencias del mismo vial.');
   const viewerUrl = buildManualSearchViewerUrl(result);
   $('manualGvaViewerOpen').href = viewerUrl;
@@ -9065,7 +9306,7 @@ function showManualSearchAlternatives(candidates) {
     }
     const coords = document.createElement('span');
     coords.textContent = candidate.type === 'path'
-      ? `${formatPk(candidate.pk)} desde el primer extremo de la geometría publicada · ${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${(Number(candidate.pathLength || 0) / 1000).toFixed(3)} km de recorrido`
+      ? `${formatPk(candidate.pk)} desde ${candidate.pathStartDescription || 'el extremo inicial reconstruido'} hasta ${candidate.pathEndDescription || 'el extremo final'} · ${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${(Number(candidate.pathLength || 0) / 1000).toFixed(3)} km de geometría unida` 
       : `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.source || candidate.method || ''}`;
     button.append(title, coords);
     button.addEventListener('click', () => selectManualSearchResult(candidate));
@@ -9087,17 +9328,19 @@ async function runManualSearch(event) {
     : path ? $('searchPathName').value.trim() : $('searchStreetName').value.trim();
   const requestedValue = road ? $('searchRoadPk').value.trim()
     : path ? $('searchPathPk').value.trim() : $('searchStreetNumber').value.trim();
+  const pathProvince = path ? $('searchPathProvince').value.trim() : ''; 
 
-  if ((!street && (!name || !requestedValue)) || (street && (!municipality || !name || !requestedValue))) {
+  if ((!street && (!name || !requestedValue || (path && !pathProvince))) || (street && (!municipality || !name || !requestedValue))) {
     setManualSearchStatus(street
       ? 'Completa la localidad, el nombre de la calle y el número del portal.'
-      : `Completa el nombre de ${path ? 'camino' : 'carretera'} y el punto kilométrico.`, 'error');
+      : path && !pathProvince ? 'Selecciona la provincia en la que quieres buscar el camino.' : `Completa el nombre de ${path ? 'camino' : 'carretera'} y el punto kilométrico.`, 'error');
     return;
   }
 
   const requestId = ++state.searchRequestId;
   state.searchBusy = true;
   $('manualSearchButton').disabled = true;
+  $('searchPathProvince').disabled = true;
   document.querySelectorAll('input[name="manualSearchType"]').forEach(input => { input.disabled = true; });
   $('manualSearchButtonText').textContent = 'Buscando…';
   $('manualSearchResultCard').hidden = true;
@@ -9105,13 +9348,13 @@ async function runManualSearch(event) {
   setManualSearchStatus(road
     ? 'Buscando el punto kilométrico en el catálogo oficial y las fuentes viarias alternativas…'
     : path
-      ? 'Buscando el nombre del camino, reconstruyendo los recorridos completos y comprobando los municipios que atraviesa cada uno…'
+      ? `Buscando «${name}» en ${pathProvince}, reconstruyendo la geometría completa y comprobando todos los municipios del recorrido…`
       : `Buscando el portal ${requestedValue} de «${name}» en «${municipality}» mediante CartoCiudad y fuentes complementarias…`, 'waiting');
   try {
     const candidates = road
       ? await searchRoadPk(name, requestedValue)
       : path
-        ? await searchPathPk(name, requestedValue, '')
+        ? await searchPathPk(name, requestedValue, pathProvince)
         : await searchStreetAddress(municipality, name, requestedValue);
     if (requestId !== state.searchRequestId) return;
     state.searchCandidates = candidates;
@@ -9119,16 +9362,16 @@ async function runManualSearch(event) {
     if (candidates.length === 1) {
       selectManualSearchResult(candidates[0]);
       setManualSearchStatus(pathResults
-        ? 'Camino localizado. El PK geométrico se ha medido desde el primer extremo de la geometría publicada.'
+        ? 'Camino localizado. El PK se ha medido desde el primer extremo de la geometría publicada o reconstruida.'
         : road
           ? 'Punto kilométrico localizado. El visor GVA muestra su posición.'
           : path
-            ? 'Camino localizado. El PK geométrico se ha medido desde el primer extremo de la geometría publicada.'
+            ? 'Camino localizado. El PK se ha medido desde el primer extremo de la geometría publicada o reconstruida.'
             : `Dirección localizada: ${name} ${requestedValue}, ${municipality}. El visor GVA muestra el portal.`, 'good');
     } else {
       showManualSearchAlternatives(candidates);
       setManualSearchStatus(path || pathResults
-        ? `Se han encontrado ${candidates.length} caminos distintos con ese nombre. Cada alternativa indica la provincia y todos los términos municipales que atraviesa; selecciona el recorrido correcto.`
+        ? `Se han encontrado ${candidates.length} recorridos distintos de «${name}» en ${pathProvince}. Cada opción representa una geometría completa y muestra sus municipios y extremos.`
         : street
           ? `Se han encontrado ${candidates.length} portales que coinciden con la dirección indicada. Selecciona el correcto.`
           : `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona el punto kilométrico correcto.`, 'waiting');
@@ -9140,6 +9383,7 @@ async function runManualSearch(event) {
     if (requestId === state.searchRequestId) {
       state.searchBusy = false;
       $('manualSearchButton').disabled = false;
+      $('searchPathProvince').disabled = selectedManualSearchType() !== 'path';
       document.querySelectorAll('input[name="manualSearchType"]').forEach(input => { input.disabled = false; });
       $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Buscar camino' : 'Buscar dirección';
     }

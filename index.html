@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=66">
+  <link rel="manifest" href="./manifest.json?v=67">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=66">
+  <link rel="stylesheet" href="./styles.css?v=67">
 </head>
 <body>
   <div class="app-shell">
@@ -97,7 +97,8 @@
             <label class="search-field" for="searchRoadPk"><span>Punto kilométrico</span><input id="searchRoadPk" name="roadPk" type="text" inputmode="decimal" autocomplete="off" placeholder="Ej. 12+350" required></label>
           </div>
           <div class="manual-search-fields path-search-fields" id="pathSearchFields" hidden>
-            <label class="search-field" for="searchPathName"><span>Nombre del camino</span><input id="searchPathName" name="pathName" type="text" autocomplete="off" placeholder="Ej. Camino del Raso" disabled></label>
+            <label class="search-field path-name-field" for="searchPathName"><span>Nombre del camino</span><input id="searchPathName" name="pathName" type="text" autocomplete="off" placeholder="Ej. Camino del Raso" disabled></label>
+            <label class="search-field" for="searchPathProvince"><span>Provincia</span><select id="searchPathProvince" name="pathProvince" disabled required><option value="">Selecciona provincia</option><option value="Alicante">Alicante / Alacant</option><option value="Castellón">Castellón / Castelló</option><option value="Valencia">Valencia / València</option></select></label>
             <label class="search-field" for="searchPathPk"><span>Punto kilométrico</span><input id="searchPathPk" name="pathPk" type="text" inputmode="decimal" autocomplete="off" placeholder="Ej. 0+500" disabled></label>
           </div>
           <div class="manual-search-fields street-search-fields" id="streetSearchFields" hidden>
@@ -210,7 +211,9 @@
           <div><span>Longitud</span><strong id="manualSearchResultLon">—</strong></div>
           <div><span>Fuente cartográfica</span><strong id="manualSearchResultSource">—</strong></div>
           <div id="manualSearchResultLengthRow" hidden><span>Longitud del trazado recuperado</span><strong id="manualSearchResultLength">—</strong></div>
-          <div id="manualSearchResultMunicipalityRow" hidden><span>Término municipal</span><strong id="manualSearchResultMunicipality">—</strong></div>
+          <div id="manualSearchResultMunicipalityRow" hidden><span>Términos municipales del recorrido completo</span><strong id="manualSearchResultMunicipality">—</strong></div>
+          <div id="manualSearchResultStartRow" hidden><span>Inicio geométrico del camino</span><strong id="manualSearchResultStart">—</strong></div>
+          <div id="manualSearchResultEndRow" hidden><span>Final geométrico del camino</span><strong id="manualSearchResultEnd">—</strong></div>
         </div>
         <p class="result-note good" id="manualSearchResultNote"></p>
         <section class="gva-embedded-panel manual-map-panel" aria-label="Punto buscado en el visor cartográfico GVA">
@@ -235,6 +238,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=66" defer></script>
+  <script src="./app.js?v=67" defer></script>
 </body>
 </html>

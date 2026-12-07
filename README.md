@@ -1,29 +1,27 @@
-# Localizador CV · V66
+# Localizador CV · V67
 
-V66 parte de V65 y ajusta la selección de caminos y el origen del PK geométrico. La búsqueda trata cada recorrido lineal conectado completo como una sola alternativa, aunque cruce varios términos municipales. No hay selección intermedia por provincia ni por municipio: si solo existe un recorrido válido, se muestra directamente; si hay varios caminos homónimos, se presentan todos juntos para elegir, indicando para cada uno la provincia o provincias y todos los municipios atravesados.
+V67 parte de V66 y vuelve a incorporar la provincia como filtro explícito en el formulario de búsqueda manual de caminos. La selección provincial limita el ámbito de resultados. La geometría se reconstruye antes de calcular el PK y el resultado es una línea completa por recorrido conectado, no una lista de secciones.
 
-## Cambios de V66 · Selección solo de caminos homónimos y PK desde el primer extremo
+## Cambios de V67 · Selector provincial, geometría completa y origen de medición
 
-- La búsqueda agrupa y reconstruye la geometría completa de cada recorrido conectado. Cruzar un límite municipal no crea un camino nuevo ni una opción adicional.
-- Si queda un único recorrido distinto, la aplicación lo selecciona automáticamente y muestra el resultado; no solicita elegir provincia ni término municipal.
-- Si hay dos o más recorridos geométricos distintos con el mismo nombre, aparece una lista única de alternativas. Cada alternativa indica la provincia o provincias verificadas y la lista de todos los términos municipales intersectados por la geometría completa. No aparece un selector de provincia previo.
-- Los municipios se utilizan únicamente para describir el recorrido completo, nunca para dividirlo o filtrarlo. Los recorridos desconectados con el mismo topónimo permanecen como opciones diferentes.
-- Se eliminan las opciones de medir desde el extremo contrario y desde referencias documentales intermedias. El punto solicitado se calcula exclusivamente sobre el recorrido completo, desde el primer extremo (primera coordenada) de la geometría publicada/reconstruida, respetando el orden de sus coordenadas.
-- Los candidatos duplicados de varias fuentes se deduplican por la geometría del recorrido, incluso cuando una fuente lo digitaliza en sentido inverso; el PK de la alternativa conservada sigue el primer extremo de la geometría que la fuente ha publicado.
-- Se actualiza la caché del service worker a `localizador-cv-shell-v66`, los recursos a `?v=66` y `start_url` a `?v=66`.
+- El formulario de búsqueda de caminos incorpora un desplegable obligatorio para seleccionar Alicante, Castellón o Valencia. La provincia se valida contra los polígonos administrativos intersectados por el recorrido completo, no contra el municipio del punto PK.
+- Antes de calcular el PK, la búsqueda recupera geometrías de ICV, IGN-CNIG, Nomenclàtor, OSM y CartoCiudad. Une los fragmentos que conectan por sus extremos (y repara pequeñas diferencias de digitalización de hasta 6 m), elimina duplicados y conserva como alternativas separadas los recorridos realmente desconectados.
+- Un camino que atraviesa varios términos municipales se devuelve como una sola geometría continua. Los municipios se consultan intersectando la línea completa y se muestran como descripción del recorrido; no se crean opciones por cada municipio.
+- Si dentro de la provincia seleccionada existen varios recorridos distintos con el mismo nombre, se muestra una alternativa por cada geometría completa, indicando provincia, municipios atravesados, extremos y longitud total.
+- El PK se calcula sobre la línea ya unida, acumulando metros desde el primer extremo determinado por el orden direccional de la geometría publicada por la fuente cartográfica prioritaria disponible (ICV, IGN, OSM o CartoCiudad), con uniones de hasta 6 m. Si las fuentes no permiten determinar un sentido predominante, se utiliza una orientación geométrica estable y se informa de que no existe un origen oficial publicado. Nunca se etiqueta como PK oficial.
+- `pathGeometry` se conserva en GeoJSON WGS84; `pathLine` permanece en UTM 30N para interpolación y medidas métricas.
+- El fallback desde la búsqueda de carreteras a un nombre explícito de camino utiliza también el resolvedor completo, para que no devuelva por error el PK 0 de captura de geometría.
+- Se incrementa la caché del service worker a `localizador-cv-shell-v67`, los recursos a `?v=67` y `start_url` a `?v=67`. El script principal se carga como `app.js?v=67`.
 
-### Pruebas V66
-- Un único recorrido que atraviesa dos municipios produce una sola opción y no ofrece selector municipal ni provincial.
-- Dos caminos homónimos desconectados permanecen como dos alternativas con provincia y municipios del recorrido.
-- Una misma línea publicada en sentidos opuestos se reconoce como un único recorrido.
-- El PK se calcula únicamente desde el primer extremo y no se genera punto alternativo desde el extremo contrario ni desde una referencia intermedia.
+### Pruebas V67
+- El selector de provincia existe y es obligatorio únicamente cuando se selecciona el tipo «Caminos».
+- La geometría se recupera primero sin recortar por el punto PK y el filtro provincial se aplica tras reconstruir el recorrido completo.
+- Fragmentos consecutivos, invertidos y con pequeñas separaciones se unen; líneas desconectadas homónimas permanecen separadas.
+- Se prueba la medición del PK desde el primer extremo y la conservación del extremo inicial/final.
+- Se comprueba que la salida GeoJSON contiene coordenadas WGS84 y que el cálculo usa UTM 30N.
 - `node --check app.js`, `node --check test.js` y `node test.js`.
 
-**Limitación de verificación:** los tests locales utilizan geometrías y respuestas de servicios simuladas. La lista real de provincias y municipios depende de que ICV o IGN devuelvan los polígonos que intersectan la geometría completa de cada camino. La orientación del PK sigue fielmente el orden de coordenadas que publique la fuente cartográfica.
-
-## Instalación
-
-Sustituye los archivos de la raíz del repositorio GitHub Pages por los incluidos en este ZIP. Mantén `app.js` en la raíz y sustituye especialmente `index.html`, `styles.css`, los manifiestos y `sw.js`. Cierra y vuelve a abrir la PWA; si conserva la interfaz anterior, borra los datos del sitio en Chrome Android.
+**Limitación de verificación:** las pruebas automatizadas utilizan geometrías y respuestas simuladas. La integridad del recorrido, sus extremos y su orientación final dependen de la geometría y el orden de coordenadas publicados por ICV/IGN/OSM/CartoCiudad. Si ninguna fuente identifica un sentido oficial, la app informa que el origen es geométrico y orientativo.
 
 ---
 
