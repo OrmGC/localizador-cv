@@ -1,13 +1,14 @@
-const CACHE_NAME = 'localizador-cv-shell-v71';
+const CACHE_NAME = 'localizador-cv-shell-v72';
 const CORE_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=71',
-  './app.js?v=71',
-  './manifest.json?v=71',
-  './manifest.webmanifest?v=71',
+  './styles.css?v=72',
+  './app.js?v=72',
+  './manifest.json?v=72',
+  './manifest.webmanifest?v=72',
   './favicon.ico',
-  './favicon-v10.ico'
+  './favicon-v10.ico',
+  './caminos-alicante.json?v=72'
 ];
 const ICON_ASSETS = [
   './localizador-cv-icon-32-v10.png',

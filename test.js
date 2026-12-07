@@ -1352,8 +1352,8 @@ if (!v58Html.includes('value="path"') || !v58Html.includes('id="searchPathName"'
   throw new Error('V69 manual path form must request the path name without a PK field');
 }
 if (!v58App.includes("async function searchPathPk(name, pkText, provinceFilter = '')")) throw new Error('V60 must retain the corrected manual path search engine');
-if (!v58App.includes("await searchPathLocation(name, pathProvince)")) throw new Error('V69 must locate a path by name and province without requesting a PK');
-if (!v58Html.includes('id="searchPathProvince"') || !v58Html.includes('Selecciona provincia')) throw new Error('V67 must provide a province dropdown to narrow the manual path search');
+if (!v58App.includes("await searchPathLocation(name)")) throw new Error('V72 must locate a path by name within the fixed Alicante province');
+if (v58Html.includes('id="searchPathProvince"') || v58App.includes('pathProvince = path ?')) throw new Error('V72 must remove the province selector because the app is Alicante-only');
 if (!v58App.includes('function pathChainagePointFromPublishedStart') || !v58App.includes('candidate.routeMunicipalityNames')) throw new Error('V66 must measure paths from the published start and label homonymous routes with full municipality coverage');
 if (!v58App.includes("const isPath = result.type === 'path'")) throw new Error('V60 manual result card must distinguish a path from a road and a street');
 if (!v58Html.includes('manualSearchResultValueLabel')) throw new Error('V58 result card must change from PK label to requested portal number for street results');
@@ -1381,7 +1381,7 @@ if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Guardamar del Segura'
 if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Rojales','Calle Mayor','14')) throw new Error('V58 must reject a different portal number');
 const v58StreetEntity = {type:'callejero',id:'street-1',muni:'Rojales',address:'CALLE MAYOR',lat:38.08,lng:-0.72};
 if (!v58Street.manualCartoStreetCandidateMatches(v58StreetEntity,'Rojales','Calle Mayor','12')) throw new Error('V58 may resolve a street entity only through its explicit portal-number find operation');
-console.log(JSON.stringify({v69ManualPathRestored:true,v69ManualPathFields:['path name','province'],v69PathLocationOnly:true,v60PathEngineRetained:true,v64ProvinceAfterSearch:true,v58StreetFields:['locality','street','number'],v58ExactAddressMatching:true,v58MunicipalityVerified:true,v58PortalNumberVerified:true,v58CartoCiudadPrimary:true,v58NominatimFallback:true}));
+console.log(JSON.stringify({v72ManualPathFields:['path name only; fixed Alicante scope'],v72PathLocationOnly:true,v60PathEngineRetained:true,v58StreetFields:['locality','street','number'],v58ExactAddressMatching:true,v58MunicipalityVerified:true,v58PortalNumberVerified:true,v58CartoCiudadPrimary:true,v58NominatimFallback:true}));
 
 // V59/V60: GPS lookup must obtain ground elevation from the official IGN point process,
 // show road/path/street details, and omit cadastral-reference panels from street reports.
@@ -1391,8 +1391,8 @@ if (!v59Html.includes('value="road"') || !v59Html.includes('value="path"') || !v
 if (!v59Html.includes('Nombre del camino') || !v59Html.includes('id="searchPathName"') || v59Html.includes('id="searchPathPk"')) throw new Error('V69 path form must request the path name and remove its PK field');
 if (!v59App.includes("const path = type === 'path'")) throw new Error('V60 manual path handler must distinguish path mode');
 if (!v59App.includes("$('pathSearchFields').hidden = !path")) throw new Error('V60 must toggle the path fields');
-if (!v59App.includes("['searchPathName', 'searchPathProvince']")) throw new Error('V69 must validate only path name and province inputs');
-if (!v59App.includes("await searchPathLocation(name, pathProvince)")) throw new Error('V69 must run path-name/province location search without a PK');
+if (!v59App.includes("(path && !name)")) throw new Error('V72 must validate the path name only, without requiring a province selector');
+if (!v59App.includes("await searchPathLocation(name)")) throw new Error('V72 must run Alicante-only name search without a PK or province parameter');
 if (!v59App.includes('requestElevation(position);')) throw new Error('V59 runLookup must invoke the terrain elevation query for GPS fixes');
 if (!v59App.includes("https://api-processes.idee.es/processes/getElevation/execution?f=json")) throw new Error('V59 must use the official IGN getElevation process');
 if (!v59App.includes("Modelo digital del terreno MDT05") || !v59App.includes('malla de 5 m')) throw new Error('V59 must identify MDT05 and its 5m cell size');
@@ -1835,8 +1835,8 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   const start = source.indexOf('function showManualSearchAlternatives(candidates) {');
   const end = source.indexOf('\n\nasync function runManualSearch', start);
   const ui = source.slice(start, end);
-  if (!fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8').includes('id="searchPathProvince"')) throw new Error('V67 must render the province dropdown in the path-search form');
-  if (!ui.includes('candidate.routeMunicipalityNames') || !ui.includes('Provincia:') || !ui.includes('Municipios:')) throw new Error('V66 path alternatives must show province and all municipalities crossed');
+  if (fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8').includes('id="searchPathProvince"')) throw new Error('V72 Alicante-only form must not render a province dropdown');
+  if (!ui.includes('candidate.routeMunicipalityNames') || !ui.includes('· Alicante · Municipios:')) throw new Error('V72 path alternatives must show the fixed province scope and all municipalities crossed');
   if (ui.includes('municipalityGroups') || ui.includes('selectedMunicipalityKey')) throw new Error('V66 must not partition a continuous path by municipality');
   const cartoStart = source.indexOf('async function searchPathPkCartoCiudad(');
   const cartoEnd = source.indexOf('\n// IGN-CNIG national reference transport network', cartoStart);
@@ -2027,11 +2027,11 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   const uiStart = source.indexOf('function showManualSearchAlternatives(candidates) {');
   const uiEnd = source.indexOf('\n\nasync function runManualSearch', uiStart);
   const ui = source.slice(uiStart, uiEnd);
-  if (uiStart < 0 || !ui.includes('candidate.routeMunicipalityNames') || !ui.includes('Provincia:') || !ui.includes('Municipios:')) {
-    throw new Error('V66 each route choice must show province and all municipalities crossed');
+  if (uiStart < 0 || !ui.includes('candidate.routeMunicipalityNames') || !ui.includes('· Alicante · Municipios:')) {
+    throw new Error('V66 each route choice must show fixed Alicante scope and all municipalities crossed');
   }
-  if (!source.includes('id="searchPathProvince"') && !fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8').includes('id="searchPathProvince"')) {
-    throw new Error('V67 must include the province selector in the manual path form');
+  if (source.includes('searchPathProvince') || fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8').includes('id="searchPathProvince"')) {
+    throw new Error('V72 Alicante-only manual path form must not include a province selector');
   }
   if (!ui.includes('pathStartDescription') || !ui.includes('pathEndDescription')) throw new Error('V67 choices must show the start and end of the unified path geometry');
   if (!source.includes('pathOriginMethod') || !source.includes('orientPathLineFromPublishedParts')) throw new Error('V67 must determine and record the orientation used for the PK origin');
@@ -2045,7 +2045,7 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   vm.runInNewContext(source.slice(provinceStart, provinceEnd) + '\nresult=getPathCandidateProvince;', provinceContext);
   const provinces = provinceContext.result({routeProvinces: ['Alicante', 'Valencia']});
   if (provinces !== 'Alicante, Valencia') throw new Error('V66 should report every province crossed by a route');
-  console.log(JSON.stringify({v66PublishedStartOnlyPk:pointFromStart.xy,v66DuplicateSourceRouteDeduplicated:true,v66DistinctHomonymsRemainSelectable:distinct.length,v67ProvinceSelectorRequired:true,v66RouteProvinces:provinces}));
+  console.log(JSON.stringify({v66PublishedStartOnlyPk:pointFromStart.xy,v66DuplicateSourceRouteDeduplicated:true,v66DistinctHomonymsRemainSelectable:distinct.length,v72AlicanteScopeSelectorRemoved:true,v66RouteProvinces:provinces}));
 }
 
 // V67: province-scoped search, one complete joined geometry per connected
@@ -2054,14 +2054,14 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const sw = fs.readFileSync(path.join(__dirname, 'sw.js'), 'utf8');
-  if (!html.includes('<select id="searchPathProvince"') || !html.includes('Selecciona provincia')) {
-    throw new Error('V67 manual path search must contain a province dropdown');
+  if (html.includes('id="searchPathProvince"') || !html.includes('Alicante / Alacant')) {
+    throw new Error('V72 manual path search must be fixed to Alicante and omit the province dropdown');
   }
   if (html.includes('id="searchPathPk"') || !html.includes('id="searchPathName"')) throw new Error('V69 manual path search must remove the PK input and retain the path name');
-  if (!source.includes("? await searchPathLocation(name, pathProvince)")) throw new Error('V69 runManualSearch must route paths through the location-only search');
+  if (!source.includes("? await searchPathLocation(name)")) throw new Error('V72 runManualSearch must route paths through the Alicante-only location search');
   if (!source.includes("'Punto medio del camino'") || !source.includes('UBICACIÓN REPRESENTATIVA DEL RECORRIDO')) throw new Error('V69 manual path result must describe a representative path location rather than a PK');
-  if (!source.includes("['searchPathName', 'searchPathProvince']") || !source.includes("const pathProvince = path ? $('searchPathProvince').value.trim() : ''")) {
-    throw new Error('V67 must validate and pass the selected province with the manual path query');
+  if (source.includes('searchPathProvince') || source.includes('pathProvince = path ?')) {
+    throw new Error('V72 must not read or pass a province from the manual path form');
   }
   const internalStart = source.indexOf('async function searchPathPkInternal(name, pkText, provinceFilter = \'\') {');
   const internalEnd = source.indexOf('\nfunction pathMunicipalityRecordsFromFeatures', internalStart);
@@ -2069,11 +2069,11 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!internal.includes('const geometryKm = 0') || !internal.includes('searchPathPkIgnTransport(name, geometryKm') || !internal.includes('searchPathPkOsm(name, geometryKm')) {
     throw new Error('V67 must collect full path geometries before applying the requested chainage');
   }
-  const searchStart = source.indexOf('async function searchPathLocation(name, provinceFilter = \'\') {');
+  const searchStart = source.indexOf('async function searchPathLocation(name) {');
   const searchEnd = source.indexOf('\nasync function searchPathPk(name, pkText, provinceFilter = \'\') {', searchStart);
   const search = source.slice(searchStart, searchEnd);
-  if (!search.includes('reconstructCompletePathCandidates(geometryCandidates, name, null, { locationOnly: true })') || !search.includes('enrichPathCandidatesWithMunicipalities(completeRoutes)') || !search.includes('candidate.routeProvinces') || search.includes('parseSearchPkKm')) {
-    throw new Error('V69 must reconstruct the whole path, locate its midpoint and filter by province without parsing a PK');
+  if (!search.includes('loadAlicantePathNetwork()') || !search.includes('matchAlicantePathNames(data.routes, name)') || !search.includes('searchAlicanteOfficialPathRoutes') || !search.includes("matches.mode === 'phonetic'") || search.includes('parseSearchPkKm')) {
+    throw new Error('V72 must search the Alicante route index, reconstruct complete routes and fall back to phonetic suggestions without PK or province filtering');
   }
   if (!source.includes('fetchWfsByVialId(layer.name, group.vialId') || !source.includes('PATH_GEOMETRY_JOIN_TOLERANCE_METERS = 6')) {
     throw new Error('V67 must recover all ICV vial sections and join only small endpoint gaps');
@@ -2084,8 +2084,8 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!source.includes("pathGeometry: multiLine") || !source.includes("type: 'MultiLineString', coordinates")) {
     throw new Error('V67 must preserve the complete route as WGS84 GeoJSON while retaining UTM for metric calculations');
   }
-  if (!html.includes('./app.js?v=71') || !sw.includes('localizador-cv-shell-v71') || !sw.includes('./app.js?v=71')) {
-    throw new Error('V71 must load the matching JavaScript and service-worker cache version');
+  if (!html.includes('./app.js?v=72') || !sw.includes('localizador-cv-shell-v72') || !sw.includes('./app.js?v=72') || !sw.includes('./caminos-alicante.json?v=72')) {
+    throw new Error('V72 must load the matching JavaScript and bundled Alicante path index');
   }
 
   const featureStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
@@ -2194,8 +2194,8 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
     v70ExtendedMunicipalGapJoined:extendedMunicipalGap.length,
     v70ExtendedMunicipalGapMeters:extendedMunicipalGap[0].pathInferredGapMeters,
     v70LargeUnverifiedGapRemainsSeparate:farGap.length,
-    v67ProvinceDropdown:true,
-    v67ProvinceFilteringAfterFullRouteReconstruction:true,
+    v72ProvinceSelectorRemoved:true,
+    v67LegacyProvinceFilterAfterRouteReconstruction:true,
     v67JoinedSectionCount:2,
     v67ConnectedRouteCount:routes.length,
     v67PrimaryRouteLengthMeters:mainRoute.pathLength,
@@ -2229,8 +2229,8 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!source.includes('const identityParent = new Map()') || !source.includes('const unionIdentity = (first, second)')) {
     throw new Error('V70 must unify route identities linked by overlapping cross-source geometries');
   }
-  if (html.includes('./app.js?v=70') || !html.includes('./app.js?v=71') || !sw.includes('localizador-cv-shell-v71') || !sw.includes('./app.js?v=71')) {
-    throw new Error('V71 must update the PWA shell, app resource and service-worker cache version');
+  if (html.includes('./app.js?v=71') || !html.includes('./app.js?v=72') || !sw.includes('localizador-cv-shell-v72') || !sw.includes('./app.js?v=72')) {
+    throw new Error('V72 must update the PWA shell, app resource and service-worker cache version');
   }
 
   const featureStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
@@ -2310,7 +2310,7 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!html.includes('id="pathRouteMap"') || !html.includes('id="usePathStart"') || !html.includes('id="usePathEnd"') || !html.includes('id="openPathAccessGoogleMaps"') || !html.includes('id="pathRouteMapError"')) {
     throw new Error('V71 map panel must provide the route map, start/end choices and Google Maps access action');
   }
-  if (!html.includes('leaflet@1.9.4/dist/leaflet.js') || html.indexOf('leaflet@1.9.4/dist/leaflet.js') > html.indexOf('./app.js?v=71')) {
+  if (!html.includes('leaflet@1.9.4/dist/leaflet.js') || html.indexOf('leaflet@1.9.4/dist/leaflet.js') > html.indexOf('./app.js?v=72')) {
     throw new Error('V71 must load Leaflet before the main application');
   }
   if (!source.includes('Capa de caminos · recorrido completo') || !source.includes('setPathMapAccessPoint') || !source.includes('nearestPointOnPathMap') || !source.includes('loadPathMapLeafletFallback') || !source.includes('cdn.jsdelivr.net/npm/leaflet') || !source.includes('L.control.layers') || !source.includes("pathMapIcon('start', 'I')") || !source.includes("pathMapIcon('end', 'F')")) {
@@ -2319,8 +2319,133 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!css.includes('.path-route-map') || !css.includes('.path-map-pin-start') || !css.includes('.path-map-pin-end') || !css.includes('.path-map-pin-access')) {
     throw new Error('V71 map and endpoint marker styling is missing');
   }
-  if (!sw.includes('localizador-cv-shell-v71') || !sw.includes('./app.js?v=71') || !html.includes('./styles.css?v=71')) {
-    throw new Error('V71 service worker and cache references are not versioned');
+  if (!sw.includes('localizador-cv-shell-v72') || !sw.includes('./app.js?v=72') || !html.includes('./styles.css?v=72') || !sw.includes('./caminos-alicante.json?v=72')) {
+    throw new Error('V72 service worker, cache and Alicante path index references are not versioned');
   }
-  console.log(JSON.stringify({ v71LeafletMap:true, v71CompleteRouteSegmentsDrawn:mapLines.length, v71StartEndMarkers:true, v71SelectableAccessPoint:true, v71PwaCache:true }));
+  console.log(JSON.stringify({ v71LeafletMap:true, v71CompleteRouteSegmentsDrawn:mapLines.length, v71StartEndMarkers:true, v71SelectableAccessPoint:true, v72PwaCache:true }));
 }
+
+// V72: Alicante-only path search backed by the supplied IGR-RT inventory,
+// exact canonical matches first, then phonetic suggestions requiring user choice.
+(async () => {
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const sw = fs.readFileSync(path.join(__dirname, 'sw.js'), 'utf8');
+  const data = JSON.parse(fs.readFileSync(path.join(__dirname, 'caminos-alicante.json'), 'utf8'));
+  if (data.sourceCrs !== 'EPSG:4258' || data.routeIdentityField !== 'id_vial' || data.routeCount !== 1041 || data.segmentCount !== 8691 || data.routes.length !== 1041) {
+    throw new Error('V72 local inventory must retain the inspected IGR-RT Alicante route identities and geometry totals');
+  }
+  if (html.includes('searchPathProvince') || html.includes('searchPathPk') || !html.includes('Alicante / Alacant')) {
+    throw new Error('V72 path form must be Alicante-only and request neither province nor PK');
+  }
+  const runStart = source.indexOf('async function runManualSearch(event) {');
+  const runEnd = source.indexOf('\nfunction buildGoogleMapsLocationUrl', runStart);
+  const runBody = source.slice(runStart, runEnd);
+  if (!runBody.includes('await searchPathLocation(name)') || runBody.includes('pathProvince')) {
+    throw new Error('V72 manual path search must use name-only lookup in Alicante');
+  }
+  const normLayerStart = source.indexOf('function normalizeLayerText(value) {');
+  const normLayerEnd = source.indexOf('\nfunction getXmlChildText', normLayerStart);
+  const normSearchStart = source.indexOf('function normalizeSearchName(value) {');
+  const normSearchEnd = source.indexOf('\nfunction uniqueByCoordinates', normSearchStart);
+  const ntvStart = source.indexOf('function normalizeNtvSearchName(value) {');
+  const ntvEnd = source.indexOf('\nfunction ntvTokenEquivalent', ntvStart);
+  const pathNameStart = source.indexOf('function alicantePathNameKey(value) {');
+  const pathNameEnd = source.indexOf('\nfunction buildAlicantePathSegmentCandidates', pathNameStart);
+  if ([normLayerStart,normSearchStart,ntvStart,pathNameStart].some(index => index < 0)) throw new Error('V72 path-name matching helpers are missing');
+  const matchContext = { String, Math, Array, Set, Map };
+  vm.runInNewContext([
+    source.slice(normLayerStart,normLayerEnd),
+    source.slice(normSearchStart,normSearchEnd),
+    source.slice(ntvStart,ntvEnd),
+    source.slice(pathNameStart,pathNameEnd),
+    'result={matchAlicantePathNames,alicantePathNameKey,alicantePathPhoneticSimilarity};'
+  ].join('\n'), matchContext);
+  const matcher = matchContext.result;
+
+  const exact = matcher.matchAlicantePathNames(data.routes, 'Camino de la Casa de Maximo');
+  if (exact.mode !== 'exact' || !exact.exact.some(route => route.name === 'Camino de la Casa de Máximo')) {
+    throw new Error('V72 must ignore accents and preserve exact canonical Alicante path name matching');
+  }
+  const exactFoies = matcher.matchAlicantePathNames(data.routes, 'Camí de les Foies');
+  if (exactFoies.mode !== 'exact' || exactFoies.exact.length !== 4) {
+    throw new Error('V72 must return all four distinct id_vial records when an exact name has multiple homonymous paths');
+  }
+  const valencianVariant = matcher.matchAlicantePathNames(data.routes, 'Cami de les Foyes');
+  const foies = valencianVariant.suggestions.find(item => item.name === 'Camí de les Foies');
+  if (valencianVariant.mode !== 'phonetic' || !foies || foies.routes.length !== 4 || foies.score < 0.95) {
+    throw new Error('V72 should present valencian/castilian phonetic alternatives and retain all four same-name id_vial choices');
+  }
+  const raso = matcher.matchAlicantePathNames(data.routes, 'Camino del Raso');
+  if (raso.mode !== 'phonetic' || !raso.suggestions.length || raso.suggestions.some(item => !item.name || !item.routes.length)) {
+    throw new Error('V72 must return selectable phonetic candidates when no exact Camino del Raso name exists in the uploaded inventory');
+  }
+
+  const candidatesStart = source.indexOf('function buildAlicantePathSegmentCandidates(');
+  const wrapperStart = source.indexOf('async function searchAlicanteOfficialPathRoutes', candidatesStart);
+  const wrapperEnd = source.indexOf('\nasync function searchPathLocation', wrapperStart);
+  const cleanStart = source.indexOf('function cleanPathGeometryPart(', 0);
+  const cleanEnd = source.indexOf('function canonicalPathProvinceName(value) {', cleanStart);
+  const utmStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
+  const utmEnd = source.indexOf('\nfunction getProperty(props, aliases)', utmStart);
+  const mergeStart = source.indexOf('function mergeConnectedLines(parts, tolerance = 3) {');
+  const mergeEnd = source.indexOf('\nfunction distance(a, b)', mergeStart);
+  const distanceStart = mergeEnd + 1;
+  const distanceEnd = source.indexOf('\nfunction nearestPath', distanceStart);
+  const lengthStart = source.indexOf('function pointAlongLine(coords, distanceFromStart) {');
+  const lengthEnd = source.indexOf('\nfunction escapeCqlValue', lengthStart);
+  const normalizedStart = source.indexOf('function normalizedPathLineParts(lineOrLines) {');
+  const normalizedEnd = source.indexOf('\nasync function queryMunicipalitiesIntersectingPathIcv', normalizedStart);
+  if ([candidatesStart, wrapperStart, wrapperEnd, cleanStart, utmStart, mergeStart, lengthStart, distanceStart, normalizedStart].some(index => index < 0)) {
+    throw new Error('V72 official route reconstruction integration helpers are missing');
+  }
+  const integrationContext = {
+    Number, String, Array, Set, Map, Boolean, JSON, Math,
+    featureXY: point => point,
+    enrichPathCandidatesWithMunicipalities: async candidates => candidates
+  };
+  const integrationCode = [
+    'const PATH_GEOMETRY_JOIN_TOLERANCE_METERS = 6;',
+    source.slice(utmStart, utmEnd),
+    source.slice(mergeStart, distanceEnd),
+    source.slice(lengthStart, lengthEnd),
+    source.slice(cleanStart, cleanEnd),
+    source.slice(normalizedStart, normalizedEnd),
+    source.slice(candidatesStart, wrapperEnd),
+    'result=searchAlicanteOfficialPathRoutes;'
+  ].join('\n');
+  vm.runInNewContext(integrationCode, integrationContext);
+  const routeIdExamples = foies.routes;
+  const expectedSegmentCount = routeIdExamples.reduce((sum, route) => sum + route.segments.length, 0);
+  const homonymousResults = await integrationContext.result(routeIdExamples, 'Camí de les Foies', 'Cami de les Foyes', 'phonetic', foies.score);
+  const routeIds = new Set(homonymousResults.map(item => item.officialRouteId));
+  if (homonymousResults.length !== 4 || routeIds.size !== 4) {
+    throw new Error('V72 must present exactly one complete selectable result per distinct id_vial, not one result per segment or municipality');
+  }
+  const returnedSegmentCount = homonymousResults.reduce((sum, item) => sum + item.segmentCount, 0);
+  if (returnedSegmentCount !== expectedSegmentCount || homonymousResults.some(item => item.pathRouteIds.length !== 1 || item.pathDisconnectedPartsCount < 1)) {
+    throw new Error('V72 must consolidate all published geometry components for each id_vial into one route card');
+  }
+  if (new Set(homonymousResults.map(item => item.pathRouteId)).size !== 4) {
+    throw new Error('V72 must preserve different homonymous id_vial values as separate selectable route cards');
+  }
+  if (!source.includes('matchKind === \'phonetic\'') || !source.includes('requiresPathChoice = pathResults && candidates.some(candidate => candidate.matchKind === \'phonetic\')')) {
+    throw new Error('V72 phonetic results must remain suggestions and require the user to select one; never auto-select a fuzzy match');
+  }
+  if (!sw.includes('./caminos-alicante.json?v=72') || !sw.includes('localizador-cv-shell-v72') || !sw.includes('./manifest.json?v=72') || !sw.includes('./manifest.webmanifest?v=72')) {
+    throw new Error('V72 service worker must preload the Alicante route dataset and use a fully versioned shell');
+  }
+  console.log(JSON.stringify({
+    v72AlicanteOnly:true,
+    v72InventoryRoutes:data.routeCount,
+    v72InventorySegments:data.segmentCount,
+    v72ExactNameSearch:true,
+    v72ExactHomonymousIds:exactFoies.exact.length,
+    v72PhoneticSuggestions:true,
+    v72FoiesHomonymousVialIds:routeIds.size,
+    v72ReconstructedFoiesChoices:homonymousResults.length,
+    v72AllFoiesSegmentsConsolidated:returnedSegmentCount===expectedSegmentCount,
+    v72PhoneticChoiceRequired:true,
+    v72ProvinceSelectorRemoved:true
+  }));
+})().catch(error => { console.error(error && error.stack || error); process.exitCode = 1; });

@@ -1,3 +1,43 @@
+# Localizador CV · V72 (Alicante)
+
+V72 adapta el buscador manual de caminos exclusivamente a la provincia de Alicante/Alacant. El formulario ya no muestra un selector de provincias. La búsqueda utiliza un índice local derivado del inventario IGN-CNIG de Redes de Transporte provincial, y cuando no encuentra un nombre exacto propone alternativas por similitud fonética para que el usuario elija.
+
+## Inventario provincial incorporado
+
+- Archivo fuente del usuario: `RT_ALICANTE_ALACANT_shp.zip`.
+- Capa usada: `rt_tramo_vial.shp`, en ETRS89 geográfico (EPSG:4258).
+- El fichero explicativo del ZIP describe `rt_tramo_vial` como unión de la geometría de los viales con su información alfanumérica mediante la tabla de relación `rrt_tramo_vial`.
+- La identidad del vial se conserva mediante `id_vial`; los segmentos se identifican con `id_tramo`.
+- Se han indexado 1.041 identificadores de viales con nombre en las clases `Camino` y `Senda`; se incluyen 8.691 geometrías de segmento asociadas a dichos identificadores, incluso cuando el tramo asociado figura en una clase urbana u otra clase de continuidad del mismo vial.
+- Se excluyen identificadores genéricos sin nombre (`Desconocido`). Los 70 nombres repetidos con distintos `id_vial` se conservan como recorridos candidatos separados, salvo que la reconstrucción geométrica acredite que son continuaciones conectadas.
+- El índice optimizado se distribuye como `caminos-alicante.json` (aprox. 3,95 MB sin comprimir). El ZIP original de más de 100 MB no se necesita en el despliegue web.
+
+## Búsqueda manual de caminos en V72
+
+1. El usuario escribe únicamente el nombre del camino; no hay selector de provincia ni campo PK.
+2. Se intenta primero una coincidencia exacta normalizada, incluyendo equivalencias comunes castellano/valenciano y acentos.
+3. Si no existe coincidencia exacta en el índice provincial, se consultan los servicios cartográficos complementarios existentes. Si tampoco devuelven un resultado exacto, se calcula similitud fonética/ortográfica contra los nombres oficiales del índice IGR-RT.
+4. Las sugerencias fonéticas se presentan como aproximadas, con porcentaje de similitud y municipios del recorrido, y siempre requieren selección expresa, incluso cuando solo haya una sugerencia.
+5. Cada `id_vial` aporta todos sus segmentos. La reconstrucción topológica combina los segmentos conectados y conserva los componentes desconectados de una misma identidad como una sola ficha MultiLineString. Los caminos con el mismo nombre pero distintos `id_vial` permanecen como opciones diferentes cuando no hay continuidad geométrica acreditada.
+6. Se mantienen el mapa Leaflet, la geometría completa, los marcadores de inicio/final y la selección del punto de acceso.
+
+## Notas sobre las sugerencias fonéticas
+
+La comparación tolera acentos, variantes Camino/Camí, apóstrofos y equivalencias habituales de pronunciación castellana/valenciana (b/v, h muda, qu/k, g/j ante e-i, ll/y y c/z/s con claves fonéticas alternativas). El porcentaje es una puntuación de similitud para ordenar sugerencias, no una probabilidad ni una confirmación de identidad. Debe revisarse el nombre, la longitud y los municipios antes de seleccionar una alternativa.
+
+## Validación
+
+- Se comprueba que la interfaz no contiene el selector provincial de caminos.
+- Se comprueba que el nombre exacto devuelve rutas por `id_vial` y que los tramos del mismo vial se reúnen en una ficha.
+- Se comprueba que nombres repetidos con identificadores y geometrías separados siguen siendo alternativas.
+- Se comprueba que una consulta sin coincidencia exacta devuelve sugerencias fonéticas ordenadas y que una sola sugerencia no se selecciona automáticamente.
+- Se comprueban conversiones EPSG:4258 a UTM 30N, mapa, extremos y caché PWA.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Límite:** el índice integrado refleja el contenido del ZIP provincial facilitado por el usuario (ficheros modificados en julio de 2026). Los topónimos que no figuren en ese inventario dependen de los servicios cartográficos complementarios; las sugerencias fonéticas no sustituyen la comprobación humana del trazado.
+
+---
+
 # Localizador CV · V71
 
 V71 añade un mapa interactivo a la búsqueda manual de caminos. Dibuja la geometría completa recuperada como una capa vectorial seleccionable, identifica los extremos de inicio y final y permite elegir un punto de acceso pulsando sobre el trazado, usando sus extremos o arrastrando el marcador de acceso. La base cartográfica es OpenStreetMap y la geometría del camino procede del motor federado ICV/IGN/INSPIRE/OSM/CartoCiudad de V70.

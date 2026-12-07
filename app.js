@@ -58,7 +58,9 @@ const state = {
   pathMapAccessPoint: null,
   pathMapResult: null,
   pathMapLatLngLines: [],
-  pathMapLeafletFallbackLoading: false
+  pathMapLeafletFallbackLoading: false,
+  alicantePathNetwork: null,
+  alicantePathNetworkPromise: null
 };
 
 function unlockNotificationAudio() {
@@ -9354,34 +9356,321 @@ async function enrichPathCandidatesWithMunicipalities(candidates) {
   return output;
 }
 
-async function searchPathLocation(name, provinceFilter = '') {
+// V72: el proyecto se limita a Alicante/Alacant. El inventario provincial
+// IGR-RT del CNIG se incluye localmente para buscar por id_vial y reconstruir
+// todas las secciones del mismo vial sin depender del municipio.
+async function loadAlicantePathNetwork() {
+  if (state.alicantePathNetwork) return state.alicantePathNetwork;
+  if (state.alicantePathNetworkPromise) return state.alicantePathNetworkPromise;
+  state.alicantePathNetworkPromise = (async () => {
+    const response = await fetch('./caminos-alicante.json?v=72', { cache: 'force-cache' });
+    if (!response.ok) throw new Error(`No se ha podido cargar el inventario provincial de caminos de Alicante (HTTP ${response.status}).`);
+    const data = await response.json();
+    if (!data || !Array.isArray(data.routes) || !data.routes.length) {
+      throw new Error('El inventario provincial de caminos de Alicante está vacío o tiene un formato no válido.');
+    }
+    state.alicantePathNetwork = data;
+    return data;
+  })().catch(error => {
+    state.alicantePathNetworkPromise = null;
+    throw error;
+  });
+  return state.alicantePathNetworkPromise;
+}
+
+function alicantePathNameKey(value) {
+  return ntvSignificantTokens(value).join(' ').trim();
+}
+
+function alicantePathPhoneticToken(value, variant = 'seseo') {
+  let token = normalizeSearchName(value).replace(/[^a-z0-9ñ]/g, '');
+  if (!token) return '';
+  // Equivalencias fonéticas frecuentes entre castellano y valenciano:
+  // b/v, h muda, qu/k, g/j ante e-i, ll/y y c/z/s en pronunciación seseante.
+  token = token
+    .replace(/qu/g, 'k')
+    .replace(/gu(?=[ei])/g, 'g')
+    .replace(/ch/g, 'x')
+    .replace(/ll/g, 'y')
+    .replace(/v/g, 'b')
+    .replace(/h/g, '')
+    .replace(/g(?=[ei])/g, 'x')
+    .replace(/j/g, 'x')
+    .replace(/c(?=[ei])/g, variant === 'distincion' ? 'z' : 's')
+    .replace(/z/g, variant === 'distincion' ? 'z' : 's')
+    .replace(/c/g, 'k')
+    .replace(/y/g, 'i')
+    .replace(/rr/g, 'r')
+    .replace(/(.)\1+/g, '$1');
+  return token;
+}
+
+function alicantePathEditDistance(first, second) {
+  const a = String(first || ''), b = String(second || '');
+  if (!a) return b.length;
+  if (!b) return a.length;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i++) {
+    let diagonal = previous[0];
+    previous[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const above = previous[j];
+      previous[j] = Math.min(
+        previous[j] + 1,
+        previous[j - 1] + 1,
+        diagonal + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+      diagonal = above;
+    }
+  }
+  return previous[b.length];
+}
+
+function alicantePathStringSimilarity(first, second) {
+  const a = String(first || ''), b = String(second || '');
+  if (!a && !b) return 1;
+  if (!a || !b) return 0;
+  return Math.max(0, 1 - alicantePathEditDistance(a, b) / Math.max(a.length, b.length));
+}
+
+function alicantePathPhoneticSimilarity(requestedName, candidateName) {
+  const requestedTokens = ntvSignificantTokens(requestedName);
+  const candidateTokens = ntvSignificantTokens(candidateName);
+  if (!requestedTokens.length || !candidateTokens.length) return 0;
+  const queryCoverage = requestedTokens.map(token => {
+    const keys = [alicantePathPhoneticToken(token, 'seseo'), alicantePathPhoneticToken(token, 'distincion')];
+    return Math.max(...candidateTokens.map(candidate => Math.max(
+      alicantePathStringSimilarity(keys[0], alicantePathPhoneticToken(candidate, 'seseo')),
+      alicantePathStringSimilarity(keys[1], alicantePathPhoneticToken(candidate, 'distincion'))
+    )));
+  }).reduce((sum, score) => sum + score, 0) / requestedTokens.length;
+  const candidateCoverage = candidateTokens.map(token => {
+    const keys = [alicantePathPhoneticToken(token, 'seseo'), alicantePathPhoneticToken(token, 'distincion')];
+    return Math.max(...requestedTokens.map(requested => Math.max(
+      alicantePathStringSimilarity(keys[0], alicantePathPhoneticToken(requested, 'seseo')),
+      alicantePathStringSimilarity(keys[1], alicantePathPhoneticToken(requested, 'distincion'))
+    )));
+  }).reduce((sum, score) => sum + score, 0) / candidateTokens.length;
+  const sequenceSeseo = alicantePathStringSimilarity(
+    requestedTokens.map(token => alicantePathPhoneticToken(token, 'seseo')).join(' '),
+    candidateTokens.map(token => alicantePathPhoneticToken(token, 'seseo')).join(' ')
+  );
+  const sequenceDistincion = alicantePathStringSimilarity(
+    requestedTokens.map(token => alicantePathPhoneticToken(token, 'distincion')).join(' '),
+    candidateTokens.map(token => alicantePathPhoneticToken(token, 'distincion')).join(' ')
+  );
+  const sequence = Math.max(sequenceSeseo, sequenceDistincion);
+  return Math.max(0, Math.min(1, queryCoverage * 0.62 + candidateCoverage * 0.18 + sequence * 0.20));
+}
+
+function matchAlicantePathNames(routes, requestedName) {
+  const requestedKey = alicantePathNameKey(requestedName);
+  if (!requestedKey) return { mode: 'none', exact: [], suggestions: [] };
+  const exact = (routes || []).filter(route => [route.name, ...(route.altNames || [])]
+    .some(alias => alicantePathNameKey(alias) === requestedKey));
+  if (exact.length) return { mode: 'exact', exact, suggestions: [] };
+
+  const scored = (routes || []).map(route => {
+    const aliases = [route.name, ...(route.altNames || [])].filter(Boolean);
+    const score = Math.max(0, ...aliases.map(alias => alicantePathPhoneticSimilarity(requestedName, alias)));
+    return { route, score };
+  }).filter(item => item.score >= (ntvSignificantTokens(requestedName).length <= 1 ? 0.48 : 0.43));
+  scored.sort((a, b) => b.score - a.score || String(a.route.name).localeCompare(String(b.route.name), 'es'));
+
+  // Group identical display names together while retaining every id_vial as a
+  // selectable route record: homonymous paths are not collapsed by name alone.
+  const groups = new Map();
+  for (const item of scored) {
+    const key = alicantePathNameKey(item.route.name) || normalizeSearchName(item.route.name);
+    if (!groups.has(key)) groups.set(key, { name: item.route.name, score: item.score, routes: [] });
+    const group = groups.get(key);
+    group.score = Math.max(group.score, item.score);
+    group.routes.push(item.route);
+  }
+  const suggestions = [...groups.values()]
+    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, 'es'))
+    .slice(0, 10);
+  return { mode: suggestions.length ? 'phonetic' : 'none', exact: [], suggestions };
+}
+
+function buildAlicantePathSegmentCandidates(routes, requestedName, matchKind = 'exact', matchScore = 1) {
+  const candidates = [];
+  for (const route of routes || []) {
+    const routeId = String(route.id || '').trim();
+    if (!routeId) continue;
+    for (const rawLine of route.segments || []) {
+      if (!Array.isArray(rawLine) || rawLine.length < 2) continue;
+      const line = cleanPathGeometryPart(rawLine.map(point => {
+        if (!Array.isArray(point) || point.length < 2) return null;
+        return lonLatToUtm30(Number(point[0]), Number(point[1]));
+      }).filter(Boolean));
+      if (!line || polylineLength(line) < 1) continue;
+      candidates.push({
+        type: 'path',
+        name: route.name,
+        requestedSearchName: requestedName,
+        matchKind,
+        matchScore,
+        officialRouteId: routeId,
+        pathRouteId: `ign-igr-rt:${routeId}`,
+        source: 'IGN-CNIG · Red de Transporte provincial de Alicante · rt_tramo_vial',
+        pathLine: line,
+        segmentCount: 1,
+        note: `Geometría del inventario provincial IGR-RT del IGN/CNIG. Se agrupan todas las secciones asociadas al id_vial ${routeId}, sin utilizar el término municipal como límite del recorrido.`
+      });
+    }
+  }
+  return candidates;
+}
+
+async function searchAlicanteOfficialPathRoutes(routes, displayName, requestedName, matchKind = 'exact', matchScore = 1) {
+  // En IGR-RT, id_vial es la identidad del camino completo. No se debe
+  // dividir un mismo id_vial en resultados distintos solo porque su geometría
+  // contenga varios componentes o algunos segmentos no puedan volver a
+  // asociarse por proximidad después de la reconstrucción topológica.
+  const routesById = new Map();
+  for (const route of routes || []) {
+    const id = String(route && route.id || '').trim();
+    if (!id) continue;
+    if (!routesById.has(id)) routesById.set(id, { id, name: route.name || displayName, routes: [] });
+    routesById.get(id).routes.push(route);
+  }
+
+  const completeCandidates = [];
+  for (const routeGroup of routesById.values()) {
+    const segmentCandidates = buildAlicantePathSegmentCandidates(routeGroup.routes, requestedName, matchKind, matchScore);
+    if (!segmentCandidates.length) continue;
+    const reconstructed = reconstructCompletePathCandidates(segmentCandidates, routeGroup.name, null, { locationOnly: true });
+
+    // Conserva una única colección MultiLineString por id_vial. La geometría
+    // de cada componente procede de las secciones publicadas; no se dibujan
+    // conectores entre componentes cuando el inventario no publica esa unión.
+    const routeLines = [];
+    for (const item of reconstructed) {
+      for (const line of normalizedPathLineParts(item.pathLines || (item.pathLine ? [item.pathLine] : []))) {
+        if (!Array.isArray(line) || line.length < 2 || polylineLength(line) < 1) continue;
+        if (routeLines.some(existing => pathLinesRepresentSameRoute(existing, line))) continue;
+        const coveredByExisting = routeLines.some(existing => pathLineCoveredBy(existing, line, 8));
+        if (coveredByExisting) continue;
+        for (let index = routeLines.length - 1; index >= 0; index--) {
+          if (pathLineCoveredBy(line, routeLines[index], 8)) routeLines.splice(index, 1);
+        }
+        routeLines.push(line);
+      }
+    }
+    if (!routeLines.length) continue;
+
+    const pathLength = routeLines.reduce((sum, line) => sum + polylineLength(line), 0);
+    const midpoint = pathPointAlongComponents(routeLines, pathLength / 2);
+    if (!midpoint || !midpoint.xy) continue;
+    const firstLine = routeLines[0];
+    const lastLine = routeLines[routeLines.length - 1];
+    const representative = reconstructed[0] || {};
+    const officialRouteId = `ign-igr-rt:${routeGroup.id}`;
+    completeCandidates.push({
+      ...representative,
+      type: 'path',
+      name: routeGroup.name || displayName,
+      point: utm30ToLonLat(midpoint.xy[0], midpoint.xy[1]),
+      pk: null,
+      pathLocationMode: true,
+      pathLocationAlongMeters: pathLength / 2,
+      pathLine: routeLines.slice().sort((a, b) => polylineLength(b) - polylineLength(a))[0],
+      pathLines: routeLines,
+      pathLength,
+      segmentCount: routeGroup.routes.reduce((sum, route) => sum + (route.segments || []).length, 0),
+      pathRouteId: officialRouteId,
+      pathRouteIds: [officialRouteId],
+      officialRouteId: routeGroup.id,
+      officialRouteName: routeGroup.name || displayName,
+      pathGeometryUnified: true,
+      pathDisconnectedPartsCount: routeLines.length,
+      pathStartXY: firstLine[0].slice(0, 2),
+      pathEndXY: lastLine[lastLine.length - 1].slice(0, 2),
+      pathStartLonLat: utm30ToLonLat(firstLine[0][0], firstLine[0][1]),
+      pathEndLonLat: utm30ToLonLat(lastLine[lastLine.length - 1][0], lastLine[lastLine.length - 1][1]),
+      matchKind,
+      matchScore,
+      requestedSearchName: requestedName,
+      source: 'IGN-CNIG · Red de Transporte provincial de Alicante · rt_tramo_vial',
+      note: matchKind === 'phonetic'
+        ? `Sugerencia aproximada para «${requestedName}» (${Math.round(matchScore * 100)}% de similitud). Se han reunido en una sola ficha los ${segmentCandidates.length} segmentos asociados al id_vial ${routeGroup.id}; el inventario publica ${routeLines.length} componente(s) geométrico(s). Comprueba el nombre, la longitud y los municipios antes de elegir.`
+        : `Se han reunido en una sola ficha todos los segmentos publicados para el id_vial ${routeGroup.id}, sin separar el recorrido por términos municipales. El inventario publica ${routeLines.length} componente(s) geométrico(s); los componentes discontinuos se conservan juntos como una MultiLineString y no se inventan conexiones.`
+    });
+  }
+  if (!completeCandidates.length) {
+    throw new Error(`El inventario provincial no contiene geometrías lineales utilizables para «${displayName}».`);
+  }
+  return enrichPathCandidatesWithMunicipalities(completeCandidates);
+}
+
+async function searchPathLocation(name) {
   const timeoutMs = 90000;
   const previousController = state.searchAbortController;
   const controller = new AbortController();
   state.searchAbortController = controller;
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    // Recuperar todas las líneas disponibles, unir el recorrido y después
-    // aplicar el filtro provincial. No se interpreta el nombre como una petición de PK.
-    const geometryCandidates = await searchPathPkInternal(name, '0', provinceFilter);
-    const completeRoutes = reconstructCompletePathCandidates(geometryCandidates, name, null, { locationOnly: true });
-    const enrichedRoutes = await enrichPathCandidatesWithMunicipalities(completeRoutes);
-    const provinceQuery = normalizeSearchName(provinceFilter);
-    const filtered = provinceQuery
-      ? enrichedRoutes.filter(candidate => (candidate.routeProvinces || []).some(province => {
-          const canonical = normalizeSearchName(canonicalPathProvinceName(province));
-          return canonical === provinceQuery || canonical.includes(provinceQuery) || provinceQuery.includes(canonical);
-        }))
-      : enrichedRoutes;
-    if (!filtered.length) {
-      const verified = enrichedRoutes.some(candidate => Array.isArray(candidate.routeProvinces) && candidate.routeProvinces.length);
-      if (!verified) throw new Error(`Se ha reconstruido «${name}», pero no se ha podido verificar qué provincia(s) atraviesa su geometría completa. No se asignará una provincia por el punto medio.`);
-      throw new Error(provinceFilterError(name, provinceFilter));
+    const data = await loadAlicantePathNetwork();
+    throwIfManualSearchAborted();
+    const matches = matchAlicantePathNames(data.routes, name);
+
+    if (matches.mode === 'exact') {
+      const groupedByName = new Map();
+      for (const route of matches.exact) {
+        const key = alicantePathNameKey(route.name);
+        if (!groupedByName.has(key)) groupedByName.set(key, { name: route.name, routes: [] });
+        groupedByName.get(key).routes.push(route);
+      }
+      const exactResults = [];
+      for (const group of groupedByName.values()) {
+        const found = await searchAlicanteOfficialPathRoutes(group.routes, group.name, name, 'exact', 1);
+        exactResults.push(...found);
+      }
+      if (exactResults.length) return exactResults;
     }
-    return filtered.sort(comparePathCandidatesByProvince);
+
+    // Cuando el inventario provincial no tiene el nombre exacto, se consultan
+    // los servicios externos existentes antes de recurrir a sugerencias fonéticas.
+    // Se fija Alicante como ámbito porque esta edición de la PWA es provincial.
+    if (matches.mode !== 'exact') {
+      try {
+        const remote = await searchPathPkInternal(name, '0', 'Alicante');
+        if (remote && remote.length) {
+          const complete = reconstructCompletePathCandidates(remote, name, null, { locationOnly: true });
+          const enriched = await enrichPathCandidatesWithMunicipalities(complete);
+          return enriched.map(candidate => ({
+            ...candidate,
+            matchKind: 'exact',
+            matchScore: 1,
+            requestedSearchName: name
+          }));
+        }
+      } catch (error) {
+        // El error de una fuente remota no impide utilizar el índice provincial
+        // local para proponer nombres parecidos.
+      }
+    }
+
+    if (matches.mode === 'phonetic' && matches.suggestions.length) {
+      const suggestions = [];
+      for (const suggestion of matches.suggestions) {
+        throwIfManualSearchAborted();
+        const found = await searchAlicanteOfficialPathRoutes(
+          suggestion.routes, suggestion.name, name, 'phonetic', suggestion.score
+        );
+        suggestions.push(...found);
+      }
+      if (suggestions.length) return suggestions;
+    }
+
+    throw new Error(
+      `No se ha encontrado el camino «${name}» con coincidencia exacta en el inventario provincial de Alicante ni en los servicios complementarios. `
+      + `Tampoco se han localizado nombres suficientemente próximos por similitud fonética en los ${data.routeCount || data.routes.length} viales identificados del inventario IGR-RT.`
+    );
   } catch (error) {
     if (controller.signal.aborted) {
-      throw new Error(`La búsqueda de «${name}» se ha detenido al alcanzar el límite de ${Math.round(timeoutMs / 1000)} segundos. Se han cancelado las consultas pendientes; puedes repetir la búsqueda.`);
+      throw new Error(`La búsqueda de «${name}» se ha detenido al alcanzar el límite de ${Math.round(timeoutMs / 1000)} segundos. Puedes repetirla.`);
     }
     throw error;
   } finally {
@@ -9672,21 +9961,22 @@ function updateManualSearchFields() {
   $('pathSearchFields').hidden = !path;
   $('streetSearchFields').hidden = !street;
   ['searchRoadName', 'searchRoadPk'].forEach(id => { $(id).disabled = !road; $(id).required = road; });
-  ['searchPathName', 'searchPathProvince'].forEach(id => { $(id).disabled = !path; $(id).required = path; });
+  $('searchPathName').disabled = !path;
+  $('searchPathName').required = path;
   ['searchStreetMunicipality', 'searchStreetName', 'searchStreetNumber'].forEach(id => {
     $(id).disabled = !street;
     $(id).required = street;
   });
   $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Localizar camino' : 'Buscar dirección';
   $('manualSearchIntro').textContent = path
-    ? 'Busca el nombre del camino y selecciona la provincia. El resultado será la ubicación del recorrido completo, no un punto kilométrico.'
+    ? 'Busca cualquier camino de la provincia de Alicante por su nombre. El resultado será la ubicación del recorrido completo, no un punto kilométrico.'
     : road
       ? 'Busca un punto kilométrico de carretera o una dirección postal indicando localidad, calle y número.'
       : 'Busca una dirección postal indicando localidad, calle y número.';
   $('manualSearchFormatNote').textContent = road
     ? 'Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros.'
     : path
-      ? 'Introduce el nombre del camino y selecciona la provincia. Se reconstruirá todo el trazado; si hay varios caminos homónimos, podrás elegir entre los recorridos completos.'
+      ? 'Introduce el nombre del camino. Si no existe coincidencia exacta, se mostrarán sugerencias por similitud fonética para que elijas.'
       : 'Indica la localidad o municipio, el nombre de la calle y el número exacto del portal. No se aceptará un número aproximado ni otra localidad.';
   $('manualSearchResultCard').hidden = true;
   $('manualSearchAlternatives').hidden = true;
@@ -9695,7 +9985,7 @@ function updateManualSearchFields() {
   setManualSearchStatus(road
     ? 'Introduce el nombre de la carretera y su punto kilométrico.'
     : path
-      ? 'Introduce el nombre y selecciona la provincia. Se localizará el trazado completo, sin solicitar un punto kilométrico.'
+      ? 'Introduce el nombre del camino. La búsqueda se limita a Alicante/Alacant y no solicita provincia ni punto kilométrico.'
       : 'Introduce la localidad, el nombre de la calle y el número del portal.');
 }
 
@@ -9959,11 +10249,14 @@ function selectManualSearchResult(result) {
   $('manualSearchResultEndRow').hidden = !isPath;
   $('manualSearchResultStart').textContent = isPath ? (result.pathStartDescription || 'No disponible') : '—';
   $('manualSearchResultEnd').textContent = isPath ? (result.pathEndDescription || 'No disponible') : '—';
-  $('manualSearchResultNote').textContent = result.note || (isStreet
+  const phoneticNotice = isPath && result.matchKind === 'phonetic'
+    ? `Has elegido «${result.name}» como alternativa fonética a «${result.requestedSearchName || ''}» (${Math.round(Number(result.matchScore || 0) * 100)}% de similitud). Comprueba que sea el camino que buscabas. `
+    : '';
+  $('manualSearchResultNote').textContent = phoneticNotice + (result.note || (isStreet
     ? 'La ubicación corresponde al portal del número indicado. Comprueba la localidad, el nombre de la calle y el número antes de utilizar las coordenadas.'
     : isPath
       ? 'Se muestra una coordenada representativa en el punto medio del camino. La geometría completa, su longitud, sus extremos y los municipios que atraviesa corresponden al recorrido reconstruido.'
-      : 'La posición se ha obtenido de un hito oficial o se ha calculado sobre el eje viario utilizando referencias del mismo vial.');
+      : 'La posición se ha obtenido de un hito oficial o se ha calculado sobre el eje viario utilizando referencias del mismo vial.'));
   $('manualMapEyebrow').textContent = isPath ? 'CAMINO RECUPERADO · CAPA VECTORIAL' : 'CARTOGRAFÍA OFICIAL · GVA';
   $('manualGvaMapHeading').textContent = isPath ? 'Recorrido completo y puntos de acceso' : 'Situación del punto buscado';
   $('manualGvaMapHelp').textContent = isPath
@@ -10001,8 +10294,11 @@ function showManualSearchAlternatives(candidates) {
   const pathCandidates = visibleCandidates.filter(candidate => candidate.type === 'path');
   const heading = document.createElement('strong');
 
-  if (pathCandidates.length) {
-    heading.textContent = `Se han encontrado ${pathCandidates.length} caminos distintos con el nombre «${pathCandidates[0].name}». Selecciona el recorrido correcto según su provincia y los términos municipales que atraviesa:`;
+  if (pathCandidates.length && pathCandidates.some(candidate => candidate.matchKind === 'phonetic')) {
+    const requested = pathCandidates.find(candidate => candidate.requestedSearchName)?.requestedSearchName || 'el nombre indicado';
+    heading.textContent = `No se ha encontrado una coincidencia exacta para «${requested}». Estas son las alternativas del inventario de Alicante más parecidas fonéticamente. Revisa los municipios y elige el recorrido que buscas:`;
+  } else if (pathCandidates.length) {
+    heading.textContent = `Se han encontrado ${pathCandidates.length} recorridos completos en Alicante para «${pathCandidates[0].requestedSearchName || pathCandidates[0].name}». Cada opción corresponde a un trazado, no a un término municipal:`;
   } else if (visibleCandidates.some(candidate => candidate.type === 'street')) {
     heading.textContent = 'Se han encontrado varias coincidencias exactas de la dirección. Selecciona el portal correcto:';
   } else {
@@ -10024,7 +10320,10 @@ function showManualSearchAlternatives(candidates) {
         && candidate.routeMunicipalityNames.length
         ? candidate.routeMunicipalityNames.join(', ')
         : 'Términos municipales no verificados';
-      title.textContent = `${index + 1}. ${candidate.name} · Provincia: ${province} · Municipios: ${municipalities}`;
+      const phoneticLabel = candidate.matchKind === 'phonetic'
+        ? ` · Similitud fonética: ${Math.round(Number(candidate.matchScore || 0) * 100)}%`
+        : '';
+      title.textContent = `${index + 1}. ${candidate.name}${phoneticLabel} · Alicante · Municipios: ${municipalities}`;
     } else {
       title.textContent = `${index + 1}. ${candidate.name} · ${formatPk(candidate.pk)}`;
     }
@@ -10052,23 +10351,19 @@ async function runManualSearch(event) {
     : path ? $('searchPathName').value.trim() : $('searchStreetName').value.trim();
   const requestedValue = road ? $('searchRoadPk').value.trim()
     : street ? $('searchStreetNumber').value.trim() : '';
-  const pathProvince = path ? $('searchPathProvince').value.trim() : '';
-
   if ((road && (!name || !requestedValue))
-      || (path && (!name || !pathProvince))
+      || (path && !name)
       || (street && (!municipality || !name || !requestedValue))) {
     setManualSearchStatus(street
       ? 'Completa la localidad, el nombre de la calle y el número del portal.'
-      : path && !pathProvince ? 'Selecciona la provincia en la que quieres buscar el camino.'
-        : path ? 'Introduce el nombre del camino.'
-          : 'Completa el nombre de la carretera y el punto kilométrico.', 'error');
+      : path ? 'Introduce el nombre del camino.'
+        : 'Completa el nombre de la carretera y el punto kilométrico.', 'error');
     return;
   }
 
   const requestId = ++state.searchRequestId;
   state.searchBusy = true;
   $('manualSearchButton').disabled = true;
-  $('searchPathProvince').disabled = true;
   document.querySelectorAll('input[name="manualSearchType"]').forEach(input => { input.disabled = true; });
   $('manualSearchButtonText').textContent = 'Buscando…';
   $('manualSearchResultCard').hidden = true;
@@ -10076,28 +10371,31 @@ async function runManualSearch(event) {
   setManualSearchStatus(road
     ? 'Buscando el punto kilométrico en el catálogo oficial y las fuentes viarias alternativas…'
     : path
-      ? `Buscando «${name}» en ${pathProvince}, reconstruyendo el trazado completo y comprobando todos los municipios que atraviesa…`
+      ? `Buscando «${name}» en el inventario provincial de Alicante y en fuentes complementarias; si no hay coincidencia exacta, buscaré nombres fonéticamente similares…`
       : `Buscando el portal ${requestedValue} de «${name}» en «${municipality}» mediante CartoCiudad y fuentes complementarias…`, 'waiting');
   try {
     const candidates = road
       ? await searchRoadPk(name, requestedValue)
       : path
-        ? await searchPathLocation(name, pathProvince)
+        ? await searchPathLocation(name)
         : await searchStreetAddress(municipality, name, requestedValue);
     if (requestId !== state.searchRequestId) return;
     state.searchCandidates = candidates;
     const pathResults = candidates.length > 0 && candidates.every(candidate => candidate.type === 'path');
-    if (candidates.length === 1) {
+    const requiresPathChoice = pathResults && candidates.some(candidate => candidate.matchKind === 'phonetic');
+    if (candidates.length === 1 && !requiresPathChoice) {
       selectManualSearchResult(candidates[0]);
       setManualSearchStatus(pathResults
-        ? 'Camino localizado. Se muestra su recorrido completo y una coordenada representativa en el punto medio.'
+        ? 'Camino localizado en Alicante. Se muestra su recorrido completo y una coordenada representativa en el punto medio.'
         : road
           ? 'Punto kilométrico localizado. El visor GVA muestra su posición.'
           : `Dirección localizada: ${name} ${requestedValue}, ${municipality}. El visor GVA muestra el portal.`, 'good');
     } else {
       showManualSearchAlternatives(candidates);
-      setManualSearchStatus(path || pathResults
-        ? `Se han encontrado ${candidates.length} recorridos completos distintos de «${name}» en ${pathProvince}. Selecciona el camino que deseas localizar.`
+      setManualSearchStatus(pathResults
+        ? candidates.some(candidate => candidate.matchKind === 'phonetic')
+          ? `No hay coincidencia exacta para «${name}». Se han encontrado ${candidates.length} alternativas por similitud fonética; elige el camino correcto.`
+          : `Se han encontrado ${candidates.length} recorridos completos en Alicante para «${name}». Selecciona el camino que deseas localizar.`
         : street
           ? `Se han encontrado ${candidates.length} portales que coinciden con la dirección indicada. Selecciona el correcto.`
           : `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona el punto kilométrico correcto.`, 'waiting');
@@ -10109,7 +10407,6 @@ async function runManualSearch(event) {
     if (requestId === state.searchRequestId) {
       state.searchBusy = false;
       $('manualSearchButton').disabled = false;
-      $('searchPathProvince').disabled = selectedManualSearchType() !== 'path';
       document.querySelectorAll('input[name="manualSearchType"]').forEach(input => { input.disabled = false; });
       $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Localizar camino' : 'Buscar dirección';
     }

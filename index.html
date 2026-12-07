@@ -11,13 +11,13 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=71">
+  <link rel="manifest" href="./manifest.json?v=72">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=71">
+  <link rel="stylesheet" href="./styles.css?v=72">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
   <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 </head>
@@ -100,7 +100,7 @@
           </div>
           <div class="manual-search-fields path-search-fields" id="pathSearchFields" hidden>
             <label class="search-field path-name-field" for="searchPathName"><span>Nombre del camino</span><input id="searchPathName" name="pathName" type="text" autocomplete="off" placeholder="Ej. Camino del Raso" disabled></label>
-            <label class="search-field" for="searchPathProvince"><span>Provincia</span><select id="searchPathProvince" name="pathProvince" disabled required><option value="">Selecciona provincia</option><option value="Alicante">Alicante / Alacant</option><option value="Castellón">Castellón / Castelló</option><option value="Valencia">Valencia / València</option></select></label>
+            <p class="search-format-note path-scope-note">Ámbito de búsqueda: provincia de Alicante / Alacant. Si no se encuentra el nombre exacto, se propondrán caminos con nombres fonéticamente similares.</p>
           </div>
           <div class="manual-search-fields street-search-fields" id="streetSearchFields" hidden>
             <label class="search-field" for="searchStreetMunicipality"><span>Localidad o municipio</span><input id="searchStreetMunicipality" name="streetMunicipality" type="text" autocomplete="address-level2" placeholder="Ej. Rojales" disabled></label>
@@ -260,6 +260,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=71" defer></script>
+  <script src="./app.js?v=72" defer></script>
 </body>
 </html>
