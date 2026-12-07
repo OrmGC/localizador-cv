@@ -1225,8 +1225,8 @@ if (!v56Source.includes('function municipalityAtPointIgn')) throw new Error('V56
 if (!v56Source.includes('MapServer/15/query')) throw new Error('V56 must query the IGN municipal polygon layer');
 if (!v56Source.includes("preferredMunicipality = ''")) throw new Error('V56 must prefer the requested municipality only among spatially intersecting polygons');
 if (!v56Source.includes("'El Raso'")) throw new Error('V56 must allow the documented short toponym alias El Raso');
-if (!v56Source.includes("searchPathPkIgnTransport(name, geometryKm, '', false)")) throw new Error('V56 must include the national IGN path network in the search flow');
-if (!v56Source.includes('const token = tokens.sort((a, b) => b.length - a.length)[0] || normalized;')) throw new Error('V56 must generate a dynamic toponym token instead of hard-coding RASO');
+if (!v56Source.includes("searchPathPkIgnTransport(name, geometryKm, provinceFilter, false)")) throw new Error('V56 must include the national IGN path network in the search flow');
+if (!v56Source.includes("aliases.push('Camino El Raso', 'Camí El Raso', 'Camí del Raso', 'El Raso')")) throw new Error('V56 must retain the documented Camino El Raso aliases used by the local IGN/OSM search');
 console.log(JSON.stringify({v56IgnCaminosLayer7:true,v56DynamicNameToken:true,v56ArcgisJsonSpatialReference:true,v56IgnMunicipalFallback:true,v56RojalesPreferredWhenPolygonMatches:true}));
 
 // Execute the actual V56 coordinate converter against the municipal plan point
@@ -1279,7 +1279,7 @@ for (const token of [
   '701035.155, 4213198.979',
   'referenceProjection.withinLimit',
   'referenceMunicipality: variant.referenceMunicipality',
-  'const groupKey = normalizeNtvSearchName(name)'
+  'const key = normalizeNtvSearchName(name);'
 ]) {
   if (!v57Source.includes(token)) throw new Error(`V57 missing expected multi-reference path fix: ${token}`);
 }
@@ -1847,7 +1847,7 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   const internalStart = source.indexOf('async function searchPathPkInternal(');
   const internalEnd = source.indexOf('\n\nasync function searchPathPk(', internalStart);
   const internal = source.slice(internalStart, internalEnd);
-  if (!internal.includes("searchPathPkIgnTransport(name, geometryKm, '', false)") || !internal.includes("searchPathPkIgnTransport(name, geometryKm, '', true)")) {
+  if (!internal.includes("searchPathPkIgnTransport(name, geometryKm, provinceFilter, false)") || !internal.includes("searchPathPkIgnTransport(name, geometryKm, provinceFilter, true)")) {
     throw new Error('V64 special local references must supplement, not limit, the broad same-name search');
   }
   console.log(JSON.stringify({v64NoMunicipalityPartition:true,v65CartoCiudadConnectedReconstruction:true,v64BroadBeforeLocalAnchor:true}));
@@ -1899,7 +1899,7 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   const end = source.indexOf("\nasync function searchPathPk(name, pkText, provinceFilter = '') {", start);
   if(start<0||end<0) throw new Error('V65 route-wide municipality functions not found');
   const section=source.slice(start,end);
-  if(!section.includes("geometryType: 'esriGeometryPolyline'") || !section.includes("spatialRel: 'esriSpatialRelIntersects'") || !section.includes('paths: [coords]')) {
+  if(!section.includes("geometryType: 'esriGeometryPolyline'") || !section.includes("spatialRel: 'esriSpatialRelIntersects'") || !section.includes('geometry: JSON.stringify({ paths')) {
     throw new Error('V65 must query municipality polygons intersecting the full path line');
   }
   if(!section.includes('queryMunicipalitiesIntersectingPathIgn') || !section.includes('municipalCoverageVerified')) throw new Error('V65 must use IGN as fallback and flag complete municipal coverage');
@@ -1945,6 +1945,7 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   const enrichCode=section.slice(enrichStart,enrichEnd);
   const context={
     Map,Set,Array,String,Number,Boolean,Math,
+    normalizedPathLineParts:lineOrLines=>{if(!Array.isArray(lineOrLines)||!lineOrLines.length)return[];const first=lineOrLines[0];return Array.isArray(first)&&Number.isFinite(Number(first[0]))&&Number.isFinite(Number(first[1]))?[lineOrLines]:lineOrLines.filter(line=>Array.isArray(line)&&line.length>=2);},
     mapWithConcurrency:async(items,limit,fn)=>Promise.all(items.map(fn)),
     pathGeometryCacheKey:()=> 'route',
     utm30ToLonLat:(x,y)=>[-0.7+(x/10000000),38+(y/10000000)],
@@ -2077,14 +2078,14 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!source.includes('fetchWfsByVialId(layer.name, group.vialId') || !source.includes('PATH_GEOMETRY_JOIN_TOLERANCE_METERS = 6')) {
     throw new Error('V67 must recover all ICV vial sections and join only small endpoint gaps');
   }
-  if (!source.includes('pathChainagePointFromPublishedStart(line, locationAlongMeters)') || !source.includes('pathStartXY: line[0].slice(0, 2)') || !source.includes('pathEndXY: line[line.length - 1].slice(0, 2)')) {
+  if (!source.includes('pathPointAlongComponents(routeLines, locationAlongMeters)') || !source.includes('pathStartXY: firstLine[0].slice(0, 2)') || !source.includes('pathEndXY: lastLine[lastLine.length - 1].slice(0, 2)')) {
     throw new Error('V69 must locate paths on their complete reconstructed geometry and expose both endpoints');
   }
-  if (!source.includes("pathGeometry: { type: 'LineString', coordinates: line.map(point => utm30ToLonLat(point[0], point[1])) }")) {
+  if (!source.includes("pathGeometry: multiLine") || !source.includes("type: 'MultiLineString', coordinates")) {
     throw new Error('V67 must preserve the complete route as WGS84 GeoJSON while retaining UTM for metric calculations');
   }
-  if (!html.includes('./app.js?v=69') || !sw.includes('localizador-cv-shell-v69') || !sw.includes('./app.js?v=69')) {
-    throw new Error('V69 must load the matching JavaScript and service-worker cache version');
+  if (!html.includes('./app.js?v=70') || !sw.includes('localizador-cv-shell-v70') || !sw.includes('./app.js?v=70')) {
+    throw new Error('V70 must load the matching JavaScript and service-worker cache version');
   }
 
   const featureStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
@@ -2174,9 +2175,14 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
     { type:'path', name:'Camino paralelo', source:'ICV · municipio B', pathLine:[[750140,4216060],[750240,4216060]] }
   ], 'Camino paralelo', 0.1);
   if (parallelSeparated.length !== 2) throw new Error('V68 must not join nearby parallel homonymous routes without endpoint direction continuity');
+  const extendedMunicipalGap = reconstruct([
+    { type:'path', name:'Camino con hueco municipal amplio', source:'ICV', pathLine:[[755000,4216500],[755100,4216500]] },
+    { type:'path', name:'Camino con hueco municipal amplio', source:'IGN-CNIG', pathLine:[[755450,4216500],[755550,4216500]] }
+  ], 'Camino con hueco municipal amplio', 0.1);
+  if (extendedMunicipalGap.length !== 1 || extendedMunicipalGap[0].pathInferredGapCount !== 1) throw new Error('V70 must bridge a clear, uniquely aligned 350 m municipal data seam');
   const farGap = reconstruct([
     { type:'path', name:'Camino con discontinuidad', source:'ICV', pathLine:[[760000,4217000],[760100,4217000]] },
-    { type:'path', name:'Camino con discontinuidad', source:'IGN-CNIG', pathLine:[[760400,4217000],[760500,4217000]] }
+    { type:'path', name:'Camino con discontinuidad', source:'IGN-CNIG', pathLine:[[760800,4217000],[760900,4217000]] }
   ], 'Camino con discontinuidad', 0.1);
   if (farGap.length !== 2) throw new Error('V68 must not invent a connector across a gap larger than the safe reconstruction limit');
 
@@ -2185,7 +2191,9 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
     v68MunicipalBoundaryConnectorCount:municipalSections[0].pathInferredGapCount,
     v68MunicipalBoundaryConnectorMeters:municipalSections[0].pathInferredGapMeters,
     v68ParallelHomonymsRemainSeparate:parallelSeparated.length,
-    v68LargeUnverifiedGapRemainsSeparate:farGap.length,
+    v70ExtendedMunicipalGapJoined:extendedMunicipalGap.length,
+    v70ExtendedMunicipalGapMeters:extendedMunicipalGap[0].pathInferredGapMeters,
+    v70LargeUnverifiedGapRemainsSeparate:farGap.length,
     v67ProvinceDropdown:true,
     v67ProvinceFilteringAfterFullRouteReconstruction:true,
     v67JoinedSectionCount:2,
@@ -2198,5 +2206,87 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
     v67NearbyParallelHomonymsPreserved:closeHomonyms.length,
     v67DisconnectedHomonymPreserved:true,
     v67CompleteGeometryRetained:true
+  }));
+}
+
+
+// V70: federated path reconstruction across municipal records and map services.
+{
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const sw = fs.readFileSync(path.join(__dirname, 'sw.js'), 'utf8');
+  const internalStart = source.indexOf("async function searchPathPkInternal(name, pkText, provinceFilter = '') {");
+  const internalEnd = source.indexOf('\nfunction pathMunicipalityRecordsFromFeatures', internalStart);
+  const internal = source.slice(internalStart, internalEnd);
+  if (!internal.includes('searchPathGeometryCv05(name)')) throw new Error('V70 manual path search must actually query the ICV CV05 detailed cartography');
+  if (!internal.includes('searchPathPkIgnTransport(name, geometryKm, provinceFilter, false)')) throw new Error('V70 must use the selected province to discover national IGN route IDs before retrieving the full route by Vial_id');
+  if (!internal.includes("searchPathPkInspire(name, geometryKm, '')")) throw new Error('V70 manual path search must query the national INSPIRE transport sequence');
+  if (!source.includes('pathRouteId: `inspire-sequence:${normalizeNtvSearchName(item.alias)}`')) throw new Error('V70 INSPIRE RoadLink components must share the stored-query sequence identity');
+  if (!source.includes("pathRouteId: idTopo ? `icv-cv05-toponimo:${idTopo}` : ''") || !source.includes('const discoveredVialIdSet = new Set(discoveredVialIds.map(value => String(value)))')
+    || !source.includes('if (!belongsToDiscoveredVial && !pathFeatureMatchesRequestedName(props, name, anchor) && !spatialReferenceFallback)')) {
+    throw new Error('V70 IGN must keep every national continuation segment belonging to a discovered Vial_id even when its label differs or is absent');
+  }
+  if (!source.includes('const identityParent = new Map()') || !source.includes('const unionIdentity = (first, second)')) {
+    throw new Error('V70 must unify route identities linked by overlapping cross-source geometries');
+  }
+  if (html.includes('./app.js?v=69') || !html.includes('./app.js?v=70') || !sw.includes('localizador-cv-shell-v70') || !sw.includes('./app.js?v=70')) {
+    throw new Error('V70 must update the PWA shell, app resource and service-worker cache version');
+  }
+
+  const featureStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
+  const featureEnd = source.indexOf('\nfunction getProperty(props, aliases)', featureStart);
+  const mergeStart = source.indexOf('function mergeConnectedLines(parts, tolerance = 3) {');
+  const mergeEnd = source.indexOf('\nfunction distance(a, b)', mergeStart);
+  const distanceStart = source.indexOf('function distance(a, b)', mergeEnd);
+  const distanceEnd = source.indexOf('\nfunction nearestPath', distanceStart);
+  const pointStart = source.indexOf('function pointAlongLine(coords, distanceFromStart) {');
+  const pointEnd = source.indexOf('\nfunction escapeCqlValue', pointStart);
+  const formatStart = source.indexOf('function formatPk(km) {');
+  const formatEnd = source.indexOf('\nfunction xmlLocalName', formatStart);
+  const helperStart = source.indexOf('function pathChainagePointFromPublishedStart(line, distanceMeters) {');
+  const helperEnd = source.indexOf('function canonicalPathProvinceName(value) {', helperStart);
+  const context = { Array, Number, String, Boolean, Map, Set, JSON, Math };
+  const code = [source.slice(featureStart, featureEnd), source.slice(mergeStart, mergeEnd),
+    source.slice(distanceStart, distanceEnd), source.slice(pointStart, pointEnd),
+    source.slice(formatStart, formatEnd), source.slice(helperStart, helperEnd),
+    'result = reconstructCompletePathCandidates;'].join('\n');
+  vm.runInNewContext(code, context);
+  const reconstruct = context.result;
+
+  // INSPIRE ordered route may contain separate RoadLink components; all must
+  // remain one selectable complete route record, without an invented bridge.
+  const nationalSequence = reconstruct([
+    {type:'path', name:'Camino intermunicipal', source:'IGN-CNIG · INSPIRE RoadLink', pathRouteId:'inspire-sequence:camino-intermunicipal', pathLine:[[780000,4210000],[780100,4210000]]},
+    {type:'path', name:'Camino intermunicipal', source:'IGN-CNIG · INSPIRE RoadLink', pathRouteId:'inspire-sequence:camino-intermunicipal', pathLine:[[781000,4210000],[781100,4210000]]}
+  ], 'Camino intermunicipal', null, {locationOnly:true});
+  if (nationalSequence.length !== 1 || nationalSequence[0].pathLines.length !== 2 || Math.abs(nationalSequence[0].pathLength - 200) > 0.1) {
+    throw new Error('V70 must return one complete selectable path when the same national sequence is published as multiple disconnected RoadLink components');
+  }
+
+  // A full INSPIRE geometry links municipal IGN ids that differ at the border.
+  const crossSourceIdentity = reconstruct([
+    {type:'path', name:'Camino unido', source:'IGN-CNIG · Caminos y sendas', pathRouteId:'ign-vial:municipio-a', pathLine:[[790000,4210000],[790100,4210000]]},
+    {type:'path', name:'Camino unido', source:'IGN-CNIG · Caminos y sendas', pathRouteId:'ign-vial:municipio-b', pathLine:[[790200,4210000],[790300,4210000]]},
+    {type:'path', name:'Camino unido', source:'IGN-CNIG / IDEE · INSPIRE RoadLink', pathRouteId:'inspire-sequence:camino-unido', pathLine:[[790000,4210000],[790100,4210000],[790200,4210000],[790300,4210000]]}
+  ], 'Camino unido', null, {locationOnly:true});
+  if (crossSourceIdentity.length !== 1 || Math.abs(crossSourceIdentity[0].pathLength - 300) > 0.5) {
+    throw new Error('V70 cross-source sequence geometry must merge different IGN Vial_id values into one complete path');
+  }
+
+  // Different national sequence identities with the same name must stay as
+  // two alternative paths if their geometries are genuinely separate.
+  const sameNameDistinctPaths = reconstruct([
+    {type:'path', name:'Camino homónimo', source:'IGN-CNIG / IDEE · INSPIRE RoadLink', pathRouteId:'inspire-sequence:homonimo-a', pathLine:[[800000,4210000],[800100,4210000]]},
+    {type:'path', name:'Camino homónimo', source:'IGN-CNIG / IDEE · INSPIRE RoadLink', pathRouteId:'inspire-sequence:homonimo-b', pathLine:[[801000,4210000],[801100,4210000]]}
+  ], 'Camino homónimo', null, {locationOnly:true});
+  if (sameNameDistinctPaths.length !== 2) throw new Error('V70 must keep genuinely distinct homonymous route sequences as separate choices');
+
+  console.log(JSON.stringify({
+    v70Cv05EnabledInManualPathSearch:true,
+    v70NationalInspireSequenceEnabled:true,
+    v70IgnoredMunicipalLabelChangesForKnownIgnVialIds:true,
+    v70DisconnectedNationalSequenceComponentsUnified:nationalSequence.length,
+    v70DifferentIgnIdsUnifiedByNationalRoute:crossSourceIdentity.length,
+    v70DistinctSameNameRoutesRemainSelectable:sameNameDistinctPaths.length
   }));
 }

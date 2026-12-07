@@ -5733,6 +5733,75 @@ async function fetchInspireRoadLinkSequence(requested) {
   throw new Error(`El WFS INSPIRE de transportes no devolvió el eje de «${requested}». ${errors.join(' | ')}`);
 }
 
+// IGR-RT / IDEE national transport network: sequenceByName returns the
+// ordered RoadLink sequence for a named route. It supplements the provincial
+// ICV Nomenclàtor and the IGN Caminos y sendas layer, and is especially useful
+// where a municipal boundary splits the regional layer into separate records.
+async function searchPathPkInspire(name, targetKm = 0, provinceFilter = '') {
+  const aliases = [...new Set([String(name || '').trim(), ...osmPathNameAliases(name)])]
+    .filter(Boolean).slice(0, 6);
+  const checks = await mapWithConcurrency(aliases, 2, async alias => {
+    try { return { alias, features: await fetchInspireRoadLinkSequence(alias) }; }
+    catch (error) { return { alias, features: [], error: error.message || String(error) }; }
+  });
+  const successful = checks.filter(item => item.features && item.features.length);
+  if (!successful.length) {
+    const detail = checks.map(item => `${item.alias}: ${item.error || 'sin geometría'}`).join(' | ');
+    throw new Error(`INSPIRE/IDEE no ha devuelto secuencias RoadLink para «${name}». ${detail}`);
+  }
+
+  const provisional = [];
+  for (const item of successful) {
+    const parts = [];
+    for (const feature of item.features) {
+      for (const rawPart of geometryLineParts(feature.geometry)) {
+        const line = cleanPathGeometryPart(rawPart.map(coord => transportPathCoordinateToUtm30(coord, { wkid: 25830 })));
+        if (line) parts.push(line);
+      }
+    }
+    const unique = new Map();
+    for (const line of parts) {
+      const key = pathPartCanonicalKey(line, 0.5);
+      if (!unique.has(key)) unique.set(key, line);
+    }
+    // INSPIRE publishes RoadLinks as an ordered route sequence. First join
+    // exact graph continuity, then use a conservative endpoint bridge for
+    // minor digitizing seams. Disconnected components remain separate unless
+    // another authoritative source supplies their missing continuation.
+    const connected = mergeConnectedLines([...unique.values()], 15);
+    for (const line of connected) {
+      const length = polylineLength(line);
+      if (length < 1 || length + 0.01 < Number(targetKm || 0) * 1000) continue;
+      const variant = pathChainagePointFromPublishedStart(line, Math.min(Number(targetKm || 0) * 1000, length));
+      if (!variant || !variant.xy) continue;
+      provisional.push({
+        xy: variant.xy,
+        point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
+        name,
+        pk: Number(targetKm || 0),
+        type: 'path',
+        source: 'IGN-CNIG / IDEE · IGR-RT · INSPIRE RoadLink sequenceByName',
+        layerName: 'wfs-inspire/transportes · tn-ro:RoadLink',
+        pathLength: length,
+        pathLine: line,
+        // sequenceByName entrega la secuencia ordenada de enlaces de un vial.
+        // Todas las piezas devueltas por esta misma consulta pertenecen a la
+        // misma identidad lógica aunque el WFS las exponga como componentes.
+        pathRouteId: `inspire-sequence:${normalizeNtvSearchName(item.alias)}`,
+        pathSequenceId: `inspire-sequence:${normalizeNtvSearchName(item.alias)}`,
+        segmentCount: item.features.length,
+        sequenceAlias: item.alias,
+        chainageDirection: variant.direction,
+        method: `Geometría de camino recuperada mediante la secuencia nacional INSPIRE RoadLink (${variant.direction}).`,
+        note: `Secuencia nacional de enlaces RoadLink para «${item.alias}». Se utiliza como fuente complementaria para recuperar tramos que la cartografía autonómica puede publicar por separado al cruzar límites municipales.`
+      });
+    }
+  }
+  const unique = uniquePathCandidatesByCoordinates(provisional, 3);
+  if (!unique.length) throw new Error(`INSPIRE/IDEE ha devuelto RoadLinks para «${name}», pero ninguna geometría lineal utilizable alcanza la longitud solicitada.`);
+  return unique;
+}
+
 async function searchRoadAxisInspire(requested, bracketMarkers, targetKm, pkFields) {
   const features = await fetchInspireRoadLinkSequence(requested);
   const located = locateRoadPointAtPk(features, bracketMarkers.map(marker => marker.feature), '', targetKm, pkFields, 40);
@@ -6458,7 +6527,7 @@ async function queryNtvArcgisWhere(where, requestedName) {
         && !layer.fieldNames.map(field => String(field).toLowerCase()).includes(requestedField)) continue;
       const pageSize = Math.min(1000, layer.maxRecordCount || 1000);
       let offset = 0;
-      for (let page = 0; page < 6; page++) {
+      for (let page = 0; page < 18; page++) {
         const params = new URLSearchParams({
           where,
           outFields: '*',
@@ -7025,10 +7094,11 @@ function snapPathLineEndpoints(lines, toleranceMeters = PATH_GEOMETRY_JOIN_TOLER
 function pathSourcePriority(candidate) {
   const source = String(candidate && candidate.source || '').toLowerCase();
   if (/icv/.test(source)) return 0;
-  if (/ign|cnig/.test(source)) return 1;
-  if (/openstreetmap|overpass/.test(source)) return 2;
-  if (/cartociudad/.test(source)) return 3;
-  return 4;
+  if (/inspire|roadlink|idee/.test(source)) return 1;
+  if (/ign|cnig/.test(source)) return 2;
+  if (/openstreetmap|overpass/.test(source)) return 3;
+  if (/cartociudad/.test(source)) return 4;
+  return 5;
 }
 
 function orientPathLineFromPublishedParts(line, originalParts, toleranceMeters = PATH_GEOMETRY_JOIN_TOLERANCE_METERS, partPriorities = []) {
@@ -7073,8 +7143,8 @@ function orientPathLineFromPublishedParts(line, originalParts, toleranceMeters =
 // administrativos y devolver secciones con extremos separados por pequeños
 // huecos de digitalización. Se reconstruye la continuidad por geometría y
 // dirección, sin utilizar el municipio ni el id de entidad como frontera.
-const PATH_MUNICIPAL_GAP_MAX_METERS = 220;
-const PATH_MUNICIPAL_GAP_MIN_ALIGNMENT = 0.65;
+const PATH_MUNICIPAL_GAP_MAX_METERS = 500;
+const PATH_MUNICIPAL_GAP_MIN_ALIGNMENT = 0.82;
 
 function pathEndpointOutwardVector(line, side) {
   if (!Array.isArray(line) || line.length < 2) return null;
@@ -7111,7 +7181,7 @@ function connectPathSegmentsAcrossMunicipalGaps(lines, maxGapMeters = PATH_MUNIC
       // The connector must continue away from the interior of both lines.
       // For a tiny seam, allow a sharper bend; for larger gaps require a
       // strongly aligned continuation to reject nearby parallel homonyms.
-      const minimumAlignment = gap <= 25 ? 0.15 : PATH_MUNICIPAL_GAP_MIN_ALIGNMENT;
+      const minimumAlignment = gap <= 40 ? 0.15 : PATH_MUNICIPAL_GAP_MIN_ALIGNMENT;
       if (alignA < minimumAlignment || alignB < minimumAlignment) continue;
       const score = gap + (1 - alignA) * 35 + (1 - alignB) * 35;
       options[i].push({ other: j, score, gap, alignA, alignB });
@@ -7141,6 +7211,28 @@ function connectPathSegmentsAcrossMunicipalGaps(lines, maxGapMeters = PATH_MUNIC
   return bridges;
 }
 
+function pathCandidateLineMatchesRoute(routeLine, candidateLine, toleranceMeters = 12) {
+  if (!Array.isArray(routeLine) || !Array.isArray(candidateLine)) return false;
+  return pathLinesRepresentSameRoute(routeLine, candidateLine)
+    || pathLineCoveredBy(routeLine, candidateLine, toleranceMeters)
+    || pathLineCoveredBy(candidateLine, routeLine, toleranceMeters);
+}
+
+function pathPointAlongComponents(lines, distanceMeters) {
+  let remaining = Math.max(0, Number(distanceMeters) || 0);
+  for (const line of lines || []) {
+    const length = polylineLength(line);
+    if (!length) continue;
+    if (remaining <= length) {
+      const xy = pointAlongLine(line, remaining);
+      return xy ? { xy, componentIndex: lines.indexOf(line), distanceOnComponent: remaining } : null;
+    }
+    remaining -= length;
+  }
+  const last = (lines || []).filter(line => Array.isArray(line) && line.length >= 2).slice(-1)[0];
+  return last ? { xy: last[last.length - 1].slice(0, 2), componentIndex: (lines || []).indexOf(last), distanceOnComponent: polylineLength(last) } : null;
+}
+
 function reconstructCompletePathCandidates(candidates, name, targetKm, options = {}) {
   const orderedCandidates = (candidates || []).filter(candidate =>
     candidate && candidate.type === 'path' && Array.isArray(candidate.pathLine) && candidate.pathLine.length >= 2
@@ -7161,60 +7253,109 @@ function reconstructCompletePathCandidates(candidates, name, targetKm, options =
   }
   if (!originalParts.length) throw new Error(`No hay geometrías lineales válidas para reconstruir «${name}».`);
 
-  // Elimina fragmentos que ya están íntegramente contenidos en una geometría
-  // más larga de otra fuente, pero conserva extensiones y recorridos distintos.
+  // Elimina fragmentos contenidos íntegramente en una geometría más larga.
+  // Se conservan las extensiones y los recorridos homónimos independientes.
   const partsByLength = originalParts.slice().sort((a, b) => polylineLength(b) - polylineLength(a));
   const usefulParts = [];
   for (const part of partsByLength) {
-    if (usefulParts.some(existing => pathLineCoveredBy(existing, part, 3.5))) continue;
+    if (usefulParts.some(existing => pathLineCoveredBy(existing, part, 8))) continue;
     usefulParts.push(part);
   }
 
-  // Primero se unen los extremos que ya coinciden y se resuelven los
-  // extremos que caen sobre el interior de otra sección. Después se buscan
-  // huecos municipales pequeños/medios mediante continuidad de tangentes y
-  // correspondencia mutua única; no se agrupan tramos solo por compartir nombre.
   const splitParts = splitPathLinesAtEndpointJunctions(usefulParts, PATH_GEOMETRY_JOIN_TOLERANCE_METERS);
   const uniqueSplitParts = deduplicateSplitPathParts(splitParts, 3.5);
   const snappedParts = snapPathLineEndpoints(uniqueSplitParts, PATH_GEOMETRY_JOIN_TOLERANCE_METERS);
   const municipalGapBridges = connectPathSegmentsAcrossMunicipalGaps(snappedParts);
   const mergeInput = [...snappedParts, ...municipalGapBridges.map(item => item.line)];
   const mergedLines = mergeConnectedLines(mergeInput, 0.5);
+
   const uniqueLines = [];
   for (const merged of mergedLines) {
     if (!merged || merged.length < 2 || polylineLength(merged) < 1) continue;
     if (uniqueLines.some(existing => pathLinesRepresentSameRoute(existing.line, merged))) continue;
     const orientation = orientPathLineFromPublishedParts(merged, originalParts, PATH_GEOMETRY_JOIN_TOLERANCE_METERS, originalPartPriorities);
-    uniqueLines.push({ line: orientation.line, orientationMethod: orientation.method });
+    const routeIds = [...new Set(orderedCandidates.filter(candidate => candidate.pathRouteId
+      && pathCandidateLineMatchesRoute(orientation.line, candidate.pathLine, 20))
+      .map(candidate => String(candidate.pathRouteId)))];
+    uniqueLines.push({ line: orientation.line, orientationMethod: orientation.method, routeIds });
+  }
+
+  // Consolida identidades enlazadas entre fuentes. Un camino puede cambiar
+  // de id_vial/ Vial_id al cruzar municipios; si una geometría de continuidad
+  // (por ejemplo la secuencia INSPIRE) enlaza ambos identificadores, se unen
+  // sus conjuntos. Así no se devuelve una ficha distinta por cada código local.
+  const identityParent = new Map();
+  const ensureIdentity = id => { if (!identityParent.has(id)) identityParent.set(id, id); };
+  const findIdentity = id => {
+    ensureIdentity(id);
+    const parent = identityParent.get(id);
+    if (parent === id) return id;
+    const root = findIdentity(parent);
+    identityParent.set(id, root);
+    return root;
+  };
+  const unionIdentity = (first, second) => {
+    const a = findIdentity(first), b = findIdentity(second);
+    if (a !== b) identityParent.set(b, a);
+  };
+  for (const item of uniqueLines) {
+    const ids = [...new Set((item.routeIds || []).filter(Boolean))];
+    ids.forEach(ensureIdentity);
+    for (let index = 1; index < ids.length; index++) unionIdentity(ids[0], ids[index]);
+  }
+
+  // Una identidad oficial o secuencia ordenada puede contener varios
+  // componentes publicados por separado. Se agrupan en una única ficha lógica
+  // (MultiLineString cuando la fuente omite el conector), nunca por municipio.
+  // No se dibujan enlaces rectos en huecos que ninguna fuente haya publicado.
+  const routeBundles = [];
+  const routeBundlesById = new Map();
+  for (const item of uniqueLines) {
+    const ids = [...new Set((item.routeIds || []).filter(Boolean))];
+    const routeId = ids.length ? findIdentity(ids[0]) : '';
+    if (!routeId) {
+      routeBundles.push({ routeId: '', routeIds: [], lines: [item.line], orientationMethod: item.orientationMethod });
+      continue;
+    }
+    let bundle = routeBundlesById.get(routeId);
+    if (!bundle) {
+      bundle = { routeId, routeIds: [], lines: [], orientationMethod: item.orientationMethod };
+      routeBundlesById.set(routeId, bundle);
+      routeBundles.push(bundle);
+    }
+    ids.forEach(id => { if (!bundle.routeIds.includes(id)) bundle.routeIds.push(id); });
+    if (!bundle.lines.some(line => pathLinesRepresentSameRoute(line, item.line))) bundle.lines.push(item.line);
   }
 
   const locationOnly = options.locationOnly === true || targetKm === null || targetKm === undefined;
   const targetMeters = locationOnly ? null : Number(targetKm) * 1000;
   const results = [];
-  for (const item of uniqueLines) {
-    const line = item.line;
-    const length = polylineLength(line);
-    if (!locationOnly && length + 0.01 < targetMeters) continue;
-    // En búsqueda manual de caminos se devuelve un punto representativo
-    // situado en el centro del recorrido completo. No se solicita ni calcula PK.
-    const locationAlongMeters = locationOnly ? length / 2 : Math.min(targetMeters, length);
-    const variant = pathChainagePointFromPublishedStart(line, locationAlongMeters);
+  for (const bundle of routeBundles) {
+    const routeLines = bundle.lines.slice().filter(line => Array.isArray(line) && line.length >= 2);
+    if (!routeLines.length) continue;
+    const pathLength = routeLines.reduce((sum, line) => sum + polylineLength(line), 0);
+    if (!locationOnly && pathLength + 0.01 < targetMeters) continue;
+    const locationAlongMeters = locationOnly ? pathLength / 2 : Math.min(targetMeters, pathLength);
+    const variant = pathPointAlongComponents(routeLines, locationAlongMeters);
     if (!variant || !variant.xy) continue;
     const point = utm30ToLonLat(variant.xy[0], variant.xy[1]);
     const related = orderedCandidates.filter(candidate => Array.isArray(candidate.pathLine)
-      && (pathLineCoveredBy(line, candidate.pathLine, 10)
-        || pathLineCoveredBy(candidate.pathLine, line, 10)
-        || pathLinesRepresentSameRoute(line, candidate.pathLine)));
+      && (routeLines.some(line => pathCandidateLineMatchesRoute(line, candidate.pathLine, 20))
+        || (bundle.routeIds || []).includes(String(candidate.pathRouteId || ''))));
     const base = related[0] || orderedCandidates[0];
-    const lineBridges = municipalGapBridges.filter(bridge => {
+    const lineBridges = municipalGapBridges.filter(bridge => routeLines.some(line => {
       const midpoint = [(bridge.line[0][0] + bridge.line[1][0]) / 2, (bridge.line[0][1] + bridge.line[1][1]) / 2];
       const projection = projectOnLine(midpoint, line);
       return Boolean(projection && projection.distance <= 1.5);
-    });
+    }));
     const inferredGapMeters = lineBridges.reduce((sum, bridge) => sum + bridge.gapMeters, 0);
     const sources = [...new Set(related.map(candidate => candidate.source).filter(Boolean))];
     const sourceLabel = sources.length ? sources.join(' + ') : base.source;
     const sourcePartCount = related.reduce((sum, candidate) => sum + Number(candidate.segmentCount || 1), 0);
+    const primaryLine = routeLines.slice().sort((a, b) => polylineLength(b) - polylineLength(a))[0];
+    const firstLine = routeLines[0];
+    const lastLine = routeLines[routeLines.length - 1];
+    const allPublishedParts = routeLines.length > 1;
     results.push({
       ...base,
       name: name || base.name,
@@ -7223,29 +7364,33 @@ function reconstructCompletePathCandidates(candidates, name, targetKm, options =
       pathLocationMode: locationOnly,
       pathLocationAlongMeters: locationOnly ? locationAlongMeters : null,
       type: 'path',
-      pathLine: line,
-      pathLength: length,
+      pathLine: primaryLine,
+      pathLines: routeLines,
+      pathLength,
       segmentCount: Math.max(sourcePartCount, usefulParts.length),
       source: sourceLabel,
-      pathStartXY: line[0].slice(0, 2),
-      pathEndXY: line[line.length - 1].slice(0, 2),
-      pathStartLonLat: utm30ToLonLat(line[0][0], line[0][1]),
-      pathEndLonLat: utm30ToLonLat(line[line.length - 1][0], line[line.length - 1][1]),
-      pathOriginMethod: item.orientationMethod,
+      pathRouteId: (bundle.routeIds || []).join(' | ') || base.pathRouteId || '',
+      pathRouteIds: bundle.routeIds || [],
+      pathStartXY: firstLine[0].slice(0, 2),
+      pathEndXY: lastLine[lastLine.length - 1].slice(0, 2),
+      pathStartLonLat: utm30ToLonLat(firstLine[0][0], firstLine[0][1]),
+      pathEndLonLat: utm30ToLonLat(lastLine[lastLine.length - 1][0], lastLine[lastLine.length - 1][1]),
+      pathOriginMethod: bundle.orientationMethod,
       pathGeometryUnified: true,
+      pathDisconnectedPartsCount: routeLines.length,
       pathReconstructedAcrossMunicipalGaps: lineBridges.length > 0,
       pathInferredGapCount: lineBridges.length,
       pathInferredGapMeters: inferredGapMeters,
-      chainageDirection: variant.direction,
+      chainageDirection: 'Medición acumulada desde el inicio geométrico del recorrido publicado',
       method: locationOnly
-        ? `Ubicación representativa situada en el punto medio del recorrido completo (${item.orientationMethod}); no se ha calculado ningún punto kilométrico.`
-        : `PK geométrico orientativo ${formatPk(targetKm)} medido desde el primer extremo de la geometría completa (${item.orientationMethod}); no es un PK oficial`,
-      note: `${locationOnly ? 'La ubicación señalada es el punto medio geométrico del recorrido completo y se ofrece únicamente como referencia para situar el camino; no representa un PK. ' : ''}Se han reconstruido las secciones del mismo recorrido en una única geometría (${usefulParts.length} líneas fuente y ${uniqueSplitParts.length} piezas topológicas únicas; ${length.toFixed(1)} m de longitud total).${lineBridges.length ? ` Se han cosido ${lineBridges.length} hueco(s) de continuidad cartográfica, con ${inferredGapMeters.toFixed(1)} m de unión geométrica inferida; estos pequeños conectores no son trazado oficial publicado.` : ''} El origen del trazado se ha determinado mediante ${item.orientationMethod}.`
+        ? `Ubicación representativa situada a mitad de la longitud acumulada del recorrido completo (${bundle.orientationMethod}); no se ha calculado ningún punto kilométrico.`
+        : `PK geométrico orientativo ${formatPk(targetKm)} medido desde el primer extremo de la geometría completa (${bundle.orientationMethod}); no es un PK oficial`,
+      note: `${locationOnly ? 'La ubicación señalada es el punto medio geométrico del recorrido completo y se ofrece únicamente como referencia para situar el camino; no representa un PK. ' : ''}Se han consolidado las secciones del mismo itinerario en una única ficha (${usefulParts.length} líneas fuente y ${uniqueSplitParts.length} piezas topológicas únicas; ${pathLength.toFixed(1)} m de longitud total).${allPublishedParts ? ` La identidad oficial ${bundle.routeId} contiene ${routeLines.length} componentes lineales separados en los datos publicados; se presentan juntos como una única geometría MultiLineString y no se ha inventado trazado entre ellos.` : ''}${lineBridges.length ? ` Se han cosido ${lineBridges.length} hueco(s) de continuidad cartográfica, con ${inferredGapMeters.toFixed(1)} m de unión geométrica inferida; estos pequeños conectores no son trazado oficial publicado.` : ''} El origen del trazado se ha determinado mediante ${bundle.orientationMethod}.`
     });
   }
   if (!results.length) {
     const longest = Math.max(...uniqueLines.map(item => polylineLength(item.line)), 0);
-    throw new Error(`Se han reconstruido ${uniqueLines.length} recorrido(s) para «${name}», pero ninguno alcanza el PK ${formatPk(targetKm)} desde el extremo inicial determinado. La longitud máxima reconstruida es ${(longest / 1000).toFixed(3)} km. Comprueba el sentido de inicio y la provincia seleccionada.`);
+    throw new Error(`Se han reconstruido ${uniqueLines.length} componente(s) para «${name}», pero ninguno alcanza el PK ${formatPk(targetKm)} desde el extremo inicial determinado. La longitud máxima reconstruida es ${(longest / 1000).toFixed(3)} km.`);
   }
   return results;
 }
@@ -7741,6 +7886,36 @@ async function fetchCv05NamedPathFeatures(requestedName) {
   return { layer, features: unique };
 }
 
+// CV05: fuente autonómica de detalle 1:5.000. En la búsqueda manual de
+// caminos solo se recuperan sus líneas: no se calcula PK ni se filtra cada
+// sección por municipio/provincia. La selección provincial se aplica después
+// sobre la geometría reconstruida y su cobertura administrativa completa.
+async function searchPathGeometryCv05(name) {
+  const { layer, features } = await fetchCv05NamedPathFeatures(name);
+  const candidates = [];
+  for (const feature of features) {
+    const props = feature.properties || {};
+    const names = cv05FeatureNameVariants(props);
+    const actualName = names.find(value => ntvSearchNameMatches(value, name)) || name;
+    const idTopo = String(getProperty(props, ['ID_TOPO', 'id_topo']) || '').trim();
+    const ficha = normalizeCv05Fichas(getProperty(props, ['FICHA']));
+    for (const rawPart of geometryLineParts(feature.geometry)) {
+      const line = cleanPathGeometryPart(rawPart);
+      if (!line || polylineLength(line) < 1) continue;
+      candidates.push({
+        type: 'path', name: actualName, officialFeatureName: actualName,
+        source: 'ICV · Cartografía oficial CV05 (1:5.000) · CV05ComuRed',
+        layerName: layer.name, toponymId: idTopo, featureClass: ficha,
+        pathLine: line, segmentCount: 1,
+        pathRouteId: idTopo ? `icv-cv05-toponimo:${idTopo}` : '',
+        note: 'Tramo lineal recuperado de la cartografía oficial CV05 1:5.000. Se incorpora a la reconstrucción intermunicipal junto con las fuentes IGN/INSPIRE; el municipio no se utiliza como límite del camino.'
+      });
+    }
+  }
+  if (!candidates.length) throw new Error(`CV05ComuRed no ha devuelto tramos lineales utilizables para «${name}».`);
+  return candidates;
+}
+
 async function cv05FeatureHasProvincePart(feature, provinceFilter) {
   if (!provinceFilter) return true;
   const query = normalizeSearchName(provinceFilter);
@@ -8047,39 +8222,54 @@ async function municipalityBoundsByName(municipalityFilter) {
   };
 }
 
-function buildOverpassNamedWayQueries(name, municipalityFilter = '', bounds = null, officialAnchor = null) {
+function overpassProvinceNamePattern(provinceFilter) {
+  const province = canonicalPathProvinceName(provinceFilter);
+  if (province === 'Alicante') return '(Alicante|Alacant|Provincia de Alicante|Provincia de Alacant)';
+  if (province === 'Castellón') return '(Castellón|Castellon|Castello|Castelló|Provincia de Castellón|Provincia de Castelló)';
+  if (province === 'Valencia') return '(Valencia|València|Provincia de Valencia|Provincia de València)';
+  return province ? escapeOverpassRegex(province) : '';
+}
+
+function buildOverpassNamedWayQueries(name, municipalityFilter = '', bounds = null, officialAnchor = null, provinceFilter = '') {
   const aliases = osmPathNameAliases(name);
   const nameRegex = `^(${aliases.map(escapeOverpassRegex).join('|')})$`;
   const fields = ['name', 'name:es', 'name:ca', 'alt_name', 'official_name', 'loc_name', 'old_name'];
-  // Para nombres genéricos se conserva la consulta regional; el camino Raso
-  // se busca localmente alrededor de la referencia UTM oficial publicada.
   const region = bounds || { south: 37.0, west: -1.65, north: 40.95, east: 0.65 };
   const toQuery = (box, kind, timeoutSeconds) => {
     const south = Number(box.south).toFixed(6), west = Number(box.west).toFixed(6);
     const north = Number(box.north).toFixed(6), east = Number(box.east).toFixed(6);
-    const clauses = fields.map(field => `way(${south},${west},${north},${east})[\"${field}\"~\"${nameRegex}\",i];`).join('');
-    return { kind, query: `[out:json][timeout:${timeoutSeconds}][maxsize:50000000];(${clauses});out body geom;` };
+    const clauses = fields.map(field => `way(${south},${west},${north},${east})["${field}"~"${nameRegex}",i];`).join('');
+    return { kind, query: `[out:json][timeout:${timeoutSeconds}][maxsize:100000000];(${clauses});out body geom;` };
   };
   const queries = [];
   if (officialAnchor && Array.isArray(officialAnchor.xy)) {
     const radiusMeters = 3000;
     const radiusClauses = pathReferencePoints(officialAnchor).map(reference => {
       const center = utm30ToLonLat(reference.xy[0], reference.xy[1]);
-      return fields.map(field => `way(around:${radiusMeters},${center[1].toFixed(6)},${center[0].toFixed(6)})[\"${field}\"~\"raso\",i];`).join('');
+      return fields.map(field => `way(around:${radiusMeters},${center[1].toFixed(6)},${center[0].toFixed(6)})["${field}"~"${nameRegex}",i];`).join('');
     }).join('');
-    queries.push({ kind: 'documented-local-reference', query: `[out:json][timeout:20][maxsize:50000000];(${radiusClauses});out body geom;` });
+    queries.push({ kind: 'documented-local-reference', query: `[out:json][timeout:20][maxsize:100000000];(${radiusClauses});out body geom;` });
   }
-  // A full-CV query is only used for generic names. For the documented Raso
-  // the official anchor and Nominatim provide the local lookup; a regional
-  // Overpass rectangle would waste time and return irrelevant homonyms.
-  if (!officialAnchor) queries.push(toQuery(region, 'comunitat-valenciana-exact-name', 18));
+  const provincePattern = overpassProvinceNamePattern(provinceFilter);
+  if (provincePattern) {
+    // OSM stores Spanish provinces as administrative areas (normally
+    // admin_level=6). Querying the selected province finds all same-name way
+    // sections inside it; each returned way includes its complete geometry,
+    // even when that geometry extends across a municipal boundary.
+    const areaName = provincePattern;
+    const namedWays = fields.map(field => `way(area.searchProvince)["${field}"~"${nameRegex}",i];`).join('');
+    const query = `[out:json][timeout:28][maxsize:100000000];area["boundary"="administrative"]["admin_level"="6"]["name"~"${areaName}",i]->.searchProvince;(${namedWays});out body geom;`;
+    queries.push({ kind: `provincia-${provinceFilter}`, query });
+  } else if (!officialAnchor) {
+    queries.push(toQuery(region, 'comunitat-valenciana-exact-name', 25));
+  }
   return queries;
 }
 
 async function searchPathPkOsm(name, targetKm, provinceFilter = '', useLocalAnchor = true) {
   const errors = [];
   const officialAnchor = useLocalAnchor ? osmPathOfficialReferenceAnchor(name) : null;
-  const queryVariants = buildOverpassNamedWayQueries(name, '', null, officialAnchor);
+  const queryVariants = buildOverpassNamedWayQueries(name, '', null, officialAnchor, provinceFilter);
   const endpoints = [
     'https://overpass-api.de/api/interpreter',
     'https://overpass.kumi.systems/api/interpreter',
@@ -8113,7 +8303,7 @@ async function searchPathPkOsm(name, targetKm, provinceFilter = '', useLocalAnch
         });
         const merged = new Map(ways.map(way => [String(way.id), way]));
         returned.forEach(way => merged.set(String(way.id), way));
-        ways = [...merged.values()].slice(0, 120);
+        ways = [...merged.values()];
         if (!returned.length) errors.push(`${endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass'} (${variant.kind}): no ha devuelto vías con el nombre exacto y una clase compatible.`);
       } catch (error) {
         errors.push(`${endpoint.includes('kumi') ? 'Overpass Kumi' : 'Overpass'} (${variant.kind}): ${error.message || error}`);
@@ -8338,7 +8528,7 @@ async function searchPathPkCartoCiudad(name, targetKm, provinceFilter = '', useL
   }
   if (!matching.length) throw new Error(`CartoCiudad no ha devuelto candidatos lineales exactos para «${name}».`);
 
-  const fetchedGroups = await mapWithConcurrency(matching.slice(0, 10), 4, async candidate => {
+  const fetchedGroups = await mapWithConcurrency(matching, 4, async candidate => {
     try {
       const features = await fetchCartoCiudadFeatureGeometry(candidate);
       return { candidate, parts: features.flatMap(feature => geometryLineParts(feature.geometry)) };
@@ -8499,45 +8689,128 @@ function ignPathFeatureToGeoJson(feature, index, fallbackSpatialReference = null
       : { type: 'MultiLineString', coordinates: parts }
   };
 }
-async function queryIgnCaminosLayer(name, officialAnchor, exactNameOnly = true, searchDistanceOverride = null, timeoutMs = 16000) {
-  const normalized = normalizeSearchName(name).toUpperCase();
-  const tokens = normalized.split(' ').filter(token => token.length >= 4 && !['CAMINO','CAMINOS','CAMI','CAMINS','SENDA','SENDAS','PISTA'].includes(token));
-  const token = tokens.sort((a, b) => b.length - a.length)[0] || normalized;
-  const nameWhere = `Clase = 'Camino' AND (UPPER(Vial_Nombre) LIKE '%${escapeArcgisSqlLiteral(token)}%' OR UPPER(Vial_Nombre_alt) LIKE '%${escapeArcgisSqlLiteral(token)}%')`;
-  const params = new URLSearchParams({
-    where: exactNameOnly ? nameWhere : "Clase = 'Camino'",
-    outFields: 'id_tramo,OBJECTID,CCAA,Provincia,Vial_id,Vial_Nombre,Vial_Nombre_alt,Titular,Clase,Situacion,Estadofis,Firme,Fuente,SHAPE_Length',
-    returnGeometry: 'true',
-    outSR: '25830',
-    resultRecordCount: '2000',
-    returnExceededLimitFeatures: 'true',
-    returnZ: 'false',
-    returnM: 'false',
-    orderByFields: 'OBJECTID',
-    f: 'json'
-  });
-  if (officialAnchor) {
-    params.set('geometry', JSON.stringify({
-      x: officialAnchor.xy[0], y: officialAnchor.xy[1], spatialReference: { wkid: 25830 }
-    }));
-    params.set('geometryType', 'esriGeometryPoint');
-    params.set('inSR', '25830');
-    params.set('spatialRel', 'esriSpatialRelIntersects');
-    const searchDistance = Number(searchDistanceOverride);
-    params.set('distance', Number.isFinite(searchDistance) && searchDistance > 0
-      ? String(Math.round(searchDistance)) : (exactNameOnly ? '5000' : '2500'));
-    params.set('units', 'esriSRUnit_Meter');
-  } else {
-    // For ordinary searches, use a distinctive toponym token globally.
-    params.set('where', nameWhere);
-  }
-  const { response, data } = await fetchJsonWithTimeout(`${IGN_CAMINOS_LAYER_QUERY}?${params.toString()}`, {
+function ignProvinceWhere(provinceFilter) {
+  const province = canonicalPathProvinceName(provinceFilter);
+  if (!province) return '';
+  const aliases = province === 'Alicante' ? ['ALICANTE', 'ALACANT']
+    : province === 'Castellón' ? ['CASTELLON', 'CASTELLO', 'CASTELLÓ']
+      : province === 'Valencia' ? ['VALENCIA', 'VALÈNCIA'] : [province.toUpperCase()];
+  return `(${aliases.map(value => `UPPER(Provincia) LIKE '%${escapeArcgisSqlLiteral(value)}%'`).join(' OR ')})`;
+}
+
+async function queryIgnPathFeaturesByWhere(where, spatialParams = {}, timeoutMs = 16000) {
+  const endpoint = IGN_CAMINOS_LAYER_QUERY;
+  const outFields = 'id_tramo,OBJECTID,CCAA,Provincia,Vial_id,Vial_Nombre,Vial_Nombre_alt,Titular,Clase,Situacion,Estadofis,Firme,Fuente,SHAPE_Length';
+  const base = new URLSearchParams({ where, f: 'json' });
+  Object.entries(spatialParams || {}).forEach(([key, value]) => base.set(key, String(value)));
+  const idsParams = new URLSearchParams(base);
+  idsParams.set('returnIdsOnly', 'true');
+  idsParams.set('returnGeometry', 'false');
+  const { response: idsResponse, data: idsData } = await fetchJsonWithTimeout(`${endpoint}?${idsParams.toString()}`, {
     method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
-  }, timeoutMs, 'Red de caminos y sendas IGN-CNIG');
-  if (!response.ok) throw new Error(`IGN Caminos y sendas HTTP ${response.status}`);
-  if (data.error) throw new Error(data.error.message || 'El servicio IGN de caminos devolvió un error.');
-  const features = (data.features || []).map((feature, index) => ignPathFeatureToGeoJson(feature, index, data.spatialReference || null)).filter(Boolean);
-  return features;
+  }, timeoutMs, 'Identificadores IGN de caminos');
+  if (!idsResponse.ok || idsData.error) throw new Error(idsData.error && idsData.error.message || `IGN Caminos y sendas HTTP ${idsResponse.status}`);
+
+  const parseRows = (rows, spatialReference) => (rows || [])
+    .map((feature, index) => ignPathFeatureToGeoJson(feature, index, spatialReference || null))
+    .filter(Boolean);
+  let features = [];
+  const objectIds = Array.isArray(idsData.objectIds) ? idsData.objectIds : [];
+  if (objectIds.length) {
+    // ArcGIS devuelve todos los ObjectIDs por separado de su límite de 2.000
+    // entidades. Recuperarlos por lotes evita perder secciones municipales al
+    // alcanzar el límite de transferencia de la capa nacional.
+    const maximumIds = 30000;
+    if (objectIds.length > maximumIds) {
+      throw new Error(`La consulta nacional devuelve ${objectIds.length} tramos; supera el límite seguro de ${maximumIds}. Acota la búsqueda por provincia.`);
+    }
+    const batches = [];
+    for (let offset = 0; offset < objectIds.length; offset += 250) batches.push(objectIds.slice(offset, offset + 250));
+    const fetched = await mapWithConcurrency(batches, 3, async batch => {
+      const params = new URLSearchParams(base);
+      params.set('objectIds', batch.join(','));
+      params.set('outFields', outFields);
+      params.set('returnGeometry', 'true');
+      params.set('outSR', '25830');
+      params.set('returnZ', 'false');
+      params.set('returnM', 'false');
+      const { response, data } = await fetchJsonWithTimeout(`${endpoint}?${params.toString()}`, {
+        method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+      }, Math.min(timeoutMs, 12000), 'Geometría IGN de caminos');
+      if (!response.ok || data.error) throw new Error(data.error && data.error.message || `IGN geometría HTTP ${response.status}`);
+      return parseRows(data.features, data.spatialReference);
+    });
+    features = fetched.flat();
+  } else {
+    // Respaldo para servidores ArcGIS que no admitan returnIdsOnly. Paginamos
+    // explícitamente y no aceptamos una única página truncada de 2.000 filas.
+    const pageSize = 1000;
+    for (let page = 0; page < 30; page++) {
+      const params = new URLSearchParams(base);
+      params.set('outFields', outFields);
+      params.set('returnGeometry', 'true');
+      params.set('outSR', '25830');
+      params.set('returnZ', 'false');
+      params.set('returnM', 'false');
+      params.set('resultOffset', String(page * pageSize));
+      params.set('resultRecordCount', String(pageSize));
+      const { response, data } = await fetchJsonWithTimeout(`${endpoint}?${params.toString()}`, {
+        method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store'
+      }, timeoutMs, 'Geometría IGN de caminos paginada');
+      if (!response.ok || data.error) throw new Error(data.error && data.error.message || `IGN geometría HTTP ${response.status}`);
+      const rows = parseRows(data.features, data.spatialReference);
+      features.push(...rows);
+      if (!data.exceededTransferLimit && rows.length < pageSize) break;
+      if (page === 29) throw new Error('La consulta paginada de IGN alcanzó 30 páginas; no se devolverá una geometría parcial como si fuera completa.');
+    }
+  }
+  const unique = new Map();
+  for (const feature of features) {
+    const props = feature.properties || {};
+    const id = String(props.OBJECTID || props.id_tramo || feature.id || '');
+    const key = id || pathPartCanonicalKey(geometryLineParts(feature.geometry)[0] || [], 0.5);
+    if (!unique.has(key)) unique.set(key, feature);
+  }
+  return [...unique.values()];
+}
+
+async function queryIgnCaminosLayer(name, officialAnchor, exactNameOnly = true, searchDistanceOverride = null, timeoutMs = 16000, provinceFilter = '') {
+  const aliases = [...new Set([String(name || '').trim(), ...osmPathNameAliases(name)])].filter(Boolean);
+  const nameClauses = aliases.map(alias => {
+    const token = escapeArcgisSqlLiteral(alias.toUpperCase());
+    return `(UPPER(Vial_Nombre) LIKE '%${token}%' OR UPPER(Vial_Nombre_alt) LIKE '%${token}%')`;
+  });
+  const nameWhere = `Clase = 'Camino' AND (${nameClauses.join(' OR ')})`;
+  const provinceWhere = ignProvinceWhere(provinceFilter);
+  const where = [exactNameOnly ? nameWhere : "Clase = 'Camino'", provinceWhere].filter(Boolean).join(' AND ');
+  const spatialParams = {};
+  if (officialAnchor) {
+    spatialParams.geometry = JSON.stringify({
+      x: officialAnchor.xy[0], y: officialAnchor.xy[1], spatialReference: { wkid: 25830 }
+    });
+    spatialParams.geometryType = 'esriGeometryPoint';
+    spatialParams.inSR = '25830';
+    spatialParams.spatialRel = 'esriSpatialRelIntersects';
+    const searchDistance = Number(searchDistanceOverride);
+    spatialParams.distance = Number.isFinite(searchDistance) && searchDistance > 0
+      ? String(Math.round(searchDistance)) : (exactNameOnly ? '5000' : '2500');
+    spatialParams.units = 'esriSRUnit_Meter';
+  }
+  return queryIgnPathFeaturesByWhere(where, spatialParams, timeoutMs);
+}
+
+async function queryIgnCaminosByVialIds(vialIds, timeoutMs = 18000) {
+  const ids = [...new Set((vialIds || []).map(value => String(value || '').trim()).filter(value => /^[A-Za-z0-9_.-]+$/.test(value)))];
+  if (!ids.length) return [];
+  const all = [];
+  for (let offset = 0; offset < ids.length; offset += 40) {
+    const batch = ids.slice(offset, offset + 40);
+    const values = batch.map(value => `'${escapeArcgisSqlLiteral(value)}'`).join(',');
+    const where = `Clase = 'Camino' AND Vial_id IN (${values})`;
+    const recovered = await queryIgnPathFeaturesByWhere(where, {}, timeoutMs);
+    all.push(...recovered);
+  }
+  return uniqueFeaturesByGeometry(all);
 }
 
 function addReferenceChainageCandidates(line, anchor, distanceMeters) {
@@ -8592,16 +8865,46 @@ async function searchPathPkIgnTransport(name, targetKm, provinceFilter = '', use
   const anchor = useLocalAnchor ? osmPathOfficialReferenceAnchor(name) : null;
   let features = [];
   try {
-    features = await queryIgnCaminosLayer(name, anchor, true);
+    features = await queryIgnCaminosLayer(name, anchor, true, null, 16000, provinceFilter);
   } catch (error) {
     throw new Error(`IGN Caminos y sendas: ${error.message || String(error)}`);
   }
+  // El filtro provincial localiza qué itinerarios del nombre solicitado
+  // atraviesan la provincia. Después se recuperan TODOS los tramos nacionales
+  // asociados a cada Vial_id, sin filtrar por municipio ni provincia: así la
+  // geometría puede continuar más allá del límite administrativo seleccionado.
+  const discoveredVialIds = [...new Set(features.map(feature => String(getProperty(feature.properties || {}, ['Vial_id', 'vial_id']) || '').trim()).filter(value => /^[A-Za-z0-9_.-]+$/.test(value)))];
+  if (discoveredVialIds.length) {
+    try {
+      const completeVialFeatures = await queryIgnCaminosByVialIds(discoveredVialIds, 18000);
+      if (completeVialFeatures.length) {
+        const byId = new Map();
+        [...features, ...completeVialFeatures].forEach((feature, index) => {
+          const props = feature.properties || {};
+          const key = String(props.OBJECTID || props.id_tramo || feature.id || `${index}`);
+          if (!byId.has(key)) byId.set(key, feature);
+        });
+        features = [...byId.values()];
+      }
+    } catch (error) {
+      // Mantener las entidades semilla, pero conservar el motivo para que no
+      // se afirme que se ha recuperado una secuencia nacional completa.
+      console.warn('IGN Caminos: no se pudo ampliar la geometría por Vial_id', error);
+    }
+  }
+  const discoveredVialIdSet = new Set(discoveredVialIds.map(value => String(value)));
   features = features.filter(feature => {
     const props = feature.properties || {};
     const classValue = normalizeSearchName(getProperty(props, ['Clase', 'class']) || 'Camino');
     if (classValue && classValue !== 'camino') return false;
-    if (!pathFeatureMatchesRequestedName(props, name, anchor)) return false;
-    if (anchor) {
+    const vialId = String(getProperty(props, ['Vial_id', 'vial_id']) || '').trim();
+    // La consulta semilla ya ha validado el nombre y la provincia. Una vez
+    // identificado su Vial_id, TODOS los tramos nacionales de ese itinerario
+    // son válidos aunque el segmento de otro municipio tenga el nombre vacío,
+    // abreviado o una variante local, y aunque esté lejos del punto de anclaje.
+    const belongsToDiscoveredVial = Boolean(vialId && discoveredVialIdSet.has(vialId));
+    if (!belongsToDiscoveredVial && !pathFeatureMatchesRequestedName(props, name, anchor) && !spatialReferenceFallback) return false;
+    if (anchor && !belongsToDiscoveredVial) {
       const hasDocumentedControl = geometryLineParts(feature.geometry).some(part => {
         const line = part.map(coord => transportPathCoordinateToUtm30(coord)).filter(Boolean);
         const projection = line.length >= 2 ? bestPathReferenceProjection(line, anchor) : null;
@@ -8647,13 +8950,12 @@ async function searchPathPkIgnTransport(name, targetKm, provinceFilter = '', use
     const props = feature.properties || {};
     const names = pathFeatureNamesFromProperties(props);
     const actualName = names.find(candidate => osmNameMatchesRequested(candidate, name)) || name;
-    const vialId = String(getProperty(props, ['Vial_id', 'id_tramo', 'OBJECTID']) || feature.id || '').trim();
-    // Un mismo camino puede estar fragmentado por tramos con distintos Vial_id
-    // o etiquetas alternativas. Se agrupa por el topónimo solicitado y solo
-    // se unen líneas que realmente conectan; los componentes aislados siguen
-    // separados y deben pasar el contraste con los puntos documentales.
-    const groupKey = normalizeNtvSearchName(name);
-    if (!groups.has(groupKey)) groups.set(groupKey, { vialIds: new Set(), name: actualName, features: [], parts: [] });
+    const vialId = String(getProperty(props, ['Vial_id', 'vial_id']) || '').trim();
+    // Vial_id representa la identidad del itinerario en la red nacional. Se
+    // agrupan sus secciones de todos los municipios antes de reconstruir la
+    // geometría; OBJECTID/id_tramo nunca se utiliza como límite del camino.
+    const groupKey = vialId ? `ign-vial:${vialId}` : `ign-name:${normalizeNtvSearchName(name)}`;
+    if (!groups.has(groupKey)) groups.set(groupKey, { routeIdentity: vialId ? groupKey : '', vialIds: new Set(), name: actualName, features: [], parts: [] });
     const group = groups.get(groupKey);
     if (vialId) group.vialIds.add(vialId);
     group.features.push(feature);
@@ -8684,6 +8986,7 @@ async function searchPathPkIgnTransport(name, targetKm, provinceFilter = '', use
             : 'IGN-CNIG · Red de Transportes · Caminos y sendas',
           layerName: 'RT/igr_rt_viario/MapServer/7 · Caminos y sendas',
           vialId: [...group.vialIds].join(', '),
+          pathRouteId: group.routeIdentity || '',
           pathLength: length, pathLine: line,
           segmentCount: group.features.length,
           chainageDirection: variant.direction,
@@ -8730,10 +9033,12 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
 
   if (hasOfficialLocalAnchor) {
     const broadChecks = await Promise.allSettled([
-      searchPathPkIgnTransport(name, geometryKm, '', false),
+      searchPathPkIgnTransport(name, geometryKm, provinceFilter, false),
       searchPathPkNtv(name, geometryKm, '', false),
       searchPathPkOsm(name, geometryKm, '', false),
-      searchPathPkCartoCiudad(name, geometryKm, '', false)
+      searchPathPkCartoCiudad(name, geometryKm, '', false),
+      searchPathPkInspire(name, geometryKm, ''),
+      searchPathGeometryCv05(name)
     ]);
     const broadSuccesses = broadChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || []);
     broadChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Búsqueda general de caminos: ${item.reason && item.reason.message || item.reason}`));
@@ -8748,7 +9053,7 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
       const allowsAlicanteAnchor = !selectedProvinceKey || selectedProvinceKey.includes('alicante') || selectedProvinceKey.includes('alacant');
       if (allowsAlicanteAnchor) {
         const localChecks = await Promise.allSettled([
-          searchPathPkIgnTransport(name, geometryKm, '', true),
+          searchPathPkIgnTransport(name, geometryKm, provinceFilter, true),
           searchPathPkNominatim(name, geometryKm, '', true),
           searchPathPkOsm(name, geometryKm, '', true),
           searchPathPkCartoCiudad(name, geometryKm, '', true)
@@ -8764,10 +9069,12 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
   // criterios se aplican al recorrido ya reconstruido.
   if (!hasOfficialLocalAnchor) {
     const generalChecks = await Promise.allSettled([
-      searchPathPkIgnTransport(name, geometryKm, '', false),
+      searchPathPkIgnTransport(name, geometryKm, provinceFilter, false),
       searchPathPkCartoCiudad(name, geometryKm, '', false),
       searchPathPkNtv(name, geometryKm, '', false),
-      searchPathPkOsm(name, geometryKm, '', false)
+      searchPathPkOsm(name, geometryKm, '', false),
+      searchPathPkInspire(name, geometryKm, ''),
+      searchPathGeometryCv05(name)
     ]);
     collected.push(...generalChecks.filter(item => item.status === 'fulfilled').flatMap(item => item.value || []));
     generalChecks.filter(item => item.status === 'rejected').forEach(item => sourceErrors.push(`Fuente cartográfica: ${item.reason && item.reason.message || item.reason}`));
@@ -8796,7 +9103,6 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
         if (!groups.has(key)) groups.set(key, { vialId, features: [], name: getPathFeatureName(props, name) || name });
         groups.get(key).features.push(feature);
       }
-      const completeFeatures = [];
       for (const group of groups.values()) {
         let recovered = group.features;
         if (group.vialId) {
@@ -8806,36 +9112,36 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
             if (pathOnly.length) recovered = pathOnly;
           } catch (_) { /* conserva los tramos recuperados por nombre */ }
         }
-        completeFeatures.push(...recovered);
-      }
-      const uniqueParts = new Map();
-      for (const feature of completeFeatures) {
-        for (const rawPart of geometryLineParts(feature.geometry)) {
-          const part = cleanPathGeometryPart(rawPart);
-          if (!part) continue;
-          const key = pathPartCanonicalKey(part, 0.5);
-          if (!uniqueParts.has(key)) uniqueParts.set(key, part);
+        const uniqueParts = new Map();
+        for (const feature of recovered) {
+          for (const rawPart of geometryLineParts(feature.geometry)) {
+            const part = cleanPathGeometryPart(rawPart);
+            if (!part) continue;
+            const key = pathPartCanonicalKey(part, 0.5);
+            if (!uniqueParts.has(key)) uniqueParts.set(key, part);
+          }
         }
-      }
-      const rawLines = mergeConnectedLines([...uniqueParts.values()], 3);
-      for (const line of rawLines) {
-        const length = polylineLength(line);
-        if (length < 1) continue;
-        const variant = pathChainagePointFromPublishedStart(line, 0);
-        if (!variant || !variant.xy) continue;
-        collected.push({
-          xy: variant.xy,
-          point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
-          name,
-          pk: 0,
-          type: 'path',
-          source: `ICV · ${layer.name}`,
-          layerName: layer.name,
-          pathLength: length,
-          pathLine: line,
-          segmentCount: completeFeatures.length,
-          note: 'Geometría de RedCarreteras recuperada por nombre e id_vial; se completará la unión con otros tramos conectados antes de medir el PK.'
-        });
+        const rawLines = mergeConnectedLines([...uniqueParts.values()], 3);
+        for (const line of rawLines) {
+          const length = polylineLength(line);
+          if (length < 1) continue;
+          const variant = pathChainagePointFromPublishedStart(line, 0);
+          if (!variant || !variant.xy) continue;
+          collected.push({
+            xy: variant.xy,
+            point: utm30ToLonLat(variant.xy[0], variant.xy[1]),
+            name,
+            pk: 0,
+            type: 'path',
+            pathRouteId: group.vialId ? `icv-vial:${group.vialId}` : '',
+            source: `ICV · ${layer.name}`,
+            layerName: layer.name,
+            pathLength: length,
+            pathLine: line,
+            segmentCount: recovered.length,
+            note: 'Geometría de RedCarreteras recuperada por nombre e id_vial; todos los tramos con el mismo identificador se conservan como un único itinerario lógico y se completará su unión con otros servicios cartográficos.'
+          });
+        }
       }
     }
   }
@@ -8847,6 +9153,10 @@ async function searchPathPkInternal(name, pkText, provinceFilter = '') {
     catch (error) { sourceErrors.push(`Nomenclátor: ${error.message || String(error)}`); }
     try { collected.push(...await searchPathPkOsm(name, geometryKm, '', false)); }
     catch (error) { sourceErrors.push(`OpenStreetMap: ${error.message || String(error)}`); }
+    try { collected.push(...await searchPathPkInspire(name, geometryKm, '')); }
+    catch (error) { sourceErrors.push(`INSPIRE/IDEE: ${error.message || String(error)}`); }
+    try { collected.push(...await searchPathGeometryCv05(name)); }
+    catch (error) { sourceErrors.push(`ICV CV05: ${error.message || String(error)}`); }
   }
 
   const withGeometry = collected.filter(candidate => candidate && Array.isArray(candidate.pathLine) && candidate.pathLine.length >= 2);
@@ -8873,13 +9183,22 @@ function pathMunicipalityRecordsFromFeatures(features, source) {
   return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name, 'es'));
 }
 
-async function queryMunicipalitiesIntersectingPathIcv(line) {
-  const coords = (line || []).map(point => [Number(point[0]), Number(point[1])])
-    .filter(point => point.every(Number.isFinite));
-  if (coords.length < 2) return [];
+function normalizedPathLineParts(lineOrLines) {
+  if (!Array.isArray(lineOrLines) || !lineOrLines.length) return [];
+  const first = lineOrLines[0];
+  if (Array.isArray(first) && Number.isFinite(Number(first[0])) && Number.isFinite(Number(first[1]))) return [lineOrLines];
+  return lineOrLines.filter(line => Array.isArray(line) && line.length >= 2);
+}
+
+async function queryMunicipalitiesIntersectingPathIcv(lineOrLines) {
+  const paths = normalizedPathLineParts(lineOrLines).map(line => line
+    .map(point => [Number(point[0]), Number(point[1])])
+    .filter(point => point.every(Number.isFinite)))
+    .filter(coords => coords.length >= 2);
+  if (!paths.length) return [];
   const params = new URLSearchParams({
     where: '1=1',
-    geometry: JSON.stringify({ paths: [coords], spatialReference: { wkid: 25830 } }),
+    geometry: JSON.stringify({ paths, spatialReference: { wkid: 25830 } }),
     geometryType: 'esriGeometryPolyline',
     inSR: '25830',
     spatialRel: 'esriSpatialRelIntersects',
@@ -8898,13 +9217,15 @@ async function queryMunicipalitiesIntersectingPathIcv(line) {
   return pathMunicipalityRecordsFromFeatures(data.features || [], 'ICV · delimitaciones municipales · intersección con el recorrido completo');
 }
 
-async function queryMunicipalitiesIntersectingPathIgn(line) {
-  const coords = (line || []).map(point => utm30ToLonLat(Number(point[0]), Number(point[1])))
-    .filter(point => Array.isArray(point) && point.every(Number.isFinite));
-  if (coords.length < 2) return [];
+async function queryMunicipalitiesIntersectingPathIgn(lineOrLines) {
+  const paths = normalizedPathLineParts(lineOrLines).map(line => line
+    .map(point => utm30ToLonLat(Number(point[0]), Number(point[1])))
+    .filter(point => Array.isArray(point) && point.every(Number.isFinite)))
+    .filter(coords => coords.length >= 2);
+  if (!paths.length) return [];
   const params = new URLSearchParams({
     where: '1=1',
-    geometry: JSON.stringify({ paths: [coords], spatialReference: { wkid: 4258 } }),
+    geometry: JSON.stringify({ paths, spatialReference: { wkid: 4258 } }),
     geometryType: 'esriGeometryPolyline',
     inSR: '4258',
     spatialRel: 'esriSpatialRelIntersects',
@@ -8923,20 +9244,33 @@ async function queryMunicipalitiesIntersectingPathIgn(line) {
   return pathMunicipalityRecordsFromFeatures(data.features || [], 'IGN-CNIG · unidades administrativas · intersección con el recorrido completo');
 }
 
-async function municipalitiesAlongPath(line) {
-  if (!Array.isArray(line) || line.length < 2) return { records: [], source: '', errors: ['La geometría completa del camino no está disponible.'] };
+async function municipalitiesAlongPath(lineOrLines) {
+  const lines = normalizedPathLineParts(lineOrLines);
+  if (!lines.length) return { records: [], source: '', errors: ['La geometría completa del camino no está disponible.'] };
+  const checks = await Promise.allSettled([
+    queryMunicipalitiesIntersectingPathIcv(lines),
+    queryMunicipalitiesIntersectingPathIgn(lines)
+  ]);
+  const records = new Map();
+  const sources = [];
   const errors = [];
-  try {
-    const records = await queryMunicipalitiesIntersectingPathIcv(line);
-    if (records.length) return { records, source: 'ICV', errors };
-    errors.push('ICV no devolvió polígonos municipales intersectados por la geometría completa.');
-  } catch (error) { errors.push(`ICV: ${error.message || String(error)}`); }
-  try {
-    const records = await queryMunicipalitiesIntersectingPathIgn(line);
-    if (records.length) return { records, source: 'IGN-CNIG', errors };
-    errors.push('IGN-CNIG no devolvió polígonos municipales intersectados por la geometría completa.');
-  } catch (error) { errors.push(`IGN-CNIG: ${error.message || String(error)}`); }
-  return { records: [], source: '', errors };
+  checks.forEach((result, index) => {
+    const source = index === 0 ? 'ICV' : 'IGN-CNIG';
+    if (result.status === 'rejected') {
+      errors.push(`${source}: ${result.reason && result.reason.message || result.reason}`);
+      return;
+    }
+    if (result.value.length) sources.push(source);
+    for (const record of result.value || []) {
+      const key = record.code || `${normalizeSearchName(record.name)}|${normalizeSearchName(record.province)}`;
+      if (!records.has(key)) records.set(key, record);
+    }
+  });
+  return {
+    records: [...records.values()].sort((a, b) => a.name.localeCompare(b.name, 'es')),
+    source: [...new Set(sources)].join(' + '),
+    errors
+  };
 }
 
 function pathGeometryCacheKey(line) {
@@ -8955,11 +9289,13 @@ function pathGeometryCacheKey(line) {
 async function enrichPathCandidatesWithMunicipalities(candidates) {
   const pathCandidates = (candidates || []).filter(candidate => candidate && candidate.type === 'path' && Array.isArray(candidate.pathLine));
   const output = await mapWithConcurrency(pathCandidates, 3, async candidate => {
-    const line = candidate.pathLine;
-    const coverage = await municipalitiesAlongPath(line);
+    const lines = normalizedPathLineParts(candidate.pathLines || [candidate.pathLine]);
+    const coverage = await municipalitiesAlongPath(lines);
     const records = coverage && coverage.records || [];
-    const startXY = line[0].slice(0, 2);
-    const endXY = line[line.length - 1].slice(0, 2);
+    const firstLine = lines[0] || candidate.pathLine;
+    const lastLine = lines[lines.length - 1] || candidate.pathLine;
+    const startXY = (candidate.pathStartXY || firstLine[0]).slice(0, 2);
+    const endXY = (candidate.pathEndXY || lastLine[lastLine.length - 1]).slice(0, 2);
     const [startAdmin, endAdmin] = await Promise.all([
       municipalityAtPoint(startXY).catch(() => null),
       municipalityAtPoint(endXY).catch(() => null)
@@ -8974,13 +9310,18 @@ async function enrichPathCandidatesWithMunicipalities(candidates) {
     const startDescription = `${endpointLabel(startAdmin)} (${startLonLat[1].toFixed(6)}, ${startLonLat[0].toFixed(6)})`;
     const endDescription = `${endpointLabel(endAdmin)} (${endLonLat[1].toFixed(6)}, ${endLonLat[0].toFixed(6)})`;
     const coverageVerified = records.length > 0;
+    const pathLength = Number(candidate.pathLength || lines.reduce((sum, line) => sum + polylineLength(line), 0));
+    const multiLine = lines.length > 1;
     const note = coverageVerified
-      ? `Recorrido completo reconstruido: ${municipalitySummary}. Provincia(s): ${provinceSummary}. Inicio: ${startDescription}. Final: ${endDescription}. La geometría completa se conserva como una única línea (${Number(candidate.pathLength || polylineLength(line)).toFixed(1)} m).`
-      : `La geometría se conserva como un único recorrido de ${Number(candidate.pathLength || polylineLength(line)).toFixed(1)} m, pero los servicios administrativos no han podido verificar todos los municipios. Inicio: ${startDescription}. Final: ${endDescription}. ${coverage && coverage.errors ? coverage.errors.join(' ') : ''}`;
+      ? `Recorrido consolidado: ${municipalitySummary}. Provincia(s): ${provinceSummary}. Inicio: ${startDescription}. Final: ${endDescription}. La geometría se conserva como una única entidad de camino (${pathLength.toFixed(1)} m).`
+      : `La geometría se conserva como una única entidad de camino de ${pathLength.toFixed(1)} m, pero los servicios administrativos no han podido verificar todos los municipios. Inicio: ${startDescription}. Final: ${endDescription}. ${coverage && coverage.errors ? coverage.errors.join(' ') : ''}`;
+    const coordinates = lines.map(line => line.map(point => utm30ToLonLat(point[0], point[1])));
     return {
       ...candidate,
-      pathLine: line,
-      pathGeometry: { type: 'LineString', coordinates: line.map(point => utm30ToLonLat(point[0], point[1])) },
+      pathLines: lines,
+      pathGeometry: multiLine
+        ? { type: 'MultiLineString', coordinates }
+        : { type: 'LineString', coordinates: coordinates[0] || [] },
       pathStartXY: startXY,
       pathEndXY: endXY,
       pathStartLonLat: startLonLat,
@@ -8996,7 +9337,9 @@ async function enrichPathCandidatesWithMunicipalities(candidates) {
       municipalitiesLabel: municipalitySummary || 'No verificados',
       municipalCoverageVerified: coverageVerified,
       municipality: coverageVerified ? `${municipalitySummary}${provinceSummary ? ` · ${provinceSummary}` : ''}` : 'Municipios no verificados',
-      municipalityCoverageSource: records[0] && records[0].source || '',
+      municipalityCoverageSource: coverage && coverage.source || (records[0] && records[0].source || ''),
+      pathLength,
+      pathDisconnectedPartsCount: lines.length,
       note: `${candidate.note || ''} ${note}`.trim()
     };
   });
@@ -9353,8 +9696,10 @@ function buildManualSearchViewerUrl(result) {
   url.searchParams.set('idioma', 'es');
   let zoom = 18;
   if (result && result.type === 'path' && Array.isArray(result.pathLine) && result.pathLine.length >= 2) {
-    const xs = result.pathLine.map(point => Number(point[0])).filter(Number.isFinite);
-    const ys = result.pathLine.map(point => Number(point[1])).filter(Number.isFinite);
+    const routeLines = normalizedPathLineParts(result.pathLines || [result.pathLine]);
+    const routePoints = routeLines.flat();
+    const xs = routePoints.map(point => Number(point[0])).filter(Number.isFinite);
+    const ys = routePoints.map(point => Number(point[1])).filter(Number.isFinite);
     if (xs.length && ys.length) {
       const spanMeters = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 50);
       const latitude = Number(result.point[1]) || 38;

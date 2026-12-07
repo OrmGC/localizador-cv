@@ -1,3 +1,34 @@
+# Localizador CV · V70
+
+V70 refuerza la reconstrucción intermunicipal de los caminos para que una misma vía no se presente como varias opciones al cruzar límites municipales. El motor combina la cartografía lineal CV05 del ICV a escala 1:5.000, la capa nacional IGN-CNIG «Caminos y sendas», la secuencia nacional RoadLink INSPIRE/IGR-RT, el Nomenclàtor, OpenStreetMap y CartoCiudad. La provincia seleccionada se utiliza para descubrir las identidades nacionales candidatas; después se recuperan sus tramos completos y se verifica la cobertura administrativa del recorrido reconstruido.
+
+## Cambios de V70 · Un resultado por camino completo
+
+- La búsqueda manual ejecuta ahora el recolector de geometrías CV05. En V69 existía el código del servicio, pero no se incorporaba al flujo de búsqueda manual.
+- Los tramos CV05 se consultan sin filtrar por municipio. Cuando está disponible, `ID_TOPO` se conserva como identidad de apoyo para consolidar registros procedentes de esa cartografía; no se utiliza como frontera obligatoria porque puede cambiar entre municipios.
+- La consulta nacional INSPIRE `sequenceByName` se ejecuta sin recortar por la provincia; asigna una identidad de secuencia compartida a los RoadLink devueltos por cada alias. Los componentes de una secuencia se presentan en una única ficha, incluso si el servicio los devuelve separados.
+- La provincia seleccionada acota la consulta inicial de IGN y sirve para descubrir `Vial_id` candidatos. Después, la app vuelve a consultar esos identificadores en la capa nacional sin filtro provincial ni municipal, por lo que recupera también las continuaciones fuera del término municipal o provincia inicial. Conserva los tramos aunque los registros recuperados no repitan el nombre completo o queden lejos del punto de referencia local.
+- Las identidades de ruta procedentes de IGN, ICV-CV05 e INSPIRE se consolidan mediante geometrías compartidas: cuando una geometría completa enlaza dos identificadores locales distintos, ambos quedan agrupados en el mismo camino. La reconstrucción también elimina duplicados con una tolerancia más estricta para no colapsar caminos paralelos cercanos.
+- La reconstrucción y deduplicación se ejecutan antes de presentar opciones. Las distintas localidades o municipios no generan por sí mismos alternativas separadas.
+- Los caminos realmente diferentes con el mismo nombre continúan siendo alternativas independientes cuando sus secuencias/recorridos no se enlazan.
+- Si una identidad oficial/INSPIRE acredita que varios componentes pertenecen a una misma secuencia, se muestran juntos en una sola ficha como `MultiLineString`. Cuando hay un hueco de hasta 500 m con extremos únicos y alineados, se añade un conector geométrico inferido y se identifica como tal; los huecos mayores permanecen como componentes separados dentro de la misma ficha si comparten identidad oficial.
+- Se mantiene el formulario manual de caminos por nombre y provincia, sin campo PK. Se conserva el punto medio del recorrido completo como ubicación representativa.
+- Se actualiza la caché PWA a `localizador-cv-shell-v70` y los recursos estáticos a `?v=70`.
+
+### Pruebas V70
+
+- La búsqueda manual incorpora CV05 e INSPIRE como fuentes de geometría.
+- Se verifica que las secciones RoadLink separadas bajo una misma secuencia forman una única opción.
+- Se verifica que una separación municipal de 350 m, con extremos inequívocos y continuidad direccional, se reconstruye como un único recorrido; una discontinuidad de 700 m permanece sin coser.
+- Se verifica que diferentes `Vial_id` del IGN quedan agrupados cuando una secuencia nacional/geométrica enlaza sus trazados.
+- Se verifica que dos secuencias distintas y separadas con el mismo nombre siguen produciendo dos opciones.
+- Se comprueba que las continuaciones IGN con nombre vacío/abreviado no se descartan cuando pertenecen a un `Vial_id` descubierto en la consulta semilla.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Límite de verificación:** las pruebas automatizadas emplean geometrías simuladas. El acceso a los servicios WFS/ArcGIS, sus respuestas reales para cada topónimo y la continuidad efectiva de un camino concreto deben comprobarse en ejecución desde la PWA. No se conectan artificialmente discontinuidades grandes: cuando las fuentes no acreditan el trazado faltante, la app conserva la falta de continuidad como componente dentro de una sola ficha de ruta identificada o informa de que la cobertura es incompleta, en vez de fabricar una geometría.
+
+---
+
 # Localizador CV · V69
 
 V69 modifica la búsqueda manual de caminos: ya no solicita ni calcula un punto kilométrico. El formulario pide únicamente el nombre del camino y la provincia. La aplicación recupera las geometrías lineales de las fuentes disponibles, reconstruye cada recorrido conectado como una sola línea, comprueba los municipios y provincias que atraviesa, y presenta una alternativa por recorrido completo cuando existen caminos homónimos.
@@ -31,7 +62,7 @@ V68 corrige la reconstrucción incompleta de caminos que V67 todavía podía pre
 
 - Todas las secciones lineales recuperadas para el topónimo se incorporan a una única fase de reconstrucción antes de presentar alternativas al usuario. El municipio y el `id` de la entidad no son claves para separar recorridos.
 - Se conservan las uniones exactas, las secciones en sentido inverso, los solapamientos parciales y los extremos que caen sobre el interior de otra sección.
-- Para los cortes de cartografía en límites municipales, se permite coser huecos de hasta 220 m únicamente cuando los dos extremos son correspondencias mutuas únicas y sus direcciones de salida son compatibles. Los conectores inferidos se marcan expresamente en el resultado, se cuantifican y se incluyen en la longitud geométrica; no se presentan como geometría oficial publicada.
+- Para los cortes de cartografía en límites municipales, se permite coser huecos de hasta 500 m únicamente cuando los dos extremos son correspondencias mutuas únicas y sus direcciones de salida son muy compatibles (alineación mínima 0,82 para huecos superiores a 40 m). Los conectores inferidos se marcan expresamente en el resultado, se cuantifican y se incluyen en la longitud geométrica; no se presentan como geometría oficial publicada.
 - Los caminos homónimos paralelos o con conexiones ambiguas no se unen automáticamente. Se mantienen como recorridos alternativos separados para que el usuario pueda elegir el trazado completo correcto.
 - Las discontinuidades superiores a 220 m o ambiguas no se inventan: se mantienen diferenciadas y deben resolverse con geometría cartográfica adicional. Esto evita fabricar kilómetros o conectar dos caminos homónimos distintos.
 - El PK orientativo sigue acumulándose desde el primer extremo de la geometría reconstruida, respetando el orden direccional de la fuente prioritaria publicada. Los metros de conectores inferidos se identifican en la nota de resultado.
