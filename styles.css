@@ -359,3 +359,41 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 .search-province-select { width: 100%; min-height: 46px; border: 1px solid var(--border, #cbd5e1); border-radius: 12px; padding: 10px 12px; background: var(--surface, #fff); color: inherit; font: inherit; }
 .search-province-continue, .search-province-back { width: 100%; min-height: 42px; margin-top: 10px; border: 1px solid var(--border, #cbd5e1); border-radius: 12px; padding: 10px 14px; background: var(--surface, #fff); color: inherit; font: inherit; font-weight: 600; }
 .search-province-continue:disabled { opacity: .45; cursor: not-allowed; }
+
+
+/* V71 · mapa interactivo del camino completo y selección del punto de acceso */
+.path-route-map-panel { margin-top:10px; }
+.path-map-instructions { display:flex; flex-direction:column; gap:4px; padding:11px 12px; margin-bottom:9px; border:1px solid #d5e7df; border-radius:11px; background:#f2f8f5; color:var(--ink); }
+.path-map-instructions strong { font-size:11px; }
+.path-map-instructions span { color:var(--muted); font-size:10px; line-height:1.45; }
+.path-route-map { position:relative; width:100%; height:min(66vh,620px); min-height:360px; overflow:hidden; border:1px solid #d9e5e0; border-radius:13px; background:#e8eeea; z-index:0; }
+.path-route-map .leaflet-control-attribution { font-size:8px; }
+.path-route-map .leaflet-control-layers { border:1px solid #d7e4de; border-radius:9px; box-shadow:0 2px 10px rgba(20,50,40,.12); }
+.path-map-pin { display:flex; align-items:center; justify-content:center; width:30px; height:30px; border:3px solid #fff; border-radius:50% 50% 50% 0; transform:rotate(-45deg); box-shadow:0 2px 8px rgba(0,0,0,.3); color:#fff; font-size:11px; font-weight:900; }
+.path-map-pin span { display:block; transform:rotate(45deg); }
+.path-map-pin-start { background:#188552; }
+.path-map-pin-end { background:#c54d3d; }
+.path-map-pin-access { width:34px; height:34px; border-radius:50%; transform:none; background:#f0a51e; color:#21352b; border:3px solid #fff; font-size:12px; }
+.path-map-pin-access span { transform:none; }
+.path-map-legend { display:flex; flex-wrap:wrap; gap:9px 14px; align-items:center; padding:10px 2px 6px; color:var(--muted); font-size:9px; }
+.path-map-legend span { display:inline-flex; align-items:center; gap:5px; }
+.path-legend-line { width:21px; height:0; border-top:5px solid #087c62; border-radius:5px; }
+.path-legend-start,.path-legend-end,.path-legend-access { display:inline-flex; align-items:center; justify-content:center; width:17px; height:17px; border:2px solid #fff; border-radius:50%; color:#fff; font-size:8px; font-style:normal; font-weight:900; box-shadow:0 1px 3px #789; }
+.path-legend-start { background:#188552; }
+.path-legend-end { background:#c54d3d; }
+.path-legend-access { background:#f0a51e; color:#21352b; }
+.path-access-panel { margin-top:8px; padding:12px; border:1px solid #dce8e2; border-radius:12px; background:#fbfdfc; }
+.path-access-summary { display:flex; flex-direction:column; gap:4px; margin-bottom:9px; }
+.path-access-summary strong { color:var(--ink); font-size:11px; }
+.path-access-summary span { color:var(--muted); font-size:10px; line-height:1.45; overflow-wrap:anywhere; }
+.path-access-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:7px; margin-bottom:8px; }
+.path-access-actions .secondary-button { min-height:38px; padding:6px; font-size:9px; }
+.path-access-actions .secondary-button:active { background:var(--teal-pale); }
+.path-access-panel .google-guide-button { margin-top:2px; }
+@media (max-width:480px) {
+  .path-route-map { height:60vh; min-height:340px; }
+  .path-access-actions { grid-template-columns:1fr 1fr; }
+  .path-access-actions #resetPathAccess { grid-column:1 / -1; }
+}
+
+.path-map-error { margin:8px 0; padding:10px 12px; border:1px solid #e8c9a7; border-radius:9px; background:#fff8ef; color:#815322; font-size:10px; line-height:1.45; }

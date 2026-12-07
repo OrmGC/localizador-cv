@@ -2084,8 +2084,8 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!source.includes("pathGeometry: multiLine") || !source.includes("type: 'MultiLineString', coordinates")) {
     throw new Error('V67 must preserve the complete route as WGS84 GeoJSON while retaining UTM for metric calculations');
   }
-  if (!html.includes('./app.js?v=70') || !sw.includes('localizador-cv-shell-v70') || !sw.includes('./app.js?v=70')) {
-    throw new Error('V70 must load the matching JavaScript and service-worker cache version');
+  if (!html.includes('./app.js?v=71') || !sw.includes('localizador-cv-shell-v71') || !sw.includes('./app.js?v=71')) {
+    throw new Error('V71 must load the matching JavaScript and service-worker cache version');
   }
 
   const featureStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
@@ -2229,8 +2229,8 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!source.includes('const identityParent = new Map()') || !source.includes('const unionIdentity = (first, second)')) {
     throw new Error('V70 must unify route identities linked by overlapping cross-source geometries');
   }
-  if (html.includes('./app.js?v=69') || !html.includes('./app.js?v=70') || !sw.includes('localizador-cv-shell-v70') || !sw.includes('./app.js?v=70')) {
-    throw new Error('V70 must update the PWA shell, app resource and service-worker cache version');
+  if (html.includes('./app.js?v=70') || !html.includes('./app.js?v=71') || !sw.includes('localizador-cv-shell-v71') || !sw.includes('./app.js?v=71')) {
+    throw new Error('V71 must update the PWA shell, app resource and service-worker cache version');
   }
 
   const featureStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
@@ -2289,4 +2289,38 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
     v70DifferentIgnIdsUnifiedByNationalRoute:crossSourceIdentity.length,
     v70DistinctSameNameRoutesRemainSelectable:sameNameDistinctPaths.length
   }));
+}
+
+
+// V71: interactive map overlay of the complete path and selectable access point.
+{
+  const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+  const sw = fs.readFileSync(path.join(__dirname, 'sw.js'), 'utf8');
+  const helperStart = source.indexOf('function pathMapLinesToLatLng(result) {');
+  const helperEnd = source.indexOf('\nfunction pathMapIcon', helperStart);
+  if (helperStart < 0 || helperEnd < 0) throw new Error('V71 path-to-map coordinate helper is missing');
+  const context = { Number, Array, Math, normalizedPathLineParts: value => value || [], utm30ToLonLat: (x, y) => [x / 100000, y / 100000] };
+  vm.runInNewContext(`${source.slice(helperStart, helperEnd)}\nresult = pathMapLinesToLatLng;`, context);
+  const mapLines = context.result({ pathLines: [[[200000, 3900000], [200100, 3900100]], [[201000, 3901000], [201100, 3901100]]] });
+  if (mapLines.length !== 2 || mapLines[0].length !== 2 || mapLines[0][0][0] !== 39 || mapLines[0][0][1] !== 2) {
+    throw new Error('V71 must draw every reconstructed path section in Leaflet latitude/longitude order');
+  }
+  if (!html.includes('id="pathRouteMap"') || !html.includes('id="usePathStart"') || !html.includes('id="usePathEnd"') || !html.includes('id="openPathAccessGoogleMaps"') || !html.includes('id="pathRouteMapError"')) {
+    throw new Error('V71 map panel must provide the route map, start/end choices and Google Maps access action');
+  }
+  if (!html.includes('leaflet@1.9.4/dist/leaflet.js') || html.indexOf('leaflet@1.9.4/dist/leaflet.js') > html.indexOf('./app.js?v=71')) {
+    throw new Error('V71 must load Leaflet before the main application');
+  }
+  if (!source.includes('Capa de caminos · recorrido completo') || !source.includes('setPathMapAccessPoint') || !source.includes('nearestPointOnPathMap') || !source.includes('loadPathMapLeafletFallback') || !source.includes('cdn.jsdelivr.net/npm/leaflet') || !source.includes('L.control.layers') || !source.includes("pathMapIcon('start', 'I')") || !source.includes("pathMapIcon('end', 'F')")) {
+    throw new Error('V71 must render a toggleable full-path layer, endpoint markers and a selectable snapped access point');
+  }
+  if (!css.includes('.path-route-map') || !css.includes('.path-map-pin-start') || !css.includes('.path-map-pin-end') || !css.includes('.path-map-pin-access')) {
+    throw new Error('V71 map and endpoint marker styling is missing');
+  }
+  if (!sw.includes('localizador-cv-shell-v71') || !sw.includes('./app.js?v=71') || !html.includes('./styles.css?v=71')) {
+    throw new Error('V71 service worker and cache references are not versioned');
+  }
+  console.log(JSON.stringify({ v71LeafletMap:true, v71CompleteRouteSegmentsDrawn:mapLines.length, v71StartEndMarkers:true, v71SelectableAccessPoint:true, v71PwaCache:true }));
 }

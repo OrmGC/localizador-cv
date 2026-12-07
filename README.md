@@ -1,6 +1,6 @@
-# Localizador CV · V70
+# Localizador CV · V71
 
-V70 refuerza la reconstrucción intermunicipal de los caminos para que una misma vía no se presente como varias opciones al cruzar límites municipales. El motor combina la cartografía lineal CV05 del ICV a escala 1:5.000, la capa nacional IGN-CNIG «Caminos y sendas», la secuencia nacional RoadLink INSPIRE/IGR-RT, el Nomenclàtor, OpenStreetMap y CartoCiudad. La provincia seleccionada se utiliza para descubrir las identidades nacionales candidatas; después se recuperan sus tramos completos y se verifica la cobertura administrativa del recorrido reconstruido.
+V71 añade un mapa interactivo a la búsqueda manual de caminos. Dibuja la geometría completa recuperada como una capa vectorial seleccionable, identifica los extremos de inicio y final y permite elegir un punto de acceso pulsando sobre el trazado, usando sus extremos o arrastrando el marcador de acceso. La base cartográfica es OpenStreetMap y la geometría del camino procede del motor federado ICV/IGN/INSPIRE/OSM/CartoCiudad de V70.
 
 ## Cambios de V70 · Un resultado por camino completo
 
@@ -287,3 +287,23 @@ Se comprueban sintaxis de `app.js` y `test.js` y se ejecutan los tests automatiz
 - Sintaxis de `app.js` y `test.js` y suite automatizada completa superadas.
 
 Las pruebas de intersección utilizan geometrías sintéticas; la detección real depende de que las capas cartográficas consultadas publiquen ejes y portales con geometría y atributos suficientes. El número de portal mostrado para una calle es el portal más próximo al nodo, no necesariamente el número cívico exacto del propio vértice.
+
+
+## Cambios de V71 · Mapa del recorrido y selección de acceso
+
+- La búsqueda manual de caminos muestra un mapa Leaflet integrado en la ficha del resultado. La capa vectorial «Camino completo · recorrido completo» está activada por defecto y se puede ocultar/mostrar desde el control de capas.
+- El mapa representa todas las líneas de `pathLines` devueltas por la reconstrucción final, convertidas de ETRS89/UTM 30N a WGS84 para su representación. No sustituye ni simplifica la geometría de trabajo.
+- Se dibujan marcadores diferenciados de inicio (I) y final (F), utilizando los extremos enriquecidos de la ruta cuando están disponibles.
+- Se preselecciona el inicio como referencia de acceso. El usuario puede elegir el inicio, el final o pulsar sobre cualquier segmento del trazado. El punto se ajusta al segmento más próximo en pantalla; el marcador resultante se puede arrastrar, manteniéndose ajustado a la geometría.
+- El acceso elegido muestra sus coordenadas y puede abrirse en Google Maps. El mapa advierte que la coordenada es una referencia sobre el camino y no garantiza que exista un acceso transitable para cualquier vehículo.
+- La base visual del mapa es OpenStreetMap con atribución visible. El trazado superpuesto es la geometría recuperada de las fuentes cartográficas de caminos; el visor GVA permanece disponible en una pestaña aparte para consultar su propia cartografía, pero no puede recibir los marcadores personalizados de la PWA.
+- Leaflet 1.9.4 se carga desde un CDN primario y dispone de una segunda CDN como alternativa automática; la capa de mapa y los mosaicos requieren conexión a Internet. Si ambas fuentes fallan, se muestra un aviso y se mantiene el acceso al visor GVA.
+- Se actualiza la caché PWA a `localizador-cv-shell-v71` y los recursos estáticos a `?v=71`.
+
+### Pruebas V71
+- Se valida la conversión de todas las secciones UTM a coordenadas `[latitud, longitud]` para su dibujo.
+- Se comprueba que la UI contiene la capa del recorrido completo, marcadores de inicio/final, selección de acceso y apertura en Google Maps.
+- Se verifica que Leaflet se carga antes del script principal y que se actualiza la caché del service worker a V71.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Límite de verificación:** los tests validan la geometría que se entrega al mapa y el cableado de la interfaz, pero no emulan una sesión completa de Leaflet ni confirman la disponibilidad futura de CDN y mosaicos. La accesibilidad física del punto elegido debe comprobarse sobre el terreno.

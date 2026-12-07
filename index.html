@@ -11,13 +11,15 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="Localizador GPS con carreteras, caminos, calles, puntos kilométricos y direcciones oficiales.">
   <title>Localizador CV</title>
-  <link rel="manifest" href="./manifest.json?v=70">
+  <link rel="manifest" href="./manifest.json?v=71">
   <link rel="icon" type="image/png" sizes="192x192" href="./localizador-cv-icon-192-v10.png">
   <link rel="icon" type="image/png" sizes="512x512" href="./localizador-cv-icon-512-v10.png">
   <link rel="icon" type="image/png" sizes="48x48" href="./localizador-cv-icon-48-v10.png">
   <link rel="shortcut icon" type="image/x-icon" href="./favicon-v10.ico">
   <link rel="apple-touch-icon" sizes="180x180" href="./localizador-cv-icon-180-v10.png">
-  <link rel="stylesheet" href="./styles.css?v=70">
+  <link rel="stylesheet" href="./styles.css?v=71">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 </head>
 <body>
   <div class="app-shell">
@@ -217,11 +219,32 @@
         <p class="result-note good" id="manualSearchResultNote"></p>
         <section class="gva-embedded-panel manual-map-panel" aria-label="Punto buscado en el visor cartográfico GVA">
           <div class="section-heading gva-map-heading">
-            <div><p class="eyebrow">CARTOGRAFÍA OFICIAL · GVA</p><h3 id="manualGvaMapHeading">Situación del punto buscado</h3></div>
+            <div><p class="eyebrow" id="manualMapEyebrow">CARTOGRAFÍA OFICIAL · GVA</p><h3 id="manualGvaMapHeading">Situación del punto buscado</h3></div>
             <button type="button" class="secondary-button" id="reloadManualGvaMap">Actualizar mapa</button>
           </div>
           <p class="gva-map-help" id="manualGvaMapHelp">El visor se centra en las coordenadas del resultado y activa las capas cartográficas correspondientes cuando están disponibles.</p>
-          <div class="gva-map-frame-wrap"><iframe id="manualGvaMapFrame" title="Punto buscado en el visor cartográfico de la Generalitat Valenciana" loading="lazy" allow="fullscreen" referrerpolicy="strict-origin-when-cross-origin"></iframe></div>
+          <div class="path-route-map-panel" id="pathRouteMapPanel" hidden>
+            <div class="path-map-instructions"><strong>Capa de caminos · recorrido completo</strong><span>El trazado completo aparece resaltado. Pulsa sobre cualquier punto de la línea para marcar por dónde quieres acceder; también puedes elegir el inicio o el final.</span></div>
+            <div id="pathRouteMap" class="path-route-map" role="application" aria-label="Mapa interactivo del camino completo con puntos de inicio, final y acceso seleccionado"></div>
+            <p class="path-map-error" id="pathRouteMapError" role="status" hidden></p>
+            <div class="path-map-legend" aria-label="Leyenda del mapa">
+              <span><i class="path-legend-line"></i> Recorrido completo</span>
+              <span><i class="path-legend-start">I</i> Inicio</span>
+              <span><i class="path-legend-end">F</i> Final</span>
+              <span><i class="path-legend-access">A</i> Acceso elegido</span>
+            </div>
+            <div class="path-access-panel">
+              <div class="path-access-summary"><strong id="pathAccessTitle">Acceso seleccionado: inicio del camino</strong><span id="pathAccessCoordinates">Selecciona el punto de acceso en el mapa.</span></div>
+              <div class="path-access-actions">
+                <button type="button" class="secondary-button" id="usePathStart">Usar inicio</button>
+                <button type="button" class="secondary-button" id="usePathEnd">Usar final</button>
+                <button type="button" class="secondary-button" id="resetPathAccess">Volver al inicio</button>
+              </div>
+              <button type="button" class="google-guide-button" id="openPathAccessGoogleMaps">Abrir punto de acceso en Google Maps</button>
+              <p class="google-guide-note">El punto de acceso es una referencia de ubicación sobre el camino. Comprueba en el terreno que existe un acceso transitable para el vehículo o uso previsto.</p>
+            </div>
+          </div>
+          <div class="gva-map-frame-wrap" id="manualGvaMapFrameWrap"><iframe id="manualGvaMapFrame" title="Punto buscado en el visor cartográfico de la Generalitat Valenciana" loading="lazy" allow="fullscreen" referrerpolicy="strict-origin-when-cross-origin"></iframe></div>
           <a class="cadastral-link" id="manualGvaViewerOpen" href="https://visor.gva.es/visor/?idioma=es" target="_blank" rel="noopener noreferrer">Abrir el visor GVA en una pestaña independiente ↗</a>
         </section>
         <button type="button" class="google-guide-button" id="openSearchedPointGoogleMaps">Abrir en Google Maps</button>
@@ -237,6 +260,6 @@
     <footer><span>LOCALIZADOR CV</span><span>Los datos de ubicación se procesan en este dispositivo.</span></footer>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js?v=70" defer></script>
+  <script src="./app.js?v=71" defer></script>
 </body>
 </html>

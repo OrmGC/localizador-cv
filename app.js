@@ -50,7 +50,15 @@ const state = {
   searchRequestId: 0,
   searchAbortController: null,
   municipalityCache: new Map(),
-  cartoCiudadCandidateCache: new Map()
+  cartoCiudadCandidateCache: new Map(),
+  pathMap: null,
+  pathMapRouteLayer: null,
+  pathMapAccessMarker: null,
+  pathMapEndpoints: null,
+  pathMapAccessPoint: null,
+  pathMapResult: null,
+  pathMapLatLngLines: [],
+  pathMapLeafletFallbackLoading: false
 };
 
 function unlockNotificationAudio() {
@@ -9713,6 +9721,209 @@ function buildManualSearchViewerUrl(result) {
   return url.toString();
 }
 
+
+function pathMapLinesToLatLng(result) {
+  const sourceLines = normalizedPathLineParts(result && (result.pathLines || (result.pathLine ? [result.pathLine] : [])));
+  return sourceLines.map(line => line.map(point => {
+    const lonLat = utm30ToLonLat(Number(point[0]), Number(point[1]));
+    return [Number(lonLat[1]), Number(lonLat[0])];
+  }).filter(point => Number.isFinite(point[0]) && Number.isFinite(point[1])
+    && Math.abs(point[0]) <= 90 && Math.abs(point[1]) <= 180))
+    .filter(line => line.length >= 2);
+}
+
+function pathMapIcon(kind, label) {
+  const safeKind = kind === 'start' ? 'start' : kind === 'end' ? 'end' : 'access';
+  const html = `<span class="path-map-pin path-map-pin-${safeKind}"><span>${label}</span></span>`;
+  return L.divIcon({ className: 'path-map-div-icon', html, iconSize: safeKind === 'access' ? [34, 34] : [30, 30], iconAnchor: safeKind === 'access' ? [17, 17] : [15, 25] });
+}
+
+function loadPathMapLeafletFallback() {
+  if (window.L || state.pathMapLeafletFallbackLoading) return;
+  state.pathMapLeafletFallbackLoading = true;
+  let fallbackCss = document.getElementById('leafletFallbackCss');
+  if (!fallbackCss) {
+    fallbackCss = document.createElement('link');
+    fallbackCss.id = 'leafletFallbackCss';
+    fallbackCss.rel = 'stylesheet';
+    fallbackCss.href = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';
+    document.head.appendChild(fallbackCss);
+  }
+  const fallbackScript = document.createElement('script');
+  fallbackScript.src = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
+  fallbackScript.onload = () => {
+    state.pathMapLeafletFallbackLoading = false;
+    if (state.pathMapResult) renderPathRouteMap(state.pathMapResult);
+  };
+  fallbackScript.onerror = () => {
+    state.pathMapLeafletFallbackLoading = false;
+    $('pathRouteMapError').textContent = 'No se ha podido cargar el mapa interactivo desde los servidores de mapas. Comprueba la conexión e inténtalo de nuevo; el visor GVA sigue disponible en otra pestaña.';
+    $('pathRouteMapError').hidden = false;
+  };
+  document.head.appendChild(fallbackScript);
+}
+
+function ensurePathRouteMap() {
+  if (state.pathMap) return state.pathMap;
+  if (!window.L || typeof window.L.map !== 'function') {
+    $('pathRouteMapError').textContent = 'Cargando el módulo del mapa interactivo…';
+    $('pathRouteMapError').hidden = false;
+    loadPathMapLeafletFallback();
+    return null;
+  }
+  $('pathRouteMapError').hidden = true;
+  $('pathRouteMap').replaceChildren();
+  const map = L.map('pathRouteMap', { zoomControl: true, scrollWheelZoom: true, preferCanvas: true });
+  const baseLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>'
+  }).addTo(map);
+  const routeLayer = L.featureGroup().addTo(map);
+  L.control.layers({ 'OpenStreetMap': baseLayer }, { 'Capa de caminos · recorrido completo': routeLayer }, { collapsed: true }).addTo(map);
+  state.pathMap = map;
+  state.pathMapRouteLayer = routeLayer;
+  map.on('click', event => {
+    const nearest = nearestPointOnPathMap(event.latlng);
+    if (!nearest || nearest.distancePixels > 28) {
+      toast('Pulsa sobre la línea resaltada del camino para elegir el acceso.');
+      return;
+    }
+    setPathMapAccessPoint(nearest.latlng, 'Punto elegido sobre el trazado');
+  });
+  return map;
+}
+
+function nearestPointOnPathMap(latLng) {
+  const map = state.pathMap;
+  const lines = state.pathMapLatLngLines || [];
+  if (!map || !window.L || !lines.length) return null;
+  const source = map.latLngToLayerPoint(latLng);
+  let best = null;
+  for (const line of lines) {
+    const pixels = line.map(point => map.latLngToLayerPoint(L.latLng(point[0], point[1])));
+    for (let index = 1; index < pixels.length; index++) {
+      const a = pixels[index - 1], b = pixels[index];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const length2 = dx * dx + dy * dy;
+      const t = length2 ? Math.max(0, Math.min(1, ((source.x - a.x) * dx + (source.y - a.y) * dy) / length2)) : 0;
+      const projected = L.point(a.x + t * dx, a.y + t * dy);
+      const distancePixels = source.distanceTo(projected);
+      if (!best || distancePixels < best.distancePixels) {
+        best = { latlng: map.layerPointToLatLng(projected), distancePixels };
+      }
+    }
+  }
+  return best;
+}
+
+function updatePathMapAccessUi(point, label) {
+  const title = $('pathAccessTitle');
+  const coordinates = $('pathAccessCoordinates');
+  if (!point) {
+    title.textContent = 'Acceso no seleccionado';
+    coordinates.textContent = 'Pulsa sobre el trazado o elige el inicio o el final.';
+    $('openPathAccessGoogleMaps').disabled = true;
+    return;
+  }
+  title.textContent = `Acceso seleccionado: ${label}`;
+  coordinates.textContent = `Latitud ${point.lat.toFixed(7)} · Longitud ${point.lng.toFixed(7)} · Puedes arrastrar el marcador para ajustarlo al trazado.`;
+  $('openPathAccessGoogleMaps').disabled = false;
+}
+
+function setPathMapAccessPoint(latLng, label, snapToLine = true) {
+  if (!state.pathMap || !state.pathMapRouteLayer || !window.L) return;
+  let selected = L.latLng(latLng.lat, latLng.lng);
+  if (snapToLine) {
+    const nearest = nearestPointOnPathMap(selected);
+    if (nearest) selected = nearest.latlng;
+  }
+  state.pathMapAccessPoint = { lat: selected.lat, lng: selected.lng, label: label || 'Punto sobre el trazado' };
+  if (state.pathMapAccessMarker) {
+    state.pathMapAccessMarker.setLatLng(selected);
+  } else {
+    state.pathMapAccessMarker = L.marker(selected, {
+      icon: pathMapIcon('access', 'A'), draggable: true, zIndexOffset: 1200, title: 'Punto de acceso seleccionado', bubblingMouseEvents: false
+    }).addTo(state.pathMapRouteLayer);
+    state.pathMapAccessMarker.on('dragend', event => {
+      const dragged = event.target.getLatLng();
+      const nearest = nearestPointOnPathMap(dragged);
+      if (nearest && nearest.distancePixels <= 35) {
+        setPathMapAccessPoint(nearest.latlng, 'Punto ajustado sobre el trazado', false);
+      } else {
+        event.target.setLatLng(state.pathMapAccessPoint);
+        toast('El punto de acceso debe permanecer sobre el camino.');
+      }
+    });
+  }
+  state.pathMapAccessMarker.bindTooltip('Acceso elegido · puedes arrastrar para ajustar', { direction: 'top' });
+  updatePathMapAccessUi(selected, state.pathMapAccessPoint.label);
+}
+
+function renderPathRouteMap(result) {
+  state.pathMapResult = result;
+  const lines = pathMapLinesToLatLng(result);
+  if (!lines.length) {
+    $('pathRouteMapError').textContent = 'El resultado no contiene una geometría lineal válida que pueda dibujarse en el mapa.';
+    $('pathRouteMapError').hidden = false;
+    return;
+  }
+  $('pathRouteMapError').hidden = true;
+  const map = ensurePathRouteMap();
+  if (!map) return;
+  const routeLayer = state.pathMapRouteLayer;
+  if (!map.hasLayer(routeLayer)) routeLayer.addTo(map);
+  routeLayer.clearLayers();
+  state.pathMapAccessMarker = null;
+  state.pathMapAccessPoint = null;
+  state.pathMapEndpoints = null;
+  state.pathMapLatLngLines = lines;
+  state.pathMapResult = result;
+  const allPoints = lines.flat();
+  const firstLinePoint = lines[0][0];
+  const lastLine = lines[lines.length - 1];
+  const lastLinePoint = lastLine[lastLine.length - 1];
+  const startLonLat = Array.isArray(result.pathStartLonLat) ? result.pathStartLonLat : null;
+  const endLonLat = Array.isArray(result.pathEndLonLat) ? result.pathEndLonLat : null;
+  const start = startLonLat ? L.latLng(startLonLat[1], startLonLat[0]) : L.latLng(firstLinePoint[0], firstLinePoint[1]);
+  const end = endLonLat ? L.latLng(endLonLat[1], endLonLat[0]) : L.latLng(lastLinePoint[0], lastLinePoint[1]);
+  state.pathMapEndpoints = { start, end };
+  lines.forEach(line => {
+    // White casing keeps the route visible over ortho/urban backgrounds.
+    L.polyline(line, { color: '#ffffff', weight: 10, opacity: 0.9, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(routeLayer);
+    const visibleLine = L.polyline(line, { color: '#087c62', weight: 5, opacity: 0.98, lineCap: 'round', lineJoin: 'round' }).addTo(routeLayer);
+    visibleLine.bindTooltip('Camino completo · pulsa para elegir un punto de acceso');
+  });
+  const startMarker = L.marker(start, { icon: pathMapIcon('start', 'I'), title: 'Inicio del camino', riseOnHover: true, bubblingMouseEvents: false }).addTo(routeLayer);
+  const endMarker = L.marker(end, { icon: pathMapIcon('end', 'F'), title: 'Final del camino', riseOnHover: true, bubblingMouseEvents: false }).addTo(routeLayer);
+  startMarker.bindTooltip('Inicio del camino');
+  endMarker.bindTooltip('Final del camino');
+  startMarker.on('click', () => setPathMapAccessPoint(start, 'Inicio del camino', false));
+  endMarker.on('click', () => setPathMapAccessPoint(end, 'Final del camino', false));
+  const bounds = L.latLngBounds(allPoints.map(point => L.latLng(point[0], point[1])));
+  if (bounds.isValid()) map.fitBounds(bounds.pad(0.08), { maxZoom: 16, animate: false });
+  window.setTimeout(() => map.invalidateSize({ pan: false }), 100);
+  window.setTimeout(() => map.invalidateSize({ pan: false }), 400);
+  // El inicio queda preseleccionado para ofrecer inmediatamente una referencia de acceso;
+  // el usuario puede cambiarlo por el final o por cualquier punto del trazado.
+  setPathMapAccessPoint(start, 'Inicio del camino', false);
+}
+
+function usePathMapEndpoint(which) {
+  if (!state.pathMapEndpoints) return;
+  const endpoint = which === 'end' ? state.pathMapEndpoints.end : state.pathMapEndpoints.start;
+  setPathMapAccessPoint(endpoint, which === 'end' ? 'Final del camino' : 'Inicio del camino', false);
+  state.pathMap?.panTo(endpoint, { animate: true });
+}
+
+function openPathMapAccessInGoogleMaps() {
+  const point = state.pathMapAccessPoint;
+  if (!point) { toast('Selecciona primero un punto de acceso en el camino.'); return; }
+  const url = new URL('https://www.google.com/maps/search/');
+  url.searchParams.set('api', '1');
+  url.searchParams.set('query', `${point.lat.toFixed(7)},${point.lng.toFixed(7)}`);
+  window.open(url.toString(), '_blank', 'noopener,noreferrer');
+}
+
 function selectManualSearchResult(result) {
   state.searchResult = result;
   $('manualSearchAlternatives').hidden = true;
@@ -9753,20 +9964,32 @@ function selectManualSearchResult(result) {
     : isPath
       ? 'Se muestra una coordenada representativa en el punto medio del camino. La geometría completa, su longitud, sus extremos y los municipios que atraviesa corresponden al recorrido reconstruido.'
       : 'La posición se ha obtenido de un hito oficial o se ha calculado sobre el eje viario utilizando referencias del mismo vial.');
-  $('manualGvaMapHeading').textContent = isPath ? 'Situación del recorrido completo' : 'Situación del punto buscado';
+  $('manualMapEyebrow').textContent = isPath ? 'CAMINO RECUPERADO · CAPA VECTORIAL' : 'CARTOGRAFÍA OFICIAL · GVA';
+  $('manualGvaMapHeading').textContent = isPath ? 'Recorrido completo y puntos de acceso' : 'Situación del punto buscado';
   $('manualGvaMapHelp').textContent = isPath
-    ? 'El visor se centra en un punto representativo del camino y ajusta la escala según la extensión del recorrido. La ficha conserva los extremos y la longitud de toda la geometría.'
+    ? 'La capa del camino muestra toda la geometría recuperada, con marcadores de inicio y final. Puedes elegir un acceso pulsando sobre el trazado o seleccionando uno de sus extremos.'
     : 'El visor se centra en las coordenadas del resultado y activa las capas cartográficas correspondientes cuando están disponibles.';
-  $('openSearchedPointGoogleMaps').textContent = isPath ? 'Abrir ubicación del camino en Google Maps' : 'Abrir en Google Maps';
+  $('openSearchedPointGoogleMaps').textContent = isPath ? 'Abrir ubicación representativa en Google Maps' : 'Abrir en Google Maps';
   $('openSearchedPointGoogleMapsNote').textContent = isPath
-    ? 'Google Maps abrirá el punto medio como referencia de ubicación; no representa una ruta de navegación por toda la geometría del camino.'
+    ? 'Abre el punto medio del recorrido. Para abrir el acceso elegido, utiliza el botón específico del mapa.'
     : 'Abre directamente las coordenadas del resultado en Google Maps.';
   const viewerUrl = buildManualSearchViewerUrl(result);
   $('manualGvaViewerOpen').href = viewerUrl;
-  const frame = $('manualGvaMapFrame');
-  if (frame.dataset.loadedUrl !== viewerUrl) {
-    frame.src = viewerUrl;
-    frame.dataset.loadedUrl = viewerUrl;
+  $('manualGvaViewerOpen').textContent = isPath
+    ? 'Abrir el visor cartográfico GVA en otra pestaña (sin el punto de acceso dibujado) ↗'
+    : 'Abrir el visor GVA en una pestaña independiente ↗';
+  const pathMapPanel = $('pathRouteMapPanel');
+  const frameWrap = $('manualGvaMapFrameWrap');
+  pathMapPanel.hidden = !isPath;
+  frameWrap.hidden = isPath;
+  if (isPath) {
+    renderPathRouteMap(result);
+  } else {
+    const frame = $('manualGvaMapFrame');
+    if (frame.dataset.loadedUrl !== viewerUrl) {
+      frame.src = viewerUrl;
+      frame.dataset.loadedUrl = viewerUrl;
+    }
   }
   $('manualSearchResultCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -9923,11 +10146,19 @@ $('manualSearchForm').addEventListener('submit', runManualSearch);
 $('openSearchedPointGoogleMaps').addEventListener('click', openSearchedPointInGoogleMaps);
 $('reloadManualGvaMap')?.addEventListener('click', () => {
   if (!state.searchResult) return;
+  if (state.searchResult.type === 'path') {
+    renderPathRouteMap(state.searchResult);
+    return;
+  }
   const url = buildManualSearchViewerUrl(state.searchResult);
   const frame = $('manualGvaMapFrame');
   frame.src = url;
   frame.dataset.loadedUrl = url;
 });
+$('usePathStart')?.addEventListener('click', () => usePathMapEndpoint('start'));
+$('usePathEnd')?.addEventListener('click', () => usePathMapEndpoint('end'));
+$('resetPathAccess')?.addEventListener('click', () => usePathMapEndpoint('start'));
+$('openPathAccessGoogleMaps')?.addEventListener('click', openPathMapAccessInGoogleMaps);
 updateManualSearchFields();
 
 function updateNetworkStatus() {
