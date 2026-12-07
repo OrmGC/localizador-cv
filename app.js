@@ -7069,6 +7069,78 @@ function orientPathLineFromPublishedParts(line, originalParts, toleranceMeters =
     ? { line, method: 'orientación geométrica estable; la fuente no publica un origen oficial' }
     : { line: line.slice().reverse(), method: 'orientación geométrica estable; la fuente no publica un origen oficial' };
 }
+// V68: los servicios cartográficos pueden cortar una misma vía en límites
+// administrativos y devolver secciones con extremos separados por pequeños
+// huecos de digitalización. Se reconstruye la continuidad por geometría y
+// dirección, sin utilizar el municipio ni el id de entidad como frontera.
+const PATH_MUNICIPAL_GAP_MAX_METERS = 220;
+const PATH_MUNICIPAL_GAP_MIN_ALIGNMENT = 0.65;
+
+function pathEndpointOutwardVector(line, side) {
+  if (!Array.isArray(line) || line.length < 2) return null;
+  const endpoint = side === 0 ? line[0] : line[line.length - 1];
+  const inner = side === 0 ? line[1] : line[line.length - 2];
+  const dx = endpoint[0] - inner[0];
+  const dy = endpoint[1] - inner[1];
+  const length = Math.hypot(dx, dy);
+  return length > 0.1 ? [dx / length, dy / length] : null;
+}
+
+function connectPathSegmentsAcrossMunicipalGaps(lines, maxGapMeters = PATH_MUNICIPAL_GAP_MAX_METERS) {
+  const endpoints = [];
+  (lines || []).forEach((line, lineIndex) => {
+    if (!Array.isArray(line) || line.length < 2) return;
+    for (const side of [0, 1]) {
+      const point = side === 0 ? line[0] : line[line.length - 1];
+      const outward = pathEndpointOutwardVector(line, side);
+      if (outward) endpoints.push({ lineIndex, side, point: point.slice(0, 2), outward });
+    }
+  });
+
+  const options = endpoints.map(() => []);
+  for (let i = 0; i < endpoints.length; i++) {
+    for (let j = i + 1; j < endpoints.length; j++) {
+      const a = endpoints[i], b = endpoints[j];
+      if (a.lineIndex === b.lineIndex) continue;
+      const gap = distance(a.point, b.point);
+      if (gap <= PATH_GEOMETRY_JOIN_TOLERANCE_METERS || gap > maxGapMeters) continue;
+      const directionAB = [(b.point[0] - a.point[0]) / gap, (b.point[1] - a.point[1]) / gap];
+      const directionBA = [-directionAB[0], -directionAB[1]];
+      const alignA = a.outward[0] * directionAB[0] + a.outward[1] * directionAB[1];
+      const alignB = b.outward[0] * directionBA[0] + b.outward[1] * directionBA[1];
+      // The connector must continue away from the interior of both lines.
+      // For a tiny seam, allow a sharper bend; for larger gaps require a
+      // strongly aligned continuation to reject nearby parallel homonyms.
+      const minimumAlignment = gap <= 25 ? 0.15 : PATH_MUNICIPAL_GAP_MIN_ALIGNMENT;
+      if (alignA < minimumAlignment || alignB < minimumAlignment) continue;
+      const score = gap + (1 - alignA) * 35 + (1 - alignB) * 35;
+      options[i].push({ other: j, score, gap, alignA, alignB });
+      options[j].push({ other: i, score, gap, alignA: alignB, alignB: alignA });
+    }
+  }
+
+  const best = options.map(items => items.slice().sort((a, b) => a.score - b.score));
+  const bridges = [];
+  const used = new Set();
+  for (let i = 0; i < best.length; i++) {
+    if (used.has(i) || !best[i].length) continue;
+    const first = best[i][0];
+    const j = first.other;
+    if (used.has(j) || !best[j].length || best[j][0].other !== i) continue;
+    // Do not guess at a fork: if another endpoint is almost as plausible,
+    // leave the two components separate so that the user can distinguish them.
+    const ambiguous = index => best[index].length > 1
+      && best[index][1].score - best[index][0].score < 18;
+    if (ambiguous(i) || ambiguous(j)) continue;
+    const a = endpoints[i].point;
+    const b = endpoints[j].point;
+    bridges.push({ line: [a.slice(), b.slice()], gapMeters: first.gap, endpointIndexes: [i, j] });
+    used.add(i);
+    used.add(j);
+  }
+  return bridges;
+}
+
 function reconstructCompletePathCandidates(candidates, name, targetKm) {
   const orderedCandidates = (candidates || []).filter(candidate =>
     candidate && candidate.type === 'path' && Array.isArray(candidate.pathLine) && candidate.pathLine.length >= 2
@@ -7098,10 +7170,16 @@ function reconstructCompletePathCandidates(candidates, name, targetKm) {
     usefulParts.push(part);
   }
 
+  // Primero se unen los extremos que ya coinciden y se resuelven los
+  // extremos que caen sobre el interior de otra sección. Después se buscan
+  // huecos municipales pequeños/medios mediante continuidad de tangentes y
+  // correspondencia mutua única; no se agrupan tramos solo por compartir nombre.
   const splitParts = splitPathLinesAtEndpointJunctions(usefulParts, PATH_GEOMETRY_JOIN_TOLERANCE_METERS);
   const uniqueSplitParts = deduplicateSplitPathParts(splitParts, 3.5);
   const snappedParts = snapPathLineEndpoints(uniqueSplitParts, PATH_GEOMETRY_JOIN_TOLERANCE_METERS);
-  const mergedLines = mergeConnectedLines(snappedParts, 0.35);
+  const municipalGapBridges = connectPathSegmentsAcrossMunicipalGaps(snappedParts);
+  const mergeInput = [...snappedParts, ...municipalGapBridges.map(item => item.line)];
+  const mergedLines = mergeConnectedLines(mergeInput, 0.5);
   const uniqueLines = [];
   for (const merged of mergedLines) {
     if (!merged || merged.length < 2 || polylineLength(merged) < 1) continue;
@@ -7124,6 +7202,12 @@ function reconstructCompletePathCandidates(candidates, name, targetKm) {
         || pathLineCoveredBy(candidate.pathLine, line, 10)
         || pathLinesRepresentSameRoute(line, candidate.pathLine)));
     const base = related[0] || orderedCandidates[0];
+    const lineBridges = municipalGapBridges.filter(bridge => {
+      const midpoint = [(bridge.line[0][0] + bridge.line[1][0]) / 2, (bridge.line[0][1] + bridge.line[1][1]) / 2];
+      const projection = projectOnLine(midpoint, line);
+      return Boolean(projection && projection.distance <= 1.5);
+    });
+    const inferredGapMeters = lineBridges.reduce((sum, bridge) => sum + bridge.gapMeters, 0);
     const sources = [...new Set(related.map(candidate => candidate.source).filter(Boolean))];
     const sourceLabel = sources.length ? sources.join(' + ') : base.source;
     const sourcePartCount = related.reduce((sum, candidate) => sum + Number(candidate.segmentCount || 1), 0);
@@ -7143,9 +7227,12 @@ function reconstructCompletePathCandidates(candidates, name, targetKm) {
       pathEndLonLat: utm30ToLonLat(line[line.length - 1][0], line[line.length - 1][1]),
       pathOriginMethod: item.orientationMethod,
       pathGeometryUnified: true,
+      pathReconstructedAcrossMunicipalGaps: lineBridges.length > 0,
+      pathInferredGapCount: lineBridges.length,
+      pathInferredGapMeters: inferredGapMeters,
       chainageDirection: variant.direction,
       method: `PK geométrico orientativo ${formatPk(targetKm)} medido desde el primer extremo de la geometría completa (${item.orientationMethod}); no es un PK oficial`,
-      note: `Se han unido todas las secciones conectadas del mismo recorrido en una única geometría (${usefulParts.length} líneas fuente y ${uniqueSplitParts.length} piezas topológicas únicas; ${length.toFixed(1)} m de longitud total). El origen se ha determinado mediante ${item.orientationMethod}. La cartografía consultada no publica un PK cero oficial para este camino.`
+      note: `Se han reconstruido las secciones del mismo recorrido en una única geometría (${usefulParts.length} líneas fuente y ${uniqueSplitParts.length} piezas topológicas únicas; ${length.toFixed(1)} m de longitud total).${lineBridges.length ? ` Se han cosido ${lineBridges.length} hueco(s) de continuidad cartográfica, con ${inferredGapMeters.toFixed(1)} m de unión geométrica inferida; estos pequeños conectores no son trazado oficial publicado.` : ''} El origen se ha determinado mediante ${item.orientationMethod}. La cartografía consultada no publica un PK cero oficial para este camino.`
     });
   }
   if (!results.length) {

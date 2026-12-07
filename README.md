@@ -1,3 +1,30 @@
+# Localizador CV · V68
+
+V68 corrige la reconstrucción incompleta de caminos que V67 todavía podía presentar como varias opciones cuando las fuentes cartográficas cortaban el trazado por términos municipales. La reconstrucción ya no depende de municipio, identificador de tramo ni capa de origen: reúne todas las secciones del mismo nombre recuperadas para la provincia seleccionada y construye componentes de recorrido por continuidad geométrica.
+
+## Cambios de V68 · Reconstrucción intermunicipal del recorrido completo
+
+- Todas las secciones lineales recuperadas para el topónimo se incorporan a una única fase de reconstrucción antes de presentar alternativas al usuario. El municipio y el `id` de la entidad no son claves para separar recorridos.
+- Se conservan las uniones exactas, las secciones en sentido inverso, los solapamientos parciales y los extremos que caen sobre el interior de otra sección.
+- Para los cortes de cartografía en límites municipales, se permite coser huecos de hasta 220 m únicamente cuando los dos extremos son correspondencias mutuas únicas y sus direcciones de salida son compatibles. Los conectores inferidos se marcan expresamente en el resultado, se cuantifican y se incluyen en la longitud geométrica; no se presentan como geometría oficial publicada.
+- Los caminos homónimos paralelos o con conexiones ambiguas no se unen automáticamente. Se mantienen como recorridos alternativos separados para que el usuario pueda elegir el trazado completo correcto.
+- Las discontinuidades superiores a 220 m o ambiguas no se inventan: se mantienen diferenciadas y deben resolverse con geometría cartográfica adicional. Esto evita fabricar kilómetros o conectar dos caminos homónimos distintos.
+- El PK orientativo sigue acumulándose desde el primer extremo de la geometría reconstruida, respetando el orden direccional de la fuente prioritaria publicada. Los metros de conectores inferidos se identifican en la nota de resultado.
+- La selección provincial, la identificación de municipios atravesados y la presentación de una alternativa por recorrido completo se conservan. La relación de municipios se calcula después de reconstruir la línea.
+- Se actualiza la caché a `localizador-cv-shell-v68`, los recursos a `?v=68` y el script principal a `app.js?v=68`.
+
+### Pruebas V68
+- Tres secciones etiquetadas con municipios distintos, separadas por dos huecos direccionalmente compatibles, se reconstruyen como una sola alternativa.
+- Los dos conectores inferidos se contabilizan exactamente una vez en la longitud total.
+- Caminos homónimos paralelos y próximos continúan separados.
+- Secciones con una discontinuidad grande superior a 220 m no se unen automáticamente.
+- Se mantienen las pruebas previas de fragmentos contiguos, geometrías invertidas, solapamientos, PK desde el primer extremo, provincias y consulta de municipios a lo largo de toda la geometría.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Limitación de verificación:** los tests simulan líneas y cortes municipales. No hay un conjunto de coordenadas facilitado para el camino real que está fallando y no se ha podido certificar todavía que las geometrías en vivo del ICV/IGN publiquen todas sus secciones. Si una fuente omite una parte larga o no existe una continuación geométrica inequívoca, V68 no la inventa: lo informa/ mantiene como componente separado para evitar asignar PK sobre una conexión falsa.
+
+---
+
 # Localizador CV · V67
 
 V67 parte de V66 y vuelve a incorporar la provincia como filtro explícito en el formulario de búsqueda manual de caminos. La selección provincial limita el ámbito de resultados. La geometría se reconstruye antes de calcular el PK y el resultado es una línea completa por recorrido conectado, no una lista de secciones.

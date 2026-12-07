@@ -2080,8 +2080,8 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!source.includes("pathGeometry: { type: 'LineString', coordinates: line.map(point => utm30ToLonLat(point[0], point[1])) }")) {
     throw new Error('V67 must preserve the complete route as WGS84 GeoJSON while retaining UTM for metric calculations');
   }
-  if (!html.includes('./app.js?v=67') || !sw.includes('localizador-cv-shell-v67') || !sw.includes('./app.js?v=67')) {
-    throw new Error('V67 must load the matching JavaScript and service-worker cache version');
+  if (!html.includes('./app.js?v=68') || !sw.includes('localizador-cv-shell-v68') || !sw.includes('./app.js?v=68')) {
+    throw new Error('V68 must load the matching JavaScript and service-worker cache version');
   }
 
   const featureStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
@@ -2147,7 +2147,37 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
     { type:'path', name:'Camino cercano', source:'IGN-CNIG', pathLine:[[730000,4213008],[731000,4213008]] }
   ], 'Camino cercano', 0.5);
   if (closeHomonyms.length !== 2) throw new Error('V67 must not collapse distinct same-name paths running close and parallel to each other');
+
+  // V68: municipal boundary segmentation may leave larger digitizing gaps.
+  // Reconstruct one whole route from all connected same-name sections before
+  // exposing alternatives; each source section carries its own local label.
+  const municipalSections = reconstruct([
+    { type:'path', name:'Camino intermunicipal', source:'ICV · municipio A', municipality:'Municipio A', pathLine:[[740000,4215000],[740100,4215000]] },
+    { type:'path', name:'Camino intermunicipal', source:'ICV · municipio B', municipality:'Municipio B', pathLine:[[740140,4215000],[740240,4215000]] },
+    { type:'path', name:'Camino intermunicipal', source:'ICV · municipio C', municipality:'Municipio C', pathLine:[[740280,4215000],[740380,4215000]] }
+  ], 'Camino intermunicipal', 0.25);
+  if (municipalSections.length !== 1) throw new Error('V68 must join same-name sections across municipal boundary gaps into one path option');
+  if (Math.abs(municipalSections[0].pathLength - 380) > 0.2) throw new Error('V68 full route length must include each municipal section and each inferred continuity connector once');
+  if (municipalSections[0].pathInferredGapCount !== 2 || Math.abs(municipalSections[0].pathInferredGapMeters - 80) > 0.1) {
+    throw new Error('V68 must explicitly report the two inferred municipal continuity gaps');
+  }
+  const parallelSeparated = reconstruct([
+    { type:'path', name:'Camino paralelo', source:'ICV · municipio A', pathLine:[[750000,4216000],[750100,4216000]] },
+    { type:'path', name:'Camino paralelo', source:'ICV · municipio B', pathLine:[[750140,4216060],[750240,4216060]] }
+  ], 'Camino paralelo', 0.1);
+  if (parallelSeparated.length !== 2) throw new Error('V68 must not join nearby parallel homonymous routes without endpoint direction continuity');
+  const farGap = reconstruct([
+    { type:'path', name:'Camino con discontinuidad', source:'ICV', pathLine:[[760000,4217000],[760100,4217000]] },
+    { type:'path', name:'Camino con discontinuidad', source:'IGN-CNIG', pathLine:[[760400,4217000],[760500,4217000]] }
+  ], 'Camino con discontinuidad', 0.1);
+  if (farGap.length !== 2) throw new Error('V68 must not invent a connector across a gap larger than the safe reconstruction limit');
+
   console.log(JSON.stringify({
+    v68MunicipalSectionsJoinedBeforeSelection:municipalSections.length,
+    v68MunicipalBoundaryConnectorCount:municipalSections[0].pathInferredGapCount,
+    v68MunicipalBoundaryConnectorMeters:municipalSections[0].pathInferredGapMeters,
+    v68ParallelHomonymsRemainSeparate:parallelSeparated.length,
+    v68LargeUnverifiedGapRemainsSeparate:farGap.length,
     v67ProvinceDropdown:true,
     v67ProvinceFilteringAfterFullRouteReconstruction:true,
     v67JoinedSectionCount:2,
