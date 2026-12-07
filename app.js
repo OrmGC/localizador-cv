@@ -7141,7 +7141,7 @@ function connectPathSegmentsAcrossMunicipalGaps(lines, maxGapMeters = PATH_MUNIC
   return bridges;
 }
 
-function reconstructCompletePathCandidates(candidates, name, targetKm) {
+function reconstructCompletePathCandidates(candidates, name, targetKm, options = {}) {
   const orderedCandidates = (candidates || []).filter(candidate =>
     candidate && candidate.type === 'path' && Array.isArray(candidate.pathLine) && candidate.pathLine.length >= 2
   ).slice().sort((a, b) => pathSourcePriority(a) - pathSourcePriority(b));
@@ -7188,13 +7188,17 @@ function reconstructCompletePathCandidates(candidates, name, targetKm) {
     uniqueLines.push({ line: orientation.line, orientationMethod: orientation.method });
   }
 
-  const targetMeters = targetKm * 1000;
+  const locationOnly = options.locationOnly === true || targetKm === null || targetKm === undefined;
+  const targetMeters = locationOnly ? null : Number(targetKm) * 1000;
   const results = [];
   for (const item of uniqueLines) {
     const line = item.line;
     const length = polylineLength(line);
-    if (length + 0.01 < targetMeters) continue;
-    const variant = pathChainagePointFromPublishedStart(line, Math.min(targetMeters, length));
+    if (!locationOnly && length + 0.01 < targetMeters) continue;
+    // En búsqueda manual de caminos se devuelve un punto representativo
+    // situado en el centro del recorrido completo. No se solicita ni calcula PK.
+    const locationAlongMeters = locationOnly ? length / 2 : Math.min(targetMeters, length);
+    const variant = pathChainagePointFromPublishedStart(line, locationAlongMeters);
     if (!variant || !variant.xy) continue;
     const point = utm30ToLonLat(variant.xy[0], variant.xy[1]);
     const related = orderedCandidates.filter(candidate => Array.isArray(candidate.pathLine)
@@ -7215,7 +7219,9 @@ function reconstructCompletePathCandidates(candidates, name, targetKm) {
       ...base,
       name: name || base.name,
       point,
-      pk: targetKm,
+      pk: locationOnly ? null : targetKm,
+      pathLocationMode: locationOnly,
+      pathLocationAlongMeters: locationOnly ? locationAlongMeters : null,
       type: 'path',
       pathLine: line,
       pathLength: length,
@@ -7231,8 +7237,10 @@ function reconstructCompletePathCandidates(candidates, name, targetKm) {
       pathInferredGapCount: lineBridges.length,
       pathInferredGapMeters: inferredGapMeters,
       chainageDirection: variant.direction,
-      method: `PK geométrico orientativo ${formatPk(targetKm)} medido desde el primer extremo de la geometría completa (${item.orientationMethod}); no es un PK oficial`,
-      note: `Se han reconstruido las secciones del mismo recorrido en una única geometría (${usefulParts.length} líneas fuente y ${uniqueSplitParts.length} piezas topológicas únicas; ${length.toFixed(1)} m de longitud total).${lineBridges.length ? ` Se han cosido ${lineBridges.length} hueco(s) de continuidad cartográfica, con ${inferredGapMeters.toFixed(1)} m de unión geométrica inferida; estos pequeños conectores no son trazado oficial publicado.` : ''} El origen se ha determinado mediante ${item.orientationMethod}. La cartografía consultada no publica un PK cero oficial para este camino.`
+      method: locationOnly
+        ? `Ubicación representativa situada en el punto medio del recorrido completo (${item.orientationMethod}); no se ha calculado ningún punto kilométrico.`
+        : `PK geométrico orientativo ${formatPk(targetKm)} medido desde el primer extremo de la geometría completa (${item.orientationMethod}); no es un PK oficial`,
+      note: `${locationOnly ? 'La ubicación señalada es el punto medio geométrico del recorrido completo y se ofrece únicamente como referencia para situar el camino; no representa un PK. ' : ''}Se han reconstruido las secciones del mismo recorrido en una única geometría (${usefulParts.length} líneas fuente y ${uniqueSplitParts.length} piezas topológicas únicas; ${length.toFixed(1)} m de longitud total).${lineBridges.length ? ` Se han cosido ${lineBridges.length} hueco(s) de continuidad cartográfica, con ${inferredGapMeters.toFixed(1)} m de unión geométrica inferida; estos pequeños conectores no son trazado oficial publicado.` : ''} El origen del trazado se ha determinado mediante ${item.orientationMethod}.`
     });
   }
   if (!results.length) {
@@ -8995,6 +9003,42 @@ async function enrichPathCandidatesWithMunicipalities(candidates) {
   return output;
 }
 
+async function searchPathLocation(name, provinceFilter = '') {
+  const timeoutMs = 90000;
+  const previousController = state.searchAbortController;
+  const controller = new AbortController();
+  state.searchAbortController = controller;
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    // Recuperar todas las líneas disponibles, unir el recorrido y después
+    // aplicar el filtro provincial. No se interpreta el nombre como una petición de PK.
+    const geometryCandidates = await searchPathPkInternal(name, '0', provinceFilter);
+    const completeRoutes = reconstructCompletePathCandidates(geometryCandidates, name, null, { locationOnly: true });
+    const enrichedRoutes = await enrichPathCandidatesWithMunicipalities(completeRoutes);
+    const provinceQuery = normalizeSearchName(provinceFilter);
+    const filtered = provinceQuery
+      ? enrichedRoutes.filter(candidate => (candidate.routeProvinces || []).some(province => {
+          const canonical = normalizeSearchName(canonicalPathProvinceName(province));
+          return canonical === provinceQuery || canonical.includes(provinceQuery) || provinceQuery.includes(canonical);
+        }))
+      : enrichedRoutes;
+    if (!filtered.length) {
+      const verified = enrichedRoutes.some(candidate => Array.isArray(candidate.routeProvinces) && candidate.routeProvinces.length);
+      if (!verified) throw new Error(`Se ha reconstruido «${name}», pero no se ha podido verificar qué provincia(s) atraviesa su geometría completa. No se asignará una provincia por el punto medio.`);
+      throw new Error(provinceFilterError(name, provinceFilter));
+    }
+    return filtered.sort(comparePathCandidatesByProvince);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`La búsqueda de «${name}» se ha detenido al alcanzar el límite de ${Math.round(timeoutMs / 1000)} segundos. Se han cancelado las consultas pendientes; puedes repetir la búsqueda.`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+    state.searchAbortController = previousController;
+  }
+}
+
 async function searchPathPk(name, pkText, provinceFilter = '') {
   const timeoutMs = 90000;
   const previousController = state.searchAbortController;
@@ -9277,16 +9321,21 @@ function updateManualSearchFields() {
   $('pathSearchFields').hidden = !path;
   $('streetSearchFields').hidden = !street;
   ['searchRoadName', 'searchRoadPk'].forEach(id => { $(id).disabled = !road; $(id).required = road; });
-  ['searchPathName', 'searchPathPk', 'searchPathProvince'].forEach(id => { $(id).disabled = !path; $(id).required = path; });
+  ['searchPathName', 'searchPathProvince'].forEach(id => { $(id).disabled = !path; $(id).required = path; });
   ['searchStreetMunicipality', 'searchStreetName', 'searchStreetNumber'].forEach(id => {
     $(id).disabled = !street;
     $(id).required = street;
   });
-  $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Buscar camino' : 'Buscar dirección';
+  $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Localizar camino' : 'Buscar dirección';
+  $('manualSearchIntro').textContent = path
+    ? 'Busca el nombre del camino y selecciona la provincia. El resultado será la ubicación del recorrido completo, no un punto kilométrico.'
+    : road
+      ? 'Busca un punto kilométrico de carretera o una dirección postal indicando localidad, calle y número.'
+      : 'Busca una dirección postal indicando localidad, calle y número.';
   $('manualSearchFormatNote').textContent = road
     ? 'Introduce el PK en formato km+metros (por ejemplo, 12+350). También se admite un valor decimal en kilómetros.'
     : path
-      ? 'Introduce el nombre del camino, selecciona la provincia y el PK. La aplicación limita los resultados a esa provincia, une los tramos conectados en una sola geometría y mide desde el primer extremo publicado del recorrido reconstruido.'
+      ? 'Introduce el nombre del camino y selecciona la provincia. Se reconstruirá todo el trazado; si hay varios caminos homónimos, podrás elegir entre los recorridos completos.'
       : 'Indica la localidad o municipio, el nombre de la calle y el número exacto del portal. No se aceptará un número aproximado ni otra localidad.';
   $('manualSearchResultCard').hidden = true;
   $('manualSearchAlternatives').hidden = true;
@@ -9295,16 +9344,27 @@ function updateManualSearchFields() {
   setManualSearchStatus(road
     ? 'Introduce el nombre de la carretera y su punto kilométrico.'
     : path
-      ? 'Selecciona la provincia para limitar la búsqueda. La aplicación unirá las secciones conectadas en un único recorrido y mostrará los municipios de inicio y final y los que atraviesa.'
+      ? 'Introduce el nombre y selecciona la provincia. Se localizará el trazado completo, sin solicitar un punto kilométrico.'
       : 'Introduce la localidad, el nombre de la calle y el número del portal.');
 }
 
 function buildManualSearchViewerUrl(result) {
   const url = new URL('https://visor.gva.es/visor/');
   url.searchParams.set('idioma', 'es');
-  url.searchParams.set('zoomXY', `${Number(result.point[0]).toFixed(7)},${Number(result.point[1]).toFixed(7)},4326,18`);
-  // Se utiliza el mismo parámetro zoomXY documentado y empleado por la
-  // geolocalización de la app; el visor conserva sus capas y pestañas propias.
+  let zoom = 18;
+  if (result && result.type === 'path' && Array.isArray(result.pathLine) && result.pathLine.length >= 2) {
+    const xs = result.pathLine.map(point => Number(point[0])).filter(Number.isFinite);
+    const ys = result.pathLine.map(point => Number(point[1])).filter(Number.isFinite);
+    if (xs.length && ys.length) {
+      const spanMeters = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 50);
+      const latitude = Number(result.point[1]) || 38;
+      const resolution = spanMeters / 520; // aprox. ancho útil del visor
+      zoom = Math.max(9, Math.min(18, Math.floor(Math.log2(156543.03392 * Math.cos(latitude * Math.PI / 180) / resolution))));
+    }
+  }
+  url.searchParams.set('zoomXY', `${Number(result.point[0]).toFixed(7)},${Number(result.point[1]).toFixed(7)},4326,${zoom}`);
+  // Para caminos el punto de centrado es el punto medio y la escala se adapta
+  // al tamaño de la geometría completa; el visor conserva sus capas propias.
   return url.toString();
 }
 
@@ -9318,14 +9378,15 @@ function selectManualSearchResult(result) {
     ? 'Dirección localizada'
     : isPath ? 'Camino localizado' : 'Carretera localizada';
   $('manualSearchResultBadge').textContent = isStreet ? 'CALLE' : isPath ? 'CAMINO' : 'CARRETERA';
+  $('manualSearchResultEyebrow').textContent = isPath ? 'RECORRIDO COMPLETO LOCALIZADO' : 'PUNTO ENCONTRADO POR BÚSQUEDA';
   $('manualSearchResultType').textContent = isStreet
     ? 'DIRECCIÓN POSTAL · PORTAL'
-    : isPath ? 'CAMINO · PK GEOMÉTRICO ORIENTATIVO' : 'CARRETERA · CATÁLOGO VIARIO GVA';
+    : isPath ? 'CAMINO · GEOMETRÍA COMPLETA' : 'CARRETERA · CATÁLOGO VIARIO GVA';
   $('manualSearchResultName').textContent = result.name;
   $('manualSearchResultValueLabel').textContent = isStreet
     ? 'NÚMERO DE PORTAL SOLICITADO'
-    : isPath ? 'PUNTO KILOMÉTRICO GEOMÉTRICO' : 'PUNTO KILOMÉTRICO BUSCADO';
-  $('manualSearchResultPk').textContent = isStreet ? String(result.number || '—') : formatPk(result.pk);
+    : isPath ? 'UBICACIÓN REPRESENTATIVA DEL RECORRIDO' : 'PUNTO KILOMÉTRICO BUSCADO';
+  $('manualSearchResultPk').textContent = isStreet ? String(result.number || '—') : isPath ? 'Punto medio del camino' : formatPk(result.pk);
   $('manualSearchResultMethod').textContent = result.method;
   $('manualSearchResultLat').textContent = Number(result.point[1]).toFixed(7);
   $('manualSearchResultLon').textContent = Number(result.point[0]).toFixed(7);
@@ -9345,8 +9406,16 @@ function selectManualSearchResult(result) {
   $('manualSearchResultNote').textContent = result.note || (isStreet
     ? 'La ubicación corresponde al portal del número indicado. Comprueba la localidad, el nombre de la calle y el número antes de utilizar las coordenadas.'
     : isPath
-      ? 'El Catálogo Viario no publica un origen kilométrico oficial para este camino. La distancia se calcula desde el primer extremo de la geometría publicada o reconstruida. Cuando la fuente no publica sentido/origen oficial, la ficha indica la orientación geométrica utilizada y no presenta el dato como PK oficial.'
+      ? 'Se muestra una coordenada representativa en el punto medio del camino. La geometría completa, su longitud, sus extremos y los municipios que atraviesa corresponden al recorrido reconstruido.'
       : 'La posición se ha obtenido de un hito oficial o se ha calculado sobre el eje viario utilizando referencias del mismo vial.');
+  $('manualGvaMapHeading').textContent = isPath ? 'Situación del recorrido completo' : 'Situación del punto buscado';
+  $('manualGvaMapHelp').textContent = isPath
+    ? 'El visor se centra en un punto representativo del camino y ajusta la escala según la extensión del recorrido. La ficha conserva los extremos y la longitud de toda la geometría.'
+    : 'El visor se centra en las coordenadas del resultado y activa las capas cartográficas correspondientes cuando están disponibles.';
+  $('openSearchedPointGoogleMaps').textContent = isPath ? 'Abrir ubicación del camino en Google Maps' : 'Abrir en Google Maps';
+  $('openSearchedPointGoogleMapsNote').textContent = isPath
+    ? 'Google Maps abrirá el punto medio como referencia de ubicación; no representa una ruta de navegación por toda la geometría del camino.'
+    : 'Abre directamente las coordenadas del resultado en Google Maps.';
   const viewerUrl = buildManualSearchViewerUrl(result);
   $('manualGvaViewerOpen').href = viewerUrl;
   const frame = $('manualGvaMapFrame');
@@ -9393,7 +9462,7 @@ function showManualSearchAlternatives(candidates) {
     }
     const coords = document.createElement('span');
     coords.textContent = candidate.type === 'path'
-      ? `${formatPk(candidate.pk)} desde ${candidate.pathStartDescription || 'el extremo inicial reconstruido'} hasta ${candidate.pathEndDescription || 'el extremo final'} · ${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${(Number(candidate.pathLength || 0) / 1000).toFixed(3)} km de geometría unida` 
+      ? `Ubicación representativa (punto medio): ${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${(Number(candidate.pathLength || 0) / 1000).toFixed(3)} km de recorrido completo · Inicio: ${candidate.pathStartDescription || 'no disponible'} · Final: ${candidate.pathEndDescription || 'no disponible'}`
       : `${candidate.point[1].toFixed(7)}, ${candidate.point[0].toFixed(7)} · ${candidate.source || candidate.method || ''}`;
     button.append(title, coords);
     button.addEventListener('click', () => selectManualSearchResult(candidate));
@@ -9414,13 +9483,17 @@ async function runManualSearch(event) {
   const name = road ? $('searchRoadName').value.trim()
     : path ? $('searchPathName').value.trim() : $('searchStreetName').value.trim();
   const requestedValue = road ? $('searchRoadPk').value.trim()
-    : path ? $('searchPathPk').value.trim() : $('searchStreetNumber').value.trim();
-  const pathProvince = path ? $('searchPathProvince').value.trim() : ''; 
+    : street ? $('searchStreetNumber').value.trim() : '';
+  const pathProvince = path ? $('searchPathProvince').value.trim() : '';
 
-  if ((!street && (!name || !requestedValue || (path && !pathProvince))) || (street && (!municipality || !name || !requestedValue))) {
+  if ((road && (!name || !requestedValue))
+      || (path && (!name || !pathProvince))
+      || (street && (!municipality || !name || !requestedValue))) {
     setManualSearchStatus(street
       ? 'Completa la localidad, el nombre de la calle y el número del portal.'
-      : path && !pathProvince ? 'Selecciona la provincia en la que quieres buscar el camino.' : `Completa el nombre de ${path ? 'camino' : 'carretera'} y el punto kilométrico.`, 'error');
+      : path && !pathProvince ? 'Selecciona la provincia en la que quieres buscar el camino.'
+        : path ? 'Introduce el nombre del camino.'
+          : 'Completa el nombre de la carretera y el punto kilométrico.', 'error');
     return;
   }
 
@@ -9435,13 +9508,13 @@ async function runManualSearch(event) {
   setManualSearchStatus(road
     ? 'Buscando el punto kilométrico en el catálogo oficial y las fuentes viarias alternativas…'
     : path
-      ? `Buscando «${name}» en ${pathProvince}, reconstruyendo la geometría completa y comprobando todos los municipios del recorrido…`
+      ? `Buscando «${name}» en ${pathProvince}, reconstruyendo el trazado completo y comprobando todos los municipios que atraviesa…`
       : `Buscando el portal ${requestedValue} de «${name}» en «${municipality}» mediante CartoCiudad y fuentes complementarias…`, 'waiting');
   try {
     const candidates = road
       ? await searchRoadPk(name, requestedValue)
       : path
-        ? await searchPathPk(name, requestedValue, pathProvince)
+        ? await searchPathLocation(name, pathProvince)
         : await searchStreetAddress(municipality, name, requestedValue);
     if (requestId !== state.searchRequestId) return;
     state.searchCandidates = candidates;
@@ -9449,16 +9522,14 @@ async function runManualSearch(event) {
     if (candidates.length === 1) {
       selectManualSearchResult(candidates[0]);
       setManualSearchStatus(pathResults
-        ? 'Camino localizado. El PK se ha medido desde el primer extremo de la geometría publicada o reconstruida.'
+        ? 'Camino localizado. Se muestra su recorrido completo y una coordenada representativa en el punto medio.'
         : road
           ? 'Punto kilométrico localizado. El visor GVA muestra su posición.'
-          : path
-            ? 'Camino localizado. El PK se ha medido desde el primer extremo de la geometría publicada o reconstruida.'
-            : `Dirección localizada: ${name} ${requestedValue}, ${municipality}. El visor GVA muestra el portal.`, 'good');
+          : `Dirección localizada: ${name} ${requestedValue}, ${municipality}. El visor GVA muestra el portal.`, 'good');
     } else {
       showManualSearchAlternatives(candidates);
       setManualSearchStatus(path || pathResults
-        ? `Se han encontrado ${candidates.length} recorridos distintos de «${name}» en ${pathProvince}. Cada opción representa una geometría completa y muestra sus municipios y extremos.`
+        ? `Se han encontrado ${candidates.length} recorridos completos distintos de «${name}» en ${pathProvince}. Selecciona el camino que deseas localizar.`
         : street
           ? `Se han encontrado ${candidates.length} portales que coinciden con la dirección indicada. Selecciona el correcto.`
           : `Se han encontrado ${candidates.length} ubicaciones posibles; selecciona el punto kilométrico correcto.`, 'waiting');
@@ -9472,7 +9543,7 @@ async function runManualSearch(event) {
       $('manualSearchButton').disabled = false;
       $('searchPathProvince').disabled = selectedManualSearchType() !== 'path';
       document.querySelectorAll('input[name="manualSearchType"]').forEach(input => { input.disabled = false; });
-      $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Buscar camino' : 'Buscar dirección';
+      $('manualSearchButtonText').textContent = road ? 'Buscar carretera' : path ? 'Localizar camino' : 'Buscar dirección';
     }
   }
 }
@@ -9493,7 +9564,7 @@ function buildGoogleMapsLocationUrl(result) {
 function openSearchedPointInGoogleMaps() {
   const result = state.searchResult;
   if (!result) {
-    toast('Primero localiza un punto mediante la búsqueda.');
+    toast('Primero localiza una carretera, camino o dirección mediante la búsqueda.');
     return;
   }
   try { window.open(buildGoogleMapsLocationUrl(result), '_blank', 'noopener,noreferrer'); }

@@ -1,3 +1,28 @@
+# Localizador CV · V69
+
+V69 modifica la búsqueda manual de caminos: ya no solicita ni calcula un punto kilométrico. El formulario pide únicamente el nombre del camino y la provincia. La aplicación recupera las geometrías lineales de las fuentes disponibles, reconstruye cada recorrido conectado como una sola línea, comprueba los municipios y provincias que atraviesa, y presenta una alternativa por recorrido completo cuando existen caminos homónimos.
+
+## Cambios de V69 · Localización del camino sin PK
+
+- Eliminado el campo de punto kilométrico del formulario manual de caminos. Se conserva el PK para las búsquedas manuales de carreteras y en los motores internos que se usan como complemento de otras funciones.
+- La búsqueda manual de caminos usa un flujo independiente (`searchPathLocation`): recupera geometrías completas y reconstruye los recorridos antes de aplicar la provincia seleccionada.
+- La ubicación mostrada es un punto representativo calculado en el punto medio geométrico del recorrido completo. Se identifica expresamente como ubicación representativa y no como PK ni como origen oficial.
+- La ficha presenta coordenadas del punto medio, longitud total, inicio, final, provincia(s), municipios que atraviesa y fuentes cartográficas.
+- Si hay un único recorrido se selecciona directamente; si hay varios caminos homónimos en la provincia, se presentan las geometrías completas para elegir.
+- El visor GVA se centra en el punto medio y ajusta el zoom a la extensión aproximada de la geometría. Google Maps abre ese punto como referencia, sin simular una ruta a lo largo del camino.
+- Se actualizan `index.html`, `app.js`, manifiestos y service worker a V69 (`localizador-cv-shell-v69`).
+
+### Pruebas V69
+- El formulario de caminos contiene nombre y provincia y no contiene campo PK.
+- `runManualSearch` usa `searchPathLocation`, no `searchPathPk`, para el tipo camino.
+- La reconstrucción en modo `locationOnly` no filtra por longitud/PK, no devuelve valor PK y coloca el punto representativo a mitad del recorrido unificado.
+- Se conservan las pruebas de caminos homónimos, geometrías conectadas, solapamientos, huecos, filtro provincial y cobertura municipal.
+- `node --check app.js`, `node --check test.js` y `node test.js`.
+
+**Limitación de verificación:** las pruebas automatizadas usan geometrías sintéticas y no sustituyen una consulta en vivo de ICV/IGN para un camino real. El punto medio es una referencia geográfica del recorrido, no un acceso garantizado a la línea completa dentro del visor GVA ni una navegación por su trazado.
+
+---
+
 # Localizador CV · V68
 
 V68 corrige la reconstrucción incompleta de caminos que V67 todavía podía presentar como varias opciones cuando las fuentes cartográficas cortaban el trazado por términos municipales. La reconstrucción ya no depende de municipio, identificador de tramo ni capa de origen: reúne todas las secciones del mismo nombre recuperadas para la provincia seleccionada y construye componentes de recorrido por continuidad geométrica.

@@ -1348,11 +1348,11 @@ for (const token of ['async function searchStreetAddress(', 'async function sear
 if (!v58Html.includes('value="street"') || !v58Html.includes('Localidad o municipio') || !v58Html.includes('Nombre de la calle') || !v58Html.includes('Número')) {
   throw new Error('V58 street form must ask locality, street name and portal number');
 }
-if (!v58Html.includes('value="path"') || !v58Html.includes('id="searchPathName"') || !v58Html.includes('id="searchPathPk"') || !v58Html.includes('id="pathSearchFields"')) {
-  throw new Error('V60 must restore manual path name and PK controls');
+if (!v58Html.includes('value="path"') || !v58Html.includes('id="searchPathName"') || v58Html.includes('id="searchPathPk"') || !v58Html.includes('id="pathSearchFields"')) {
+  throw new Error('V69 manual path form must request the path name without a PK field');
 }
 if (!v58App.includes("async function searchPathPk(name, pkText, provinceFilter = '')")) throw new Error('V60 must retain the corrected manual path search engine');
-if (!v58App.includes("await searchPathPk(name, requestedValue, pathProvince)")) throw new Error('V60 must search the path name first, without demanding the municipality before the search');
+if (!v58App.includes("await searchPathLocation(name, pathProvince)")) throw new Error('V69 must locate a path by name and province without requesting a PK');
 if (!v58Html.includes('id="searchPathProvince"') || !v58Html.includes('Selecciona provincia')) throw new Error('V67 must provide a province dropdown to narrow the manual path search');
 if (!v58App.includes('function pathChainagePointFromPublishedStart') || !v58App.includes('candidate.routeMunicipalityNames')) throw new Error('V66 must measure paths from the published start and label homonymous routes with full municipality coverage');
 if (!v58App.includes("const isPath = result.type === 'path'")) throw new Error('V60 manual result card must distinguish a path from a road and a street');
@@ -1381,18 +1381,18 @@ if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Guardamar del Segura'
 if (v58Street.manualCartoStreetCandidateMatches(v58Portal,'Rojales','Calle Mayor','14')) throw new Error('V58 must reject a different portal number');
 const v58StreetEntity = {type:'callejero',id:'street-1',muni:'Rojales',address:'CALLE MAYOR',lat:38.08,lng:-0.72};
 if (!v58Street.manualCartoStreetCandidateMatches(v58StreetEntity,'Rojales','Calle Mayor','12')) throw new Error('V58 may resolve a street entity only through its explicit portal-number find operation');
-console.log(JSON.stringify({v60ManualPathRestored:true,v60ManualPathFields:['path name','PK'],v60PathEngineRetained:true,v64ProvinceAfterSearch:true,v58StreetFields:['locality','street','number'],v58ExactAddressMatching:true,v58MunicipalityVerified:true,v58PortalNumberVerified:true,v58CartoCiudadPrimary:true,v58NominatimFallback:true}));
+console.log(JSON.stringify({v69ManualPathRestored:true,v69ManualPathFields:['path name','province'],v69PathLocationOnly:true,v60PathEngineRetained:true,v64ProvinceAfterSearch:true,v58StreetFields:['locality','street','number'],v58ExactAddressMatching:true,v58MunicipalityVerified:true,v58PortalNumberVerified:true,v58CartoCiudadPrimary:true,v58NominatimFallback:true}));
 
 // V59/V60: GPS lookup must obtain ground elevation from the official IGN point process,
 // show road/path/street details, and omit cadastral-reference panels from street reports.
 const v59App = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
 const v59Html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
 if (!v59Html.includes('value="road"') || !v59Html.includes('value="path"') || !v59Html.includes('value="street"')) throw new Error('V60 must provide all three manual-search types');
-if (!v59Html.includes('Nombre del camino') || !v59Html.includes('Punto kilométrico') || !v59Html.includes('id="searchPathName"') || !v59Html.includes('id="searchPathPk"')) throw new Error('V60 path form must request the path name and PK');
+if (!v59Html.includes('Nombre del camino') || !v59Html.includes('id="searchPathName"') || v59Html.includes('id="searchPathPk"')) throw new Error('V69 path form must request the path name and remove its PK field');
 if (!v59App.includes("const path = type === 'path'")) throw new Error('V60 manual path handler must distinguish path mode');
 if (!v59App.includes("$('pathSearchFields').hidden = !path")) throw new Error('V60 must toggle the path fields');
-if (!v59App.includes("['searchPathName', 'searchPathPk', 'searchPathProvince']")) throw new Error('V67 must validate and enable path name, province and PK inputs');
-if (!v59App.includes("await searchPathPk(name, requestedValue, pathProvince)")) throw new Error('V67 must run the full path-name/province/PK search');
+if (!v59App.includes("['searchPathName', 'searchPathProvince']")) throw new Error('V69 must validate only path name and province inputs');
+if (!v59App.includes("await searchPathLocation(name, pathProvince)")) throw new Error('V69 must run path-name/province location search without a PK');
 if (!v59App.includes('requestElevation(position);')) throw new Error('V59 runLookup must invoke the terrain elevation query for GPS fixes');
 if (!v59App.includes("https://api-processes.idee.es/processes/getElevation/execution?f=json")) throw new Error('V59 must use the official IGN getElevation process');
 if (!v59App.includes("Modelo digital del terreno MDT05") || !v59App.includes('malla de 5 m')) throw new Error('V59 must identify MDT05 and its 5m cell size');
@@ -2056,7 +2056,10 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!html.includes('<select id="searchPathProvince"') || !html.includes('Selecciona provincia')) {
     throw new Error('V67 manual path search must contain a province dropdown');
   }
-  if (!source.includes("['searchPathName', 'searchPathPk', 'searchPathProvince']") || !source.includes("const pathProvince = path ? $('searchPathProvince').value.trim() : ''")) {
+  if (html.includes('id="searchPathPk"') || !html.includes('id="searchPathName"')) throw new Error('V69 manual path search must remove the PK input and retain the path name');
+  if (!source.includes("? await searchPathLocation(name, pathProvince)")) throw new Error('V69 runManualSearch must route paths through the location-only search');
+  if (!source.includes("'Punto medio del camino'") || !source.includes('UBICACIÓN REPRESENTATIVA DEL RECORRIDO')) throw new Error('V69 manual path result must describe a representative path location rather than a PK');
+  if (!source.includes("['searchPathName', 'searchPathProvince']") || !source.includes("const pathProvince = path ? $('searchPathProvince').value.trim() : ''")) {
     throw new Error('V67 must validate and pass the selected province with the manual path query');
   }
   const internalStart = source.indexOf('async function searchPathPkInternal(name, pkText, provinceFilter = \'\') {');
@@ -2065,23 +2068,23 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!internal.includes('const geometryKm = 0') || !internal.includes('searchPathPkIgnTransport(name, geometryKm') || !internal.includes('searchPathPkOsm(name, geometryKm')) {
     throw new Error('V67 must collect full path geometries before applying the requested chainage');
   }
-  const searchStart = source.indexOf('async function searchPathPk(name, pkText, provinceFilter = \'\') {');
-  const searchEnd = source.indexOf('\nfunction manualNormalizePortalNumber', searchStart);
+  const searchStart = source.indexOf('async function searchPathLocation(name, provinceFilter = \'\') {');
+  const searchEnd = source.indexOf('\nasync function searchPathPk(name, pkText, provinceFilter = \'\') {', searchStart);
   const search = source.slice(searchStart, searchEnd);
-  if (!search.includes('reconstructCompletePathCandidates(geometryCandidates, name, targetKm)') || !search.includes('enrichPathCandidatesWithMunicipalities(completeRoutes)') || !search.includes('candidate.routeProvinces')) {
-    throw new Error('V67 must reconstruct and enrich the whole route before filtering by selected province');
+  if (!search.includes('reconstructCompletePathCandidates(geometryCandidates, name, null, { locationOnly: true })') || !search.includes('enrichPathCandidatesWithMunicipalities(completeRoutes)') || !search.includes('candidate.routeProvinces') || search.includes('parseSearchPkKm')) {
+    throw new Error('V69 must reconstruct the whole path, locate its midpoint and filter by province without parsing a PK');
   }
   if (!source.includes('fetchWfsByVialId(layer.name, group.vialId') || !source.includes('PATH_GEOMETRY_JOIN_TOLERANCE_METERS = 6')) {
     throw new Error('V67 must recover all ICV vial sections and join only small endpoint gaps');
   }
-  if (!source.includes('const variant = pathChainagePointFromPublishedStart(line, Math.min(targetMeters, length))') || !source.includes('pathStartXY: line[0].slice(0, 2)') || !source.includes('pathEndXY: line[line.length - 1].slice(0, 2)')) {
-    throw new Error('V67 must measure from the determined first endpoint and expose both route endpoints');
+  if (!source.includes('pathChainagePointFromPublishedStart(line, locationAlongMeters)') || !source.includes('pathStartXY: line[0].slice(0, 2)') || !source.includes('pathEndXY: line[line.length - 1].slice(0, 2)')) {
+    throw new Error('V69 must locate paths on their complete reconstructed geometry and expose both endpoints');
   }
   if (!source.includes("pathGeometry: { type: 'LineString', coordinates: line.map(point => utm30ToLonLat(point[0], point[1])) }")) {
     throw new Error('V67 must preserve the complete route as WGS84 GeoJSON while retaining UTM for metric calculations');
   }
-  if (!html.includes('./app.js?v=68') || !sw.includes('localizador-cv-shell-v68') || !sw.includes('./app.js?v=68')) {
-    throw new Error('V68 must load the matching JavaScript and service-worker cache version');
+  if (!html.includes('./app.js?v=69') || !sw.includes('localizador-cv-shell-v69') || !sw.includes('./app.js?v=69')) {
+    throw new Error('V69 must load the matching JavaScript and service-worker cache version');
   }
 
   const featureStart = source.indexOf('function lonLatToUtm30(lon, lat) {');
@@ -2107,7 +2110,7 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
     source.slice(pointStart, pointEnd),
     source.slice(formatStart, formatEnd),
     source.slice(helperStart, helperEnd),
-    'result = { reconstructCompletePathCandidates, pathChainagePointFromPublishedStart };'
+    'result = { reconstructCompletePathCandidates, pathChainagePointFromPublishedStart, lonLatToUtm30 };'
   ].join('\n');
   vm.runInNewContext(code, context);
   const reconstruct = context.result.reconstructCompletePathCandidates;
@@ -2127,6 +2130,11 @@ console.log(JSON.stringify({v59GpsElevationProcess:'IGN getElevation / MDT05 / 5
   if (!Array.isArray(mainRoute.pathLine) || mainRoute.pathLine.length < 2) throw new Error('V67 result must keep the unified path line, not just its section records');
   const pkPoint = context.result.pathChainagePointFromPublishedStart(mainRoute.pathLine, 750);
   if (!pkPoint || Math.abs(pkPoint.xy[0] - 700750) > 0.5) throw new Error('V67 PK 0+750 must be measured from the first end of the joined geometry');
+  const locationOnlyRoutes = reconstruct(sourceSections.slice(0, 3), 'Camino de prueba', null, { locationOnly: true });
+  const locationRoute = locationOnlyRoutes.find(item => Math.abs(item.pathStartXY[1] - 4210000) < 0.1);
+  if (!locationRoute || locationRoute.pathLocationMode !== true || locationRoute.pk !== null) throw new Error('V69 manual path location must not calculate or return a PK');
+  const locationUtm = context.result.lonLatToUtm30(locationRoute.point[0], locationRoute.point[1]);
+  if (Math.abs(locationRoute.pathLocationAlongMeters - 500) > 0.5 || Math.hypot(locationUtm[0] - 700500, locationUtm[1] - 4210000) > 0.5) throw new Error('V69 path location must be placed at the midpoint of the complete joined route');
 
   const gapRoutes = reconstruct([
     { type:'path', name:'Camino con pequeño hueco', source:'ICV · RedCarreteras', pathLine:[[710000,4210000],[710500,4210000]] },

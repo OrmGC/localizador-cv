@@ -325,7 +325,7 @@ footer span:first-child { letter-spacing:.12em; font-weight:800; color:#587179; 
 .search-kind-choice input { width:16px; height:16px; margin:0; accent-color:var(--teal); }
 .manual-search-fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
 .street-search-fields { grid-template-columns:1fr 1.35fr .65fr; }
-.path-search-fields { grid-template-columns:1.35fr .85fr .8fr; }
+.path-search-fields { grid-template-columns:1.35fr .85fr; }
 .path-search-fields .path-name-field { min-width:0; }
 .street-search-fields .street-number-field { min-width:0; }
 @media (max-width:560px) { .street-search-fields { grid-template-columns:1fr 1fr; } .street-search-fields .search-field:first-child { grid-column:1/-1; } .path-search-fields { grid-template-columns:1fr 1fr; } .path-search-fields .path-name-field { grid-column:1/-1; } }
